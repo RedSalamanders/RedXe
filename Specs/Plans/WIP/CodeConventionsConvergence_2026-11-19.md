@@ -5,9 +5,9 @@ Owner: RedXe maintainers.
 Prepared: 2026-11-19, after the 155-line reformat (#108).
 
 - **Origin**: step CV-6-08 of the cross-repository
-  [convergence plan](https://github.com/RedSalamanders/RedHome/blob/main/Specs/Plans/WIP/Convergence_2026-11-17.md)
+  [convergence plan](https://github.com/RedSalamanders/RedHome/blob/main/wiki/Working-From-RedHome.md#plan-and-owner-decisions)
   and section H of its
-  [divergence register](https://github.com/RedSalamanders/RedHome/blob/main/Specs/Plans/WIP/Convergence_2026-11-17/DivergenceRegister.md).
+  [divergence register](https://github.com/RedSalamanders/RedHome/blob/main/wiki/Working-From-RedHome.md#divergence-register).
   Each register row names one target for every repository; this plan lists the rows that move RedXe.
 - **Owning contracts**: [display and windowing](../../UI/UI_Windowing.md), [settings](../../Core/Core_Settings.md),
   [performance and resources](../../Core/Core_PerformanceAndResources.md), [source layout](../../Core/Core_SourceLayout.md),
@@ -71,5 +71,5 @@ Prepared: 2026-11-19, after the 155-line reformat (#108).
   pin. Run affected native x64 and ARM64 and clean-package checks under the owning RedXe contracts before closing
   the receiving work.
 
-The [RedHome D21 ledger](https://github.com/RedSalamanders/RedHome/blob/main/Specs/Plans/WIP/Convergence_2026-11-17/DeferredTests.md)
+The [RedHome D21 ledger](https://github.com/RedSalamanders/RedHome/blob/main/wiki/Working-From-RedHome.md#qualification-and-replays)
 retains the separate runtime, hardware, tray and performance replays at their own sources.
