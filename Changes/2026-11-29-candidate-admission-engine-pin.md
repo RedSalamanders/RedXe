@@ -1,0 +1,1 @@
+- Adopt the shared CI engine revision with the common exact-head candidate admission checks.
