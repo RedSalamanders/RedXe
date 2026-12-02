@@ -72,11 +72,11 @@ if ($Phase -in @('ReleaseTestBuild','Qualification','Production')) {
     if ($Phase -eq 'ReleaseTestBuild') { return }
 }
 if ($Phase -eq 'Production') {
-    $packageArguments=@('-Platform',$Platform,'-BuildNumber',$number,'-SkipBuild')
+    $smokeResult = Join-Path $root ".build/logs/package-smoke/$Platform/$([guid]::NewGuid().ToString('N')).json"
+    $packageArguments=@('-Platform',$Platform,'-BuildNumber',$number,'-SkipBuild','-CiSmokeResultPath',$smokeResult,'-CiEngineRoot',$EngineRoot)
     if($sdkDescriptor){$packageArguments+=@('-DxUiSdkInputDescriptor',$sdkDescriptor)}
     Run 'package.ps1' $packageArguments
-    $archives = @(Get-ChildItem (Join-Path $root '.build/packages') -Filter "*-$Platform-*.zip" -File | ForEach-Object FullName)
-    Write-CiProductionReceipt -Context $context -Archives $archives -TestModeDisabled $true -SmokePassed $true
+    Write-CiProductionReceipt -Context $context -TestModeDisabled $true -SmokeResultPath $smokeResult
     return
 }
 if ($Platform -eq 'x64') { Run 'Tests/BuildProcessTests/Invoke-ToolingTests.ps1' }
@@ -88,7 +88,6 @@ $evidence = Get-CiSuiteEvidence -Context $context -StartedAt $started
 $binaries = Get-CiProfileArtifacts -Context $context
 
 
-if ($Phase -eq 'Qualification') { Write-Host 'Explicit qualification finished; it does not authorize production or publication.'; return }
 $countUnit=if($evidence.Contains('countUnit')){$evidence.countUnit}else{'suite'}
 $registered=if($evidence.Contains('registered')){[int]$evidence.registered}else{[int]$evidence.discovered}
 $expectedSkipped=if($evidence.Contains('expectedSkipped')){[int]$evidence.expectedSkipped}else{0}
