@@ -4,6 +4,7 @@ Entries are generated from [Changes](Changes/README.md). Existing release notes 
 
 ## Unreleased
 
+- Record the ecosystem audit plan for settings identity, frame and device recovery, launcher behavior, and package validation.
 - Bind hosted portable smoke to the exact runnable ZIP and its matching symbols archive. Adopt the compiler-free naming and reviewed vcpkg baseline checks.
 - Adopt the shared CI engine revision with the common exact-head candidate admission checks.
 - Keep the RedHome convergence links valid across plan archival.
