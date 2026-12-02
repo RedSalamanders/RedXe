@@ -344,7 +344,8 @@ function New-RedXePortablePackage {
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [IO.Compression.ZipFile]::CreateFromDirectory($staging, $stagedZip, [IO.Compression.CompressionLevel]::Optimal, $false)
         try {
-            Test-RedXePortablePackage -RepoRoot $RepoRoot -ZipPath $stagedZip -Platform $Platform -Version $version -SkipExecution:$SkipExecution | Out-Null
+            $smokeHash = (Get-FileHash -LiteralPath $stagedZip -Algorithm SHA256).Hash.ToLowerInvariant()
+            $smoke = Test-RedXePortablePackage -RepoRoot $RepoRoot -ZipPath $stagedZip -Platform $Platform -Version $version -SkipExecution:$SkipExecution
             Move-Item -LiteralPath $stagedZip -Destination $zipPath -Force
         } finally {
             if (Test-Path -LiteralPath $stagedZip) { Remove-Item -LiteralPath $stagedZip -Force }
@@ -354,6 +355,7 @@ function New-RedXePortablePackage {
     }
 
     $checksum = Write-RedXePackageChecksum -Path $zipPath
+    if ($checksum.Sha256 -cne $smokeHash) { throw 'The packaged ZIP differs from the clean-extraction input.' }
     [pscustomobject]@{
         Version = $version
         Platform = $Platform
@@ -361,6 +363,7 @@ function New-RedXePortablePackage {
         Sha256 = $checksum.Sha256
         Sha256Path = $checksum.Sha256Path
         Entries = $entries
+        ExecutionSkipped = $smoke.ExecutionSkipped
     }
 }
 
@@ -421,14 +424,15 @@ function Test-RedXePortablePackage {
         # the command-line text on stdout).
         $smokeLogStem = Join-Path $RepoRoot ('.build\logs\package-smoke-' + [guid]::NewGuid().ToString('N'))
         $utf8 = [Text.UTF8Encoding]::new($false)
+        $systemEnvironment = @{ Path = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\Wbem" }
         $selfTestLog = "$smokeLogStem-self-test.log"
         $selfTestExit = Invoke-RedXeStreamingProcess -FilePath (Join-Path $extraction 'RedXe.exe') -Arguments @('--self-test', '--warp') `
-            -WorkingDirectory $extraction -TimeoutSeconds 900 -LogPath $selfTestLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 `
+            -WorkingDirectory $extraction -EnvironmentOverrides $systemEnvironment -TimeoutSeconds 900 -LogPath $selfTestLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 `
             -OutputLineCallback { param([string] $Line, [bool] $IsError) }
         if ($selfTestExit -ne 0) { throw "The packaged RedXe.exe --self-test --warp exited with $selfTestExit from $extraction (log: $selfTestLog)." }
         $helpLog = "$smokeLogStem-launcher-help.log"
         $helpExit = Invoke-RedXeStreamingProcess -FilePath (Join-Path $extraction 'RedXeLauncher.exe') -Arguments @('--help') `
-            -WorkingDirectory $extraction -TimeoutSeconds 120 -LogPath $helpLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 `
+            -WorkingDirectory $extraction -EnvironmentOverrides $systemEnvironment -TimeoutSeconds 120 -LogPath $helpLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 `
             -OutputLineCallback { param([string] $Line, [bool] $IsError) }
         if ($helpExit -ne 0 -or (Get-Content -LiteralPath $helpLog -Raw) -notmatch '--self-test') {
             throw "The packaged RedXeLauncher.exe --help exited with $helpExit or printed no help (log: $helpLog)."

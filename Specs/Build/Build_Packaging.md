@@ -109,6 +109,11 @@ The package MUST contain, with forward-slash entry names and no directory entrie
   with a time budget (fifteen and two minutes) and a log under `.build/logs/`, which outlives the extraction; the
   extraction is removed afterwards.
 
+The hosted production adapter requests a fresh version 1 smoke result under `.build/logs/package-smoke/`.
+The result binds the executed portable ZIP's pre-extraction SHA-256 to the admitted source, platform and run
+attempt. It also names and hashes the matching symbols ZIP. The adapter stages that exact pair after a native
+pass. Content checks with `-SkipExecution` or on a host that cannot execute the target record `skipped`.
+
 ## Symbols ZIP
 
 Release images are optimized and link-time code generated (`/GL`, `/LTCG`, `/OPT:REF`, `/OPT:ICF`), so a minidump

@@ -27,6 +27,10 @@ Package existing production-only Release output, with matching role provenance a
 Validate the archive's contents only; do not start the packaged executables.
 .PARAMETER DxUiSdkInputDescriptor
 Reopens the exact build SDK for notice staging. Required when production provenance names an SDK recipe.
+.PARAMETER CiSmokeResultPath
+Unique hosted result path beneath .build/logs/package-smoke. Records runnable ZIP smoke and the symbols companion.
+.PARAMETER CiEngineRoot
+Exact engine checkout for the hosted result writer. Defaults to .ci-engine.
 
 .EXAMPLE
 .\package.ps1 -Platform x64 -BuildNumber 42
@@ -42,7 +46,9 @@ param(
 
     [switch] $SkipBuild,
     [switch] $SkipExecution,
-    [string] $DxUiSdkInputDescriptor = ''
+    [string] $DxUiSdkInputDescriptor = '',
+    [string] $CiSmokeResultPath = '',
+    [string] $CiEngineRoot = (Join-Path $PSScriptRoot '.ci-engine')
 )
 
 Set-StrictMode -Version Latest
@@ -76,11 +82,31 @@ if($record.PSObject.Properties['dependencyRecipe'] -and $record.dependencyRecipe
 }
 
 Import-Module (Join-Path $repoRoot 'Build\Package.psm1') -Force
-Write-Host "Packaging Release | $Platform ..." -ForegroundColor Cyan
-$package = New-RedXePortablePackage -RepoRoot $repoRoot -Platform $Platform -BuildNumber $BuildNumber -SkipExecution:$SkipExecution -DxUiSdkInput $sdk
-Write-Host "Archiving symbols Release | $Platform ..." -ForegroundColor Cyan
-$symbols = New-RedXeSymbolArchive -RepoRoot $repoRoot -Version $package.Version -Platform $Platform -PackageEntries $package.Entries `
-    -OutputDirectory (Split-Path -Parent $package.ZipPath)
+if ($CiSmokeResultPath) { Import-Module (Join-Path $CiEngineRoot 'Tools/Modules/Ci.PackageSmoke.psm1') }
+$smokeStatus = 'failed'
+$package = $null
+$symbols = $null
+try {
+    Write-Host "Packaging Release | $Platform ..." -ForegroundColor Cyan
+    $package = New-RedXePortablePackage -RepoRoot $repoRoot -Platform $Platform -BuildNumber $BuildNumber -SkipExecution:$SkipExecution -DxUiSdkInput $sdk
+    Write-Host "Archiving symbols Release | $Platform ..." -ForegroundColor Cyan
+    $symbols = New-RedXeSymbolArchive -RepoRoot $repoRoot -Version $package.Version -Platform $Platform -PackageEntries $package.Entries `
+        -OutputDirectory (Split-Path -Parent $package.ZipPath)
+    $smokeStatus = if ($package.ExecutionSkipped) { 'skipped' } else { 'passed' }
+} finally {
+    if ($CiSmokeResultPath) {
+        $smokeArguments = @{ Root=$repoRoot; Path=$CiSmokeResultPath; Platform=$Platform; Status=$smokeStatus }
+        if ($null -ne $package) {
+            $smokeArguments.RunnableArchive = $package.ZipPath
+            $smokeArguments.RunnableSha256 = $package.Sha256
+        }
+        if ($null -ne $symbols) {
+            $smokeArguments.SymbolsArchive = $symbols.ZipPath
+            $smokeArguments.SymbolsSha256 = $symbols.Sha256
+        }
+        Write-CiPackageSmokeResult @smokeArguments
+    }
+}
 Write-Host "Package: $($package.ZipPath)" -ForegroundColor Green
 Write-Host "SHA256:  $($package.Sha256)" -ForegroundColor DarkGray
 Write-Host ("Size:    {0:N2} MB, {1} files" -f ((Get-Item -LiteralPath $package.ZipPath).Length / 1MB), $package.Entries.Count) -ForegroundColor DarkGray
