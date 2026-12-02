@@ -4,6 +4,7 @@ Entries are generated from [Changes](Changes/README.md). Existing release notes 
 
 ## Unreleased
 
+- Bind hosted portable smoke to the exact runnable ZIP and its matching symbols archive. Adopt the compiler-free naming and reviewed vcpkg baseline checks.
 - Adopt the shared CI engine revision with the common exact-head candidate admission checks.
 - Keep the RedHome convergence links valid across plan archival.
 - Align the vcpkg registry, tool and shared CI engine with the reviewed convergence pins.

@@ -1,1 +1,0 @@
-- Bind hosted portable smoke to the exact runnable ZIP and its matching symbols archive. Adopt the compiler-free naming and reviewed vcpkg baseline checks.
