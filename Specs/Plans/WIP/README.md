@@ -42,8 +42,6 @@ and matched resource acceptance remain [release requirements](../../Plugins/Plug
 
 - **ACTIVE**: [Code conventions convergence](CodeConventionsConvergence_2026-11-19.md) — Local changes have merged. Owns the RedXe API 6 receiving work and routes the remaining source-bound replays.
 
-- **ACTIVE**: [Ecosystem audit remediation](EcosystemAuditRemediation_2026-12-01.md) — Resolve guarded settings and device recovery, then qualify the flagged runtime, launcher, package and telemetry paths.
-
 On completion, merge durable requirements into the owning domain spec, move the plan to `Specs/Plans/Done/`, and remove
 its row here.
 

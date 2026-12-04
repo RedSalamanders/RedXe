@@ -366,6 +366,12 @@ ARM64 runtime gate stay open. P1-2 unblocks the ARM64 smoke path; it does not cl
 
 Focus-taking and interactive suites remain a separate gate. No scoped pass closes them.
 
+- [ ] Qualify the RedXe ecosystem audit's live RDP disconnect/reconnect and compositor cloak/uncloak on a suitable
+  Windows display session. Record both display-rate and capped animation, actual `Present` results, frame-wait
+  signals, steady-state CPU, and the first current frame after visibility returns. The audit evidence covers visible
+  and covered windows, console lock/unlock, and dock minimize/restore on the local x64 PC.
+  [Audit measurement record](../../../Measurements/EcosystemAuditRemediation_2026-12-01/README.md)
+
 Older ACTIVE WIP plans (MergedReviewFixes, RFC remaining publishers, PluginDashboard closeout,
 BoundaryHardening G2/H3, HostChrome leftovers, RuntimeMemoryAndLatency) are not this 15-day delta.
 Delivery can ship without closing them only if their unchecked items are already classified as
