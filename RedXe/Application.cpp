@@ -1388,7 +1388,7 @@ int Application::RunSelfTest(std::wstring_view settingsPath) noexcept
     }
     if (PluginEnabled(*_settings, "builtin.weather") && ! GetModuleHandleW(L"Weather.dll"))
     {
-        return FailSelfTest(L"The configured Weather module could not be loaded with its runtime dependencies.");
+        return FailSelfTest(L"The configured Weather module could not be loaded with its runtime dependencies.", HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND));
     }
 
     result = InitializeDashboardRuntime();
