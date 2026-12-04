@@ -4,6 +4,8 @@ Entries are generated from [Changes](Changes/README.md). Existing release notes 
 
 ## Unreleased
 
+- Preserve settings edits across competing saves, report real file permission failures, and reject non-finite known settings and launcher strings containing NUL. Pause presentation while the session is locked or disconnected, resume with a current frame, and bound repeated graphics recovery. Prepare crash capture during startup, keep crash report pairs together during retention, and validate Weather and launcher behavior from a clean portable ZIP. Release regression builds opt in to AVControl and shader test exports. The paired AV runner preserves its measurements and retires its own clean benchmark worktrees.
+- Archive the RedXe ecosystem audit with passing native x64 and ARM64 Release regression and clean-extraction ZIP evidence. Track the open live RDP and compositor-cloak checks in the delivery plan.
 - Advance the shared CI engine pin and workflow callers to d8ace293, which archives the completed ecosystem audit.
 - Record the ecosystem audit plan for settings identity, frame and device recovery, launcher behavior, and package validation.
 - Bind hosted portable smoke to the exact runnable ZIP and its matching symbols archive. Adopt the compiler-free naming and reviewed vcpkg baseline checks.
