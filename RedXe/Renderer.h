@@ -138,7 +138,9 @@ private:
 #endif
     HRESULT NotifyDeviceCreated() noexcept;
     void NotifyDeviceLost() noexcept;
-    HRESULT RecoverDevice() noexcept;
+    HRESULT RecoverDevice(HRESULT cause) noexcept;
+    HRESULT RecoverFrame(HRESULT cause) noexcept;
+    HRESULT PresentFrame() noexcept;
     void ReleaseDeviceResources() noexcept;
 
     static bool IsDeviceLost(HRESULT result) noexcept;
@@ -148,6 +150,9 @@ private:
     DashboardHost* _transitionDashboardHost = nullptr;
     std::unique_ptr<RuntimePagePreparationProbe> _pagePreparationProbe;
     bool _forceWarp                    = false;
+    bool _recoveryWarp                 = false;
+    uint32_t _recoveryAttempts         = 0;
+    HRESULT _lastPresentResult         = E_UNEXPECTED;
     bool _dockPresentation             = false;
     UINT _dockWidth                    = 0;
     UINT _dockHeight                   = 0;

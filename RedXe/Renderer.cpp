@@ -65,6 +65,9 @@ void Renderer::Shutdown() noexcept
     _dashboardHost                  = nullptr;
     _transitionDashboardHost        = nullptr;
     _forceWarp                      = false;
+    _recoveryWarp                   = false;
+    _recoveryAttempts               = 0;
+    _lastPresentResult              = E_UNEXPECTED;
     _dpi                            = USER_DEFAULT_SCREEN_DPI;
     _lastFrameWidgetCount           = 0;
     _lastFrameSuccessfulWidgetCount = 0;
@@ -403,8 +406,9 @@ HRESULT Renderer::CreateDeviceResources() noexcept
     const bool transitionVisible = _transitionDashboardHost && _transitionDashboardHost->WidgetsVisible();
     ReleaseDeviceResources();
 
-    HRESULT result = CreateDevice(_forceWarp);
-    if (FAILED(result) && ! _forceWarp)
+    const bool software = _forceWarp || _recoveryWarp;
+    HRESULT result      = CreateDevice(software);
+    if (FAILED(result) && ! software)
     {
         OutputDebugStringW(L"Hardware Direct3D initialization failed; trying WARP.\n");
         result = CreateDevice(true);
@@ -672,6 +676,7 @@ Renderer::DeviceIdentity Renderer::DeviceInfo() const noexcept
 RuntimeProbeGraphics Renderer::QueryProbeGraphics() const noexcept
 {
     RuntimeProbeGraphics sample;
+    sample.lastPresentResult = _lastPresentResult;
     if (! _swapChain || ! _device)
         return sample;
     sample.generation       = _swapChainGeneration;
@@ -1109,7 +1114,7 @@ HRESULT Renderer::Resize(UINT width, UINT height) noexcept
     const HRESULT result = _swapChain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, kSwapChainFlags);
     if (IsDeviceLost(result))
     {
-        return RecoverDevice();
+        return RecoverDevice(result);
     }
     if (FAILED(result))
     {
@@ -1206,8 +1211,7 @@ HRESULT Renderer::PrepareWidgets(size_t observedWidget, bool* observedChanged, u
         result = prepare(_transitionDashboardHost, _transitionWidgetViewports, false);
     if (IsDeviceLost(result))
     {
-        const HRESULT recovery = RecoverDevice();
-        return SUCCEEDED(recovery) ? S_FALSE : recovery;
+        return RecoverFrame(result);
     }
     return result;
 }
@@ -1240,16 +1244,9 @@ HRESULT Renderer::Render(float elapsedSeconds, float deltaSeconds) noexcept
             _hostChrome.Draw(_context.get(), _renderTarget.get(), _width, _height, _hostChromeState, HostChromePhase::AboveRaised, _lastFrameChromeQuadCount);
         if (IsDeviceLost(gripResult))
         {
-            const HRESULT recoveryResult = RecoverDevice();
-            return SUCCEEDED(recoveryResult) ? S_FALSE : recoveryResult;
+            return RecoverFrame(gripResult);
         }
-        const HRESULT presentResult = _swapChain->Present(1, 0);
-        if (IsDeviceLost(presentResult))
-        {
-            const HRESULT recoveryResult = RecoverDevice();
-            return SUCCEEDED(recoveryResult) ? S_FALSE : recoveryResult;
-        }
-        return presentResult;
+        return PresentFrame();
     }
 
     const size_t widgetCount = _dashboardHost->WidgetCount();
@@ -1325,8 +1322,7 @@ HRESULT Renderer::Render(float elapsedSeconds, float deltaSeconds) noexcept
         const HRESULT widgetResult = drawWidget(index, _widgetViewports[index], 0);
         if (IsDeviceLost(widgetResult))
         {
-            const HRESULT recoveryResult = RecoverDevice();
-            return SUCCEEDED(recoveryResult) ? S_FALSE : recoveryResult;
+            return RecoverFrame(widgetResult);
         }
     }
     // Raise dim and shadow go under the raised draw so plugin pixels stay undimmed; close control and edge bands go
@@ -1335,24 +1331,21 @@ HRESULT Renderer::Render(float elapsedSeconds, float deltaSeconds) noexcept
         _hostChrome.Draw(_context.get(), _renderTarget.get(), _width, _height, _hostChromeState, HostChromePhase::BelowRaised, _lastFrameChromeQuadCount);
     if (IsDeviceLost(chromeResult))
     {
-        const HRESULT recoveryResult = RecoverDevice();
-        return SUCCEEDED(recoveryResult) ? S_FALSE : recoveryResult;
+        return RecoverFrame(chromeResult);
     }
     if (_raisedOverlayActive && _raisedOverlayIndex < widgetCount && _raisedViewport.Width >= 1.0f && _raisedViewport.Height >= 1.0f)
     {
         const HRESULT raisedResult = drawWidget(_raisedOverlayIndex, _raisedViewport, 1);
         if (IsDeviceLost(raisedResult))
         {
-            const HRESULT recoveryResult = RecoverDevice();
-            return SUCCEEDED(recoveryResult) ? S_FALSE : recoveryResult;
+            return RecoverFrame(raisedResult);
         }
     }
     chromeResult =
         _hostChrome.Draw(_context.get(), _renderTarget.get(), _width, _height, _hostChromeState, HostChromePhase::AboveRaised, _lastFrameChromeQuadCount);
     if (IsDeviceLost(chromeResult))
     {
-        const HRESULT recoveryResult = RecoverDevice();
-        return SUCCEEDED(recoveryResult) ? S_FALSE : recoveryResult;
+        return RecoverFrame(chromeResult);
     }
 
     // A successful raised draw does not recover a still-failing tile (or vice versa). Clear only instances whose
@@ -1394,8 +1387,7 @@ HRESULT Renderer::Render(float elapsedSeconds, float deltaSeconds) noexcept
             const HRESULT widgetResult = widget->Render(&gpuFrame);
             if (IsDeviceLost(widgetResult))
             {
-                const HRESULT recoveryResult = RecoverDevice();
-                return SUCCEEDED(recoveryResult) ? S_FALSE : recoveryResult;
+                return RecoverFrame(widgetResult);
             }
             if (SUCCEEDED(widgetResult))
                 ++_lastFrameSuccessfulWidgetCount;
@@ -1404,13 +1396,7 @@ HRESULT Renderer::Render(float elapsedSeconds, float deltaSeconds) noexcept
         }
     }
 
-    const HRESULT result = _swapChain->Present(1, 0);
-    if (IsDeviceLost(result))
-    {
-        const HRESULT recoveryResult = RecoverDevice();
-        return SUCCEEDED(recoveryResult) ? S_FALSE : recoveryResult;
-    }
-    return result;
+    return PresentFrame();
 }
 
 bool Renderer::IsSuspended() const noexcept
@@ -1443,11 +1429,55 @@ RECT Renderer::RaisedContentRect() const noexcept
     return _raisedContent;
 }
 
-HRESULT Renderer::RecoverDevice() noexcept
+HRESULT Renderer::PresentFrame() noexcept
 {
-    OutputDebugStringW(L"Direct3D device was lost; rebuilding graphics resources.\n");
-    MonitorDiagnostics::Write(RedXeLogLevelWarning, L"Direct3D device lost; rebuilding graphics resources");
-    return CreateDeviceResources();
+    _lastPresentResult = _swapChain->Present(1, 0);
+    if (_lastPresentResult == S_OK)
+        _recoveryAttempts = 0;
+    return IsDeviceLost(_lastPresentResult) ? RecoverFrame(_lastPresentResult) : _lastPresentResult;
+}
+
+HRESULT Renderer::RecoverFrame(HRESULT cause) noexcept
+{
+    const HRESULT recovery = RecoverDevice(cause);
+    return SUCCEEDED(recovery) ? S_FALSE : recovery;
+}
+
+HRESULT Renderer::RecoverDevice(HRESULT cause) noexcept
+{
+    constexpr uint32_t maximumAttempts = 3;
+    const bool primaryVisible          = _dashboardHost && _dashboardHost->WidgetsVisible();
+    const bool transitionVisible       = _transitionDashboardHost && _transitionDashboardHost->WidgetsVisible();
+    while (_recoveryAttempts < maximumAttempts)
+    {
+        ++_recoveryAttempts;
+        // A device can be recreated successfully and immediately fail again. Only a successful Present renews the budget.
+        if (_recoveryAttempts == maximumAttempts && ! _forceWarp && ! _recoveryWarp)
+        {
+            _recoveryWarp = true;
+            MonitorDiagnostics::Write(RedXeLogLevelWarning, L"Repeated Direct3D device loss; making the final recovery attempt with WARP.");
+        }
+        else
+        {
+            MonitorDiagnostics::Write(RedXeLogLevelWarning, L"Direct3D device lost; rebuilding graphics resources.");
+        }
+        HRESULT result = CreateDeviceResources();
+        if (SUCCEEDED(result) && ! _suspended && _dashboardHost)
+            result = _dashboardHost->SetWidgetsVisible(primaryVisible);
+        if (SUCCEEDED(result) && ! _suspended && _transitionDashboardHost)
+            result = _transitionDashboardHost->SetWidgetsVisible(transitionVisible);
+        if (! IsDeviceLost(result))
+            return result;
+        cause = result;
+    }
+    (void)RedXeHostLog(PluginHost::Instance().Interface(),
+                       RedXeLogLevelError,
+                       nullptr,
+                       nullptr,
+                       "device-recovery-exhausted",
+                       "Direct3D device loss continued through the recovery budget.",
+                       cause);
+    return cause;
 }
 
 void Renderer::ReleaseDeviceResources() noexcept

@@ -11,6 +11,7 @@ $repository=Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $changesScratch = Join-Path $repository '.build/changelog-fixtures'
 [void][IO.Directory]::CreateDirectory($changesScratch)
 & (Join-Path $repository 'Tools/Test-ChangelogWorkflow.ps1') -ScratchRoot $changesScratch
+& (Join-Path $PSScriptRoot 'PairedWorktree.Tests.ps1')
 # The restore contract checks the pinned source's VisualStudio helper. Independent
 # tooling runs before a product build too, so establish that source-only prerequisite.
 Import-Module (Join-Path $repository 'Build/DxUiRestore.psm1') -Force

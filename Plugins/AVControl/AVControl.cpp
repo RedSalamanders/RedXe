@@ -26,9 +26,13 @@ constexpr RedXeWidgetTypeDescriptor WidgetType{
     sizeof(RedXeWidgetTypeDescriptor), TypeId, L"AV Control", L"Live output, microphone and camera controls", 640, 360, 160, 180, RedXeWidgetFlagNone};
 wil::com_ptr_nothrow<Coordinator> coordinator;
 std::weak_ptr<DxUi::GraphicsDevice> graphics;
+#if defined(ENABLE_TESTS)
 bool syntheticBackend           = false;
 bool failNextProviderAllocation = false;
-uint32_t providerCount          = 0;
+#else
+constexpr bool syntheticBackend = false;
+#endif
+uint32_t providerCount = 0;
 class Widget;
 Widget* probeWidgets = nullptr;
 
@@ -678,7 +682,9 @@ HRESULT CreateProvider(REFIID iid, const RedXeFactoryOptions* options, IRedXeHos
     wil::com_ptr_nothrow<Coordinator> runtime;
     RETURN_IF_FAILED(GetCoordinator(host, runtime));
     Provider* provider = nullptr;
+#if defined(ENABLE_TESTS)
     if (! std::exchange(failNextProviderAllocation, false))
+#endif
         provider = new (std::nothrow) Provider(std::move(runtime), configuration, RedXeBackgroundRgb(options));
     if (! provider)
     {
@@ -707,7 +713,9 @@ extern "C" void __stdcall RedXePluginShutdown() noexcept
 {
     AVControl::coordinator.reset();
     AVControl::graphics.reset();
+#if defined(ENABLE_TESTS)
     AVControl::failNextProviderAllocation = false;
+#endif
 }
 extern "C" HRESULT __stdcall RedXeAVControlQueryProbeStatistics(AVControl::ProbeStatistics* statistics) noexcept
 {
@@ -717,6 +725,7 @@ extern "C" HRESULT __stdcall RedXeAVControlQueryProbeStatistics(AVControl::Probe
         return E_INVALIDARG;
     return AVControl::Widget::QueryProbeStatistics(*statistics);
 }
+#if defined(ENABLE_TESTS)
 extern "C" HRESULT __stdcall RedXeAVControlUseSyntheticBackend(BOOL enabled) noexcept
 {
     if (AVControl::providerCount || AVControl::coordinator)
@@ -743,3 +752,4 @@ extern "C" HRESULT __stdcall RedXeAVControlTestSnapshot(AVControl::Inventory* in
     *inventory = AVControl::coordinator->Current();
     return S_OK;
 }
+#endif

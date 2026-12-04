@@ -1,6 +1,8 @@
 #define REDMONITOR_DEFINE_PROVIDER
 #include "MonitorDiagnostics.h"
 #include "PlugInterfaces/Host.h"
+#include "RedXe/resource.h"
+#include "Resources.h"
 #include <RedMonitor/Client.h>
 #include <exception>
 #include <new>
@@ -59,11 +61,8 @@ std::wstring MonitorDiagnostics::DescribeLaunchFailure(unsigned long error)
     if (error == ERROR_FILE_NOT_FOUND)
     {
         // Client.h discovery: only these two production Release images, never PATH or a build output.
-        return L"RedMonitor is not installed: no Release RedMonitor.exe in %LocalAppData%\\Programs\\RedMonitor or "
-               L"%ProgramFiles%\\RedMonitor. Install it from https://github.com/RedSalamanders/RedMonitor/releases, or "
-               L"build its package from that repository until it publishes one.\n";
+        return RedXeResources::LoadStringResource(nullptr, IDS_COMMAND_MONITOR_MISSING) + L"\n";
     }
-    std::wstring text  = L"RedMonitor could not be started";
     wchar_t* reason    = nullptr;
     const DWORD length = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
                                         nullptr,
@@ -76,13 +75,9 @@ std::wstring MonitorDiagnostics::DescribeLaunchFailure(unsigned long error)
     std::wstring_view message(reason ? reason : L"", length);
     while (! message.empty() && (message.back() == L'\n' || message.back() == L'\r' || message.back() == L'.'))
         message.remove_suffix(1);
-    if (! message.empty())
-    {
-        text += L": ";
-        text += message;
-    }
-    text += L" (error " + std::to_wstring(error) + L").\n";
-    return text;
+    return (message.empty() ? RedXeResources::FormatStringResource(nullptr, IDS_COMMAND_MONITOR_FAILED, error)
+                            : RedXeResources::FormatStringResource(nullptr, IDS_COMMAND_MONITOR_FAILED_REASON, message, error)) +
+           L"\n";
 }
 int MonitorDiagnostics::RunProbe() noexcept
 {
@@ -99,14 +94,11 @@ int MonitorDiagnostics::RunProbe() noexcept
                ? 0
                : 2;
 }
-const wchar_t* MonitorDiagnostics::DescribeProbeResult(int exitCode) noexcept
+std::wstring MonitorDiagnostics::DescribeProbeResult(int exitCode)
 {
-    switch (exitCode)
-    {
-        case 0: return L"RedMonitor probe: a listener received the test messages.\n";
-        case 1: return L"RedMonitor probe: the RedMonitor ETW provider could not be registered.\n";
-        default: return L"RedMonitor probe: no RedMonitor listener within 2 seconds, or ETW refused a test message.\n";
-    }
+    const auto id = static_cast<UINT>(exitCode == 0 ? IDS_COMMAND_MONITOR_PROBE_RECEIVED
+                                                    : (exitCode == 1 ? IDS_COMMAND_MONITOR_PROBE_PROVIDER : IDS_COMMAND_MONITOR_PROBE_LISTENER));
+    return RedXeResources::LoadStringResource(nullptr, id) + L"\n";
 }
 void MonitorDiagnostics::QueueOptionalDebugViewerLaunch() noexcept
 {

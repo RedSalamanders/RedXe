@@ -25,7 +25,7 @@ HRESULT TestContinuousFrameRateSettings() noexcept
         equivalent.sourceDocument      = display.sourceDocument;
         if (equivalent != display)
             return E_FAIL;
-        for (const std::string_view value : std::array{"null", "true", "0", "60", "30.0", "30e0", "-30", "\"30\"", "\"Display\"", "{}", "[]", "Infinity"})
+        for (const std::string_view value : std::array{"null", "true", "0", "60", "30.0", "30e0", "-30", "\"30\"", "\"Display\"", "{}", "[]"})
         {
             const std::string document = "{\"version\":{\"major\":5,\"minor\":4},\"continuousFrameRate\":" + std::string(value) + ",\"pages\":[{}]}";
             AppSettings candidate      = limited;
@@ -33,6 +33,9 @@ HRESULT TestContinuousFrameRateSettings() noexcept
                 return E_FAIL;
         }
         SettingsParseDiagnostic diagnostic;
+        if (SUCCEEDED(ParseAppSettingsJsonDetailed(R"({version:{major:5},continuousFrameRate:Infinity,pages:[{}]})", display, diagnostic)) ||
+            diagnostic.path != "$.continuousFrameRate" || diagnostic.message.find("finite") == std::string::npos)
+            return E_FAIL;
         AppSettings duplicate = limited;
         if (SUCCEEDED(ParseAppSettingsJsonDetailed(
                 R"({"version":{"major":5,"minor":4},"continuousFrameRate":30,"continuousFrameRate":"display","pages":[{}]})", duplicate, diagnostic)) ||

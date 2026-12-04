@@ -121,6 +121,10 @@ uses the automatic read-only job token in CI and works anonymously locally. API 
 limiting produces an advisory notice and leaves the exact pin unchanged.
 
 Build outputs remain under `.build/<Platform>/<Configuration>/`, with intermediates under `.build/Intermediate/`.
+Release enables the AVControl synthetic backend exports and shader diagnostics only through `build.ps1 -EnableTests`.
+The test runner and native regression adapter select that mode. Package builds use `-ProductionOnly` with test
+entrypoints off. Ordinary Release can build the test projects for compilation coverage. Run the enabled profile
+before executing suites that load the test entrypoints.
 `build.ps1 -Analyze` rebuilds with MSVC code analysis enabled on the selected platform and configuration. It keeps
 diagnostic binaries and intermediate reports under `.build/analysis/` and writes a separate analysis log under
 `.build/logs/`. Build and analysis diagnostics follow the usual warning policy. The analysis run publishes no

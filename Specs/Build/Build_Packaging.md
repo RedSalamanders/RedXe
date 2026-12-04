@@ -86,7 +86,7 @@ The package MUST contain, with forward-slash entry names and no directory entrie
 | `RedMonitor-LICENSE.txt` | the MIT section of `ThirdParty/RedMonitor/LICENSE.txt`, extracted at package time (required) |
 
 - Every DLL named in `RedXe/BundledPlugins.h`, the AV Control helpers (`AVControlBroker.exe`,
-  `AVControlCamera.dll`, `AVControlCameraSetup.exe`), `WeatherLocation.exe`, `libcurl.dll`, `Plugins/yyjson.dll`,
+  `AVControlCamera.dll`, `AVControlCameraSetup.exe`), `WeatherLocation.exe`, `libcurl.dll`, its pinned Release `z.dll`, `Plugins/yyjson.dll`,
   the Weather Icons font and its `OFL.txt`, and `msvcp140.dll`, `msvcp140_atomic_wait.dll`, `vcruntime140.dll`,
   `vcruntime140_1.dll` at both levels are required. A missing required entry fails packaging.
 - Build artifacts, `*Tests.exe`, `SystemDataPhase0.exe`, and anything under `Plugins/ZoomSdk/` are forbidden.
@@ -105,7 +105,9 @@ The package MUST contain, with forward-slash entry names and no directory entrie
   a fresh directory, its entry list is checked against the rules above, the packaged `RedMonitor-LICENSE.txt` is
   checked to be exactly the MIT section, and when the host can run the platform
   (`x64` on x64/ARM64 Windows, `ARM64` only on ARM64 Windows) the packaged `RedXe.exe --self-test --warp` MUST exit
-  0 and `RedXeLauncher.exe --help` MUST exit 0 with the help text. Both run through `Invoke-RedXeStreamingProcess`
+  0. A second hidden WARP run uses Weather as the only widget and checks successful loading and drawing from that
+  extraction. `RedXeLauncher.exe --help` MUST relay the help text and exit 0. A missing operand and a switch-shaped
+  operand MUST relay the child's diagnostic and exit 2. These run through `Invoke-RedXeStreamingProcess`
   with a time budget (fifteen and two minutes) and a log under `.build/logs/`, which outlives the extraction; the
   extraction is removed afterwards.
 

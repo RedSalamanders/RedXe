@@ -75,6 +75,7 @@ function Test-NativeChromeResources {
     $base = Read-StringTable (Join-Path $root 'ChromeStrings.rc2') -Source -Included
     foreach ($entry in @(
         @{ Path = (Join-Path $root 'RedXe.rc'); Include = '#include "ChromeStrings.rc2"' },
+        @{ Path = (Join-Path $PSScriptRoot 'RedXeLauncher/RedXeLauncher.rc'); Include = '#include "../RedXe/ChromeStrings.rc2"' },
         @{ Path = (Join-Path $PSScriptRoot 'Tests/HostPluginTests/HostPluginTests.rc'); Include = '#include "../../RedXe/ChromeStrings.rc2"' }
     )) {
         $parent = [IO.File]::ReadAllText($entry.Path, $encoding)
@@ -82,6 +83,9 @@ function Test-NativeChromeResources {
         $include = $parent.IndexOf($entry.Include, [StringComparison]::Ordinal)
         if (-not $pragma.Success -or $include -lt ($pragma.Index + $pragma.Length)) {
             throw "$($entry.Path) must include the shared resource strings after its UTF-8 code page pragma."
+        }
+        if ($parent -notmatch '(?m)^#include "[^\r\n]*Lang/fr-FR/Strings\.rc"\s*$') {
+            throw "$($entry.Path) must compile the French resource table."
         }
     }
     $ids = [Collections.Generic.Dictionary[string, int]]::new([StringComparer]::Ordinal)
@@ -99,10 +103,28 @@ function Test-NativeChromeResources {
     foreach ($id in $ids.Keys) {
         if (-not $base.ContainsKey($id)) { throw "$id lacks a base string." }
     }
-    foreach ($file in Get-ChildItem -LiteralPath $root -File | Where-Object { $_.Extension -in '.cpp','.h' -and $_.Name -cne 'resource.h' }) {
+    $sources = @($root, (Join-Path $PSScriptRoot 'RedXeLauncher'), (Join-Path $PSScriptRoot 'Common'))
+    foreach ($file in Get-ChildItem -LiteralPath $sources -File | Where-Object { $_.Extension -in '.cpp','.h' -and $_.Name -cne 'resource.h' }) {
         $text = [IO.File]::ReadAllText($file.FullName, $encoding)
         foreach ($match in [regex]::Matches($text, '\bIDS_[A-Z0-9_]+\b')) {
             if (-not $base.ContainsKey($match.Value)) { throw "$($file.Name) uses an undefined base string $($match.Value)." }
+        }
+    }
+    $trayResources = [IO.File]::ReadAllText((Join-Path $root 'RedXe.rc'), $encoding)
+    $menu = [regex]::Match($trayResources, '(?ms)^IDR_TRAY_MENU[ \t]+MENU\s+BEGIN\s+POPUP\s+"[^"\r\n]+"\s+BEGIN\r?\n(?<body>.*?)^[ \t]+END\s+END\b')
+    $items = @($menu.Groups['body'].Value.Trim() -split '\r?\n')
+    $commands = @('IDM_TRAY_EDIT_SETTINGS', 'IDM_TRAY_EXIT')
+    $mnemonics = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    if (!$menu.Success -or $items.Count -ne 3 -or $items[1].Trim() -cne 'MENUITEM SEPARATOR') {
+        throw 'RedXe.rc must define the tray popup with Edit settings and Exit separated by a divider.'
+    }
+    for ($index = 0; $index -lt $commands.Count; ++$index) {
+        if ($items[2 * $index] -cnotmatch '^\s*MENUITEM\s+"(?<label>[^"\r\n]+)"\s*,\s*(?<id>IDM_[A-Z_]+)\s*$' -or $Matches.id -cne $commands[$index]) {
+            throw "RedXe.rc is missing the tray command $($commands[$index])."
+        }
+        $accelerators = [regex]::Matches($Matches.label.Replace('&&', ''), '&(?<key>[\p{L}\p{N}])')
+        if ($accelerators.Count -ne 1 -or !$mnemonics.Add($accelerators[0].Groups['key'].Value)) {
+            throw "RedXe.rc must have one distinct tray mnemonic for $($commands[$index])."
         }
     }
     $languages = Join-Path $root 'Lang'
@@ -125,10 +147,14 @@ try {
     Test-CiProjectConfiguration $context
     & (Join-Path $EngineRoot 'Tools/Test-Workflows.ps1') -Root $PSScriptRoot
     $baseCommit = Resolve-CiCommit $PSScriptRoot $Base
+    Import-Module (Join-Path $EngineRoot 'Tools/Modules/Ci.Dependencies.psm1') -Scope Local -ErrorAction Stop
+    Test-CiVcpkgBaselineMovement -Root $PSScriptRoot -Base $baseCommit
+    & (Join-Path $EngineRoot 'Tools/Test-MemberNaming.ps1') -Root $PSScriptRoot
     Invoke-CiProjectScript -Context $context -Script 'Tools/Test-Changelog.ps1' -Arguments @('-Base', $baseCommit)
     Invoke-CiProjectScript -Context $context -Script 'validate-skills.ps1' -Arguments @()
     Invoke-CiProjectScript -Context $context -Script 'validate-specs.ps1' -Arguments @()
     Test-NativeChromeResources
+    if ($IsWindows) { & (Join-Path $EngineRoot 'Tools/Invoke-Formatting.ps1') -Root $PSScriptRoot -Base $baseCommit }
 }
 finally {
     [Environment]::SetEnvironmentVariable('CI_NATIVE_BUILDS_DISABLED', $(if ($null -eq $previous) { [NullString]::Value } else { $previous }), 'Process')

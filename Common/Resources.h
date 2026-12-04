@@ -8,6 +8,32 @@
 
 namespace RedXeResources
 {
+[[nodiscard]] inline std::wstring_view LoadStringResourceForLanguage(HMODULE module, UINT id, LANGID language) noexcept
+{
+    if (id > 0xFFFF)
+        return {};
+    const HMODULE instance = module ? module : GetModuleHandleW(nullptr);
+    const HRSRC resource   = instance ? FindResourceExW(instance, RT_STRING, MAKEINTRESOURCEW(id / 16 + 1), language) : nullptr;
+    if (! resource)
+        return {};
+    const auto* entry = static_cast<const wchar_t*>(LockResource(LoadResource(instance, resource)));
+    size_t units      = SizeofResource(instance, resource) / sizeof(wchar_t);
+    if (! entry)
+        return {};
+    for (UINT index = 0; index <= id % 16 && units != 0; ++index)
+    {
+        const auto length = static_cast<size_t>(*entry++);
+        --units;
+        if (length > units)
+            break;
+        if (index == id % 16)
+            return {entry, length};
+        entry += length;
+        units -= length;
+    }
+    return {};
+}
+
 [[nodiscard]] inline std::wstring_view LoadEmbeddedStringResourceView(HMODULE module, UINT id) noexcept
 {
     const HMODULE instance = module ? module : GetModuleHandleW(nullptr);
@@ -15,7 +41,8 @@ namespace RedXeResources
         return {};
     const wchar_t* value = nullptr;
     const int length     = LoadStringW(instance, id, reinterpret_cast<LPWSTR>(&value), 0);
-    return length > 0 && value ? std::wstring_view(value, static_cast<size_t>(length)) : std::wstring_view{};
+    return length > 0 && value ? std::wstring_view(value, static_cast<size_t>(length))
+                               : LoadStringResourceForLanguage(instance, id, MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US));
 }
 
 [[nodiscard]] inline std::wstring LoadEmbeddedStringResource(HMODULE module, UINT id) noexcept

@@ -69,12 +69,14 @@ signatures in any added satellite.
 | Release without active XENEON | Show the missing-display Yes/No warning. Yes creates the standard titled fallback window; No exits successfully without creating the main window. A default settings file installed at this start because it was missing carries the first-run dock ("First start without a XENEON"), so the Dock row applies instead. |
 | Self-test | Skip the startup display discovery and prompts, create the titled window hidden, validate its DPI-adjusted client dimensions, verify the WARP device and render one frame, switch the window's kind live into a non-reserving bar and back and roll back a failing combined reload while it stays hidden (each switch runs discovery, as a live one does), and exit 0 when every check passed. A failure exits 6 and names the check and any HRESULT on the debugger output and stderr. It opens no log directory, so the host's Warning and Error records go to stderr as JSONL lines (`Plugins_API.md`). A failed Debug runtime check ends the run with its report on stderr and exit code 3. Any other `abort()` exits 4. Both use the unattended failure handling in [`Build_Process.md`](../Build/Build_Process.md). |
 | Capture (`--capture <png> [--page <id>] [--widget <ordinal>] [--after <ms>]`, also `--screenshot`) | Run exactly as the configuration above prescribes (same discovery, placement, services, and frame loop), jump to the named page through the host `PageGoTo` action once the renderer is live and no settle runs, wait the delay (default 3000 ms, 1–120000) with the frame loop idle-waiting as usual, capture the main window through `Common/WindowCapture.cpp` on a capture worker (Windows.Graphics.Capture of an owned, visible window; a widget ordinal crops to that tile's `PixelBoundsAt` in client space, mapped through the DWM extended frame bounds), then close. The UI thread continues handling input and timers while capture waits for its first frame. Exit 0 only with the PNG written; 8 when the capture failed, when its worker could not start, and when the run ended before the PNG was written (the window closed during the delay or the capture, or a startup, graphics, or rendering failure ended the run first), with one `screenshot-failed` Warning record once the log is open (a failure before the settings load reaches only the debugger output). The run is unattended (`RedXeIsUnattendedRun`, as `--self-test` is) and MUST NOT wait on a modal box: the Release missing-display prompt is not shown and the titled fallback window is created as for its Yes; the settings fallback notice is one Warning record (`settings-fallback-notice`) instead of its box; the previous-crash notice is left for the next interactive start; a command-line error goes to the console or redirected output (exit 2); and a failure exit, whatever its code, is one Error record (`failure-exit`, naming the code) and a debugger line instead of the exit-code message box (`RedXeShowsExitCodeBox`). A failed Debug runtime check ends the run with exit code 3, and any other `abort()` with exit code 4 (`Common/FailureReports.h`). A worker still capturing when the window closes is joined and its result decides the exit code. Only this command-line mode closes after the capture; the `redxe.screenshot` action shares the pipeline and keeps RedXe running (`Plugins_Actions.md`). It MUST NOT activate, move, or resize the window, move the cursor, or send input. |
-| Crash probe (`--crash-probe <directory>`) | Raise the deterministic test fault before application or plugin initialization in an existing isolated build directory. Legacy commands remain available. [Crash contract](../Core/Core_CrashHandling.md#deterministic-crash-harness) |
+| Crash probe (`--crash-probe <directory>`, `--crash-test`, `--crash-test-stack-overflow`, `--crash-test-worker`) | Raise a deliberate main-thread, stack-overflow or worker fault before application or plugin initialization in an existing isolated build directory. The `--crash-test` modes use `--crash-test-directory=<dir>`. [Crash contract](../Core/Core_CrashHandling.md#deterministic-crash-harness) |
 | Dock (`dock.edge` other than `none`, or `--dock <edge>[@<monitor>]`) | Debug and Release alike: create the dock window kind below on the selected monitor instead of the row that would otherwise apply, and skip the missing-display prompt. A live reload that turns the dock on or off switches the running window between this row and the one that would otherwise apply ("Switching the window kind"). `--self-test` ignores the document's and the command line's dock; only its window-kind check switches its hidden window. |
 | Help (`--help`, `-h`, `/?`, `-?`) | Print the command-line catalog and exit 0 before any other switch is read: to the console the process was started from (a GUI process attaches to its parent's), to a redirected stdout as UTF-8, or, without either, to a message box, except when `--self-test` or `--screenshot` is on the line: help still wins over them, but their caller never waits on a box, so the catalog then reaches only the debugger output. Every other token on the line MUST be a catalogued switch or the value of one; the first unknown token is a command-line error (exit 2, `Unknown argument "<token>". Run RedXe.exe --help for the command line.`) shown the same way, so never as a message box when `--self-test` or `--screenshot` is on the line. |
 
 The command line is declared once in `RedXe/CommandLine.h`: the catalog `--help` prints and the names `Main.cpp`
-parses through, so a switch cannot exist without an entry. Adding, renaming, or removing a switch changes that
+parses through. A declared separate-value switch consumes its next token even when it resembles `--help`. The
+launcher waits for the child's result on an unknown switch, an absent required operand or a one-shot command.
+Application errors and the launcher's own diagnostics use native string resources. Adding, renaming, or removing a switch changes that
 catalog, the "Command line" section of `docs/usage.md`, and the owning row of this table in the same change;
 `SettingsTests` pins the catalog (unique well-formed names, every entry printed, the help aliases, the unknown-token
 scanner, and the description of a run without switches, which names the bar a `dock` makes and the first-run bar)
@@ -560,16 +562,17 @@ the repository test entrypoint MUST validate the version fields without desktop 
   Windows 10, every test binary that creates native containers embeds an equivalent compatibility manifest
   (`Tests/HostPluginTests/HostPluginTests.manifest`), and the self-test creates one layered child and fails when the
   system rejects it.
-- `Application` MUST use window visibility, minimization, DWM cloak state and `GUID_SESSION_DISPLAY_STATUS` to
-  schedule frames. While the window is hidden, minimized or cloaked, or the session display is off, it MUST drain
-  pending work and wait without frame construction or presentation. Show, restore, uncloak and display-on events
-  resume scheduling when the other conditions permit it.
+- `Application` schedules frames using window visibility, minimization, DWM cloak state, `GUID_SESSION_DISPLAY_STATUS`
+  and Windows notifications for its own session. Hidden, minimized, cloaked, display-off, locked and disconnected
+  states drain messages and block both presentation waits. Show, restore, uncloak, display-on, unlock and reconnect
+  make one current frame eligible when all conditions permit it. Dock minimization suspends the renderer, whose
+  full-bar size is restored on the next restore event.
 - Host-owned native-widget child containers MUST use the same physical design-canvas transform as GPU viewports.
   Resize and `WM_DPICHANGED` MUST reposition them and report the destination DPI. Hidden, minimized, display-off and
   cloaked states MUST hide and quiesce them before the host blocks.
-- The main window receives DWM cloak and uncloak events through an owner-thread notification. The first eligible
-  frame after uncloaking is invalidated. The renderer treats a DXGI occlusion status as a successful presentation
-  result. Frame scheduling depends on the window and display signals above.
+- The main window receives DWM cloak and uncloak events through a WinEvent hook scoped to the process and checked
+  against the registered HWND. Ordinary overlap leaves frame scheduling with the window and session signals above.
+  A flip-model chain has no `DXGI_STATUS_OCCLUDED` signal for ordinary overlap.
 - Adapter of output: `Renderer` MUST create the Direct3D device on the hardware adapter whose DXGI output scans out
   the monitor returned by `MonitorFromWindow` for the top-level window, so a XENEON attached to an integrated GPU is
   driven by that GPU and never through a cross-adapter DWM copy. `Application` MUST re-check that adapter on
@@ -579,7 +582,9 @@ the repository test entrypoint MUST validate the version fields without desktop 
   logs one `device-created` record. The policy and its budgets are owned by
   `Specs/Core/Core_PerformanceAndResources.md`.
 - The renderer's device-loss path handles `DXGI_ERROR_DEVICE_REMOVED`, `DXGI_ERROR_DEVICE_RESET`,
-  `DXGI_ERROR_DEVICE_HUNG` and `DXGI_ERROR_DRIVER_INTERNAL_ERROR`.
+  `DXGI_ERROR_DEVICE_HUNG` and `DXGI_ERROR_DRIVER_INTERNAL_ERROR`. Recovery shares one budget of three attempts
+  across preparation, rendering and rebuild. The last attempt uses WARP. A completed `S_OK` present clears the
+  count. Exhaustion reports the current failure and closes through the host's runtime failure path.
 - Escape and `WM_CLOSE` close the application through the HWND owner.
 - Session end: `WM_QUERYENDSESSION` MUST return `TRUE`; RedXe never vetoes or delays a sign-out, restart, or
   shutdown. Windows may end the process as soon as `WM_ENDSESSION` with `wParam` `TRUE` returns, without `WM_CLOSE`
@@ -648,8 +653,9 @@ Native-window composition changes additionally require a live launch with a nati
 MUST remain visible and animated while the surrounding Direct3D widgets continue presenting.
 
 Scheduling-policy changes MUST extend `HostPluginTests` and its pure scheduler decision table. The automated cases
-must prove that hidden, minimized/suspended, session-display-off, and fully occluded states wait for a message, that
-occlusion probes occur only after a DXGI status notification, and that static content sleeps after its clean frame.
+must prove that hidden, minimized/suspended, session-display-off, locked, disconnected and cloaked states wait for a
+message, and that static content sleeps after its clean frame. Qualify actual session transitions separately from
+injected notifications and measure ordinary window overlap independently from compositor cloaking.
 Changes to the operating-system notification registration or message wiring outside that decision seam additionally
 require a live inactive/resume check.
 

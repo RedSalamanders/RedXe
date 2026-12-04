@@ -1,6 +1,8 @@
 #include "AccessibilityHost.h"
 #include "AccessibilityValidation.h"
+#include "Common/Resources.h"
 #include "PlugInterfaces/FactoryImpl.h"
+#include "resource.h"
 #include <UIAutomation.h>
 #include <array>
 #include <atomic>
@@ -177,7 +179,8 @@ struct AccessibilityHost::Root final : RedXeComObject<Root, IRawElementProviderS
             return UIA_E_ELEMENTNOTAVAILABLE;
         if (id == UIA_NamePropertyId)
         {
-            result->bstrVal = SysAllocString(L"RedXe dashboard");
+            const auto title = RedXeResources::LoadEmbeddedStringResourceView(nullptr, IDS_ACCESSIBILITY_DASHBOARD);
+            result->bstrVal  = title.empty() ? SysAllocString(L"RedXe dashboard") : SysAllocStringLen(title.data(), static_cast<UINT>(title.size()));
             if (! result->bstrVal)
                 return E_OUTOFMEMORY;
             result->vt = VT_BSTR;

@@ -68,6 +68,7 @@ uint32_t FormatRuntimeProbeLine(const RuntimeProbeSample& s, char* line, size_t 
                                     "\"pid\":%lu,\"tick\":%llu,\"ms\":%llu,\"sample_us\":%llu,\"page\":%u,\"state\":%u,\"deadline\":%llu,"
                                     "\"process\":[%u,%llu,%llu,%llu,%llu,%llu,%lu,%lu,%lu,%lu,%lu],"
                                     "\"present\":[%llu,%u,%u,%u,%u,%u,%u,%u,%u,%llu,%llu],"
+                                    "\"frame_wait\":[%u,%u,%u],"
                                     "\"local\":[%u,%llu,%llu,%llu,%llu],\"nonlocal\":[%u,%llu,%llu,%llu,%llu],"
                                     "\"av\":[%u,%u,%llu,%llu,%llu,%llu,%llu,%llu,%llu]}\n",
                                     utc.wYear,
@@ -106,6 +107,9 @@ uint32_t FormatRuntimeProbeLine(const RuntimeProbeSample& s, char* line, size_t 
                                     s.syncRefreshDelta,
                                     s.syncQpcDelta,
                                     s.syncGpuDelta,
+                                    static_cast<uint32_t>(g.lastPresentResult),
+                                    s.bufferReadyWakes,
+                                    s.capDeadlineWakes,
                                     static_cast<uint32_t>(g.localResult),
                                     g.local.Budget,
                                     g.local.CurrentUsage,

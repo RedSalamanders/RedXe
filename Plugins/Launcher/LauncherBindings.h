@@ -24,7 +24,7 @@ inline constexpr uint32_t kMaximumIconBytes = 260;
 // A Segoe Fluent Icons glyph name ("Video") or "png:<absolute path>".
 [[nodiscard]] inline bool IsIconSyntax(std::string_view icon) noexcept
 {
-    if (icon.empty() || icon.size() > kMaximumIconBytes)
+    if (icon.empty() || icon.size() > kMaximumIconBytes || icon.find('\0') != std::string_view::npos)
     {
         return false;
     }
@@ -106,7 +106,8 @@ struct ShortcutItem final
                 return false;
             }
             const std::string_view action(yyjson_get_str(value), yyjson_get_len(value));
-            if (action == "none" || ! RedXeIsActionNameSyntax(action.data()) || (isKnownAction && ! isKnownAction(action)))
+            if (action == "none" || action.find('\0') != std::string_view::npos || ! RedXeIsActionNameSyntax(action.data()) ||
+                (isKnownAction && ! isKnownAction(action)))
             {
                 *error = "action is not a known action name.";
                 return false;
@@ -121,7 +122,12 @@ struct ShortcutItem final
                 return false;
             }
             parsed.target = std::string_view(yyjson_get_str(value), yyjson_get_len(value));
-            sawTarget     = true;
+            if (parsed.target.find('\0') != std::string_view::npos)
+            {
+                *error = "target cannot contain an embedded NUL.";
+                return false;
+            }
+            sawTarget = true;
         }
         else if (name == "icon")
         {

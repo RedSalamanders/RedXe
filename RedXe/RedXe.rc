@@ -52,3 +52,4 @@ BEGIN
 END
 
 #include "ChromeStrings.rc2"
+#include "Lang/fr-FR/Strings.rc"

@@ -9,7 +9,7 @@ inline constexpr int kCrashExitCode              = 127;
 inline constexpr size_t kCrashNoticePathCapacity = 1024;
 
 void Install() noexcept;
-void EnableInteractiveReports() noexcept;
+void EnableReports() noexcept;
 void RetainRecentReports(const wchar_t* directory) noexcept;
 [[nodiscard]] bool TakePendingNotice(bool interactive, wchar_t (&dumpPath)[kCrashNoticePathCapacity]) noexcept;
 
@@ -21,4 +21,5 @@ void ShowPreviousCrashUiIfPresent(HWND ownerWindow) noexcept;
 
 [[noreturn]] void TriggerCrashTest() noexcept;
 [[noreturn]] void TriggerStackOverflowCrashTest() noexcept;
+[[nodiscard]] HRESULT TriggerWorkerCrashTest() noexcept;
 } // namespace CrashHandler

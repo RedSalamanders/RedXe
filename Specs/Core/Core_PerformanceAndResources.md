@@ -267,13 +267,17 @@ or state change is pending. Normal operating-system scheduling noise is outside 
   invalidation and active page/overlay/dock motion bypass the cap. Late frames start a fresh interval without catch-up.
   Hidden states discard/cancel the deadline; disabling the cap releases its timer. Diagnostic timeout alone requests
   no frame. `"display"` and omitted settings retain the existing frame policy and allocate no cap timer.
-  Hidden, minimized, suspended, or display-off
+  Hidden, minimized, suspended, cloaked, locked, disconnected or display-off
   rendering must block on events and must not build or present a frame because an unrelated message was dispatched.
   An active page pan, settle, or staged neighbor is visible motion: the host MUST keep presenting so widget animation
   and the page-scroll ease continue. A raise or dismiss settle is the same class of visible motion and MUST keep
   presenting until it completes; settled overlay chrome MUST NOT add a periodic wake. Close-control hover is
   event-driven GDI on the overlay HWND and MUST NOT start a timer or a host Present. A host-owned native child covering
   the swap chain MUST NOT be treated as DXGI occlusion.
+  The flip-model chain does not signal ordinary window overlap. Only authoritative window, compositor, display,
+  and session states suppress presentation. Both wait paths share that admission check. Finite scheduled waits clamp
+  below `INFINITE`. A recoverable device loss skips the interrupted frame, rebuilds device-owned plugin resources
+  within a three-attempt budget, and re-arms one current frame. The budget renews on a successful `Present`.
 - The screen-edge dock (`Specs/UI/UI_Windowing.md`) adds no periodic wake-up in any state. An autohide
   reveal or hide never calls `ResizeBuffers`, recomputes the layout, calls `OnTargetSizeChanged`, or allocates, because
   the dock swap chain keeps the full bar size under `DXGI_SCALING_NONE`. With `animationMilliseconds` 0 it is one
@@ -789,13 +793,14 @@ The numeric arrays keep even maximum-width values within one logger slot:
 | --- | --- |
 | `process` | validity bits; private bytes; working-set bytes; peak commit (`PeakPagefileUsage`); peak working set; cumulative kernel+user CPU in 100 ns; handles; threads; GDI objects; USER objects; mapped modules |
 | `present` | swap-chain generation; GetLastPresentCount HRESULT; cumulative count; delta-validity bits; interval count; GetFrameStatistics HRESULT; PresentCount delta; PresentRefreshCount delta; SyncRefreshCount delta; SyncQPCTime delta; SyncGPUTime delta |
+| `frame_wait` | previous actual Present HRESULT; cumulative frame-latency signals consumed; cumulative 30 fps deadline signals consumed |
 | `local`, `nonlocal` | QueryVideoMemoryInfo HRESULT; budget; current usage; available reservation; current reservation (bytes, adapter node 0) |
 | `av` | query HRESULT; live widgets; preparations; composites; surface bytes; summed per-view replacement peaks; surface allocations; cached brushes; cached text formats |
 
 HRESULTs are unsigned 32-bit values. Only S_OK (0) supplies a successful value; AV S_FALSE (1) means the module is
 absent. Process validity bits 0–6 correspond to memory, CPU, handles, threads, modules, GDI and USER queries. Host
-state bits 0–8 mean continuous, visible, display on, renderer suspended, window cloaked, dock hidden, navigation,
-overlay/dock motion and an active raised widget. The raised bit remains set through raise/dismiss motion and clears
+state bits 0–11 mean continuous, visible, display on, renderer suspended, window cloaked, dock hidden, navigation,
+overlay/dock motion, a raised widget, session locked, session disconnected and minimized. The raised bit remains set through raise/dismiss motion and clears
 when dismissal completes; with motion clear it identifies a settled raised widget. Consumers MUST tolerate unknown
 state bits. Visible is the host's show state and can remain set while minimized; renderer suspended identifies that
 inactive case. Present delta bits 0/1 mean count/statistics deltas. A first sample, resize/recreation,
@@ -891,6 +896,9 @@ remain with the AV owner.
   retains all five raw rounds per scenario, the linked DxUi and AV executable hashes, and machine context.
   Report the median per observation and the candidate minus baseline difference between each block's two-observation
   means for timing, throughput, and memory. Retain `.build/paired-av/<study>/evidence` on failure.
+  The runner records each owned detached checkout and preserves build provenance and logs before cleanup.
+  On success or failure it removes its clean worktrees, leaves dirty or locked ones with a reason, and supports
+  `-RetainWorktrees` for inspection.
   Review control variation and the scoped AV budgets before accepting a measured change. Display topology,
   present and input timing, and physical AV/XENEON behavior have their own qualification.
 - Debug and Release x64 WARP smoke tests must pass.

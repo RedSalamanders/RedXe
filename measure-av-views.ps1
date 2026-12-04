@@ -52,7 +52,7 @@ $platform = switch ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture
     default { throw 'Run measurements on native x64 or ARM64 Windows.' }
 }
 if (-not $SkipBuild) {
-    & (Join-Path $RepoRoot 'build.ps1') -Platform $platform -Configuration $Configuration -DxUiSdkInputDescriptor $DxUiSdkInputDescriptor
+    & (Join-Path $RepoRoot 'build.ps1') -Platform $platform -Configuration $Configuration -EnableTests -DxUiSdkInputDescriptor $DxUiSdkInputDescriptor
     if ($LASTEXITCODE -ne 0) { throw "Measurement build failed: $LASTEXITCODE" }
 }
 # The pin and where its restore lives are the build scripts' (Build/DxUiRestore.psm1), so this reads them as they do.

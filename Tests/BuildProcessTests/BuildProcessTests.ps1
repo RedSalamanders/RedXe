@@ -885,8 +885,8 @@ foreach ($entryPoint in $entryPoints) {
 }
 $mainSource = [IO.File]::ReadAllText((Join-Path $repoRoot 'RedXe\Main.cpp'))
 $routedRun = [regex]::Match($mainSource,
-    'const bool unattended\s*=\s*RedXeIsUnattendedRun\(selfTest, screenshotSwitch\)\s*\|\|\s*crashProbe;\s*if \(unattended\)\s*\{\s*RedXeFailureReports::RouteAwayFromDialogs\(\);\s*\}')
-$firstArgumentCheck = $mainSource.IndexOf('RedXeIsHelpArgument(arguments')
+    'const bool unattended\s*=\s*RedXeIsUnattendedRun\(selfTest, screenshotSwitch\)\s*\|\|\s*crashModes\s*!=\s*0;\s*if \(unattended\)\s*\{\s*RedXeFailureReports::RouteAwayFromDialogs\(\);\s*\}')
+$firstArgumentCheck = $mainSource.IndexOf('if (RedXeHasSwitch(arguments.get(), argumentCount, RedXeSwitch::Help))')
 $applicationCreated = $mainSource.IndexOf('Application(instance, forceWarp)')
 if (-not $routedRun.Success -or $firstArgumentCheck -lt $routedRun.Index -or $applicationCreated -lt $routedRun.Index) {
     throw 'RedXe/Main.cpp must route an unattended run through RedXeFailureReports::RouteAwayFromDialogs() before its first argument check and before the Application exists.'

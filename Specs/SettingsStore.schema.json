@@ -56,7 +56,7 @@
       "required": ["major"],
       "properties": {
         "major": { "const": 5 },
-        "minor": { "type": "integer", "minimum": 0, "default": 0 }
+        "minor": { "type": "integer", "minimum": 0, "maximum": 4294967295, "default": 0 }
       }
     },
     "color": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },

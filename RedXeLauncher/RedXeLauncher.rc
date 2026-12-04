@@ -1,6 +1,8 @@
 #include "../Common/Version.h"
 #include <windows.h>
 
+#pragma code_page(65001)
+
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION REDXE_VERSION_NUMERIC
  PRODUCTVERSION REDXE_VERSION_NUMERIC
@@ -33,3 +35,6 @@ BEGIN
         VALUE "Translation", 0x0409, 1200
     END
 END
+
+#include "../RedXe/ChromeStrings.rc2"
+#include "../RedXe/Lang/fr-FR/Strings.rc"

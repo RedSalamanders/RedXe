@@ -828,29 +828,24 @@ template <size_t Count> [[nodiscard]] bool HasExactKeys(yyjson_val* object, cons
         const std::wstring pathText(path);
         const DWORD share = stamp ? FILE_SHARE_READ | FILE_SHARE_DELETE : FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
         wil::unique_hfile file{
-            CreateFileW(pathText.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
+            CreateFileW(pathText.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
         if (! file)
         {
             return HRESULT_FROM_WIN32(GetLastError());
         }
 
         // An accepted version describes this open file and its bytes, even if the pathname is replaced while reading.
+        SettingsFileStamp current{};
+        if (const HRESULT result = ReadHandleStamp(file.get(), current); FAILED(result))
+            return result;
         if (stamp)
-        {
-            if (const HRESULT result = ReadHandleStamp(file.get(), *stamp); FAILED(result))
-                return result;
-        }
-        LARGE_INTEGER size{};
-        if (! GetFileSizeEx(file.get(), &size))
-        {
-            return HRESULT_FROM_WIN32(GetLastError());
-        }
-        if (size.QuadPart < 0 || static_cast<uint64_t>(size.QuadPart) > kMaximumSettingsBytes)
+            *stamp = current;
+        if (current.fileSize > kMaximumSettingsBytes)
         {
             return HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE);
         }
 
-        bytes.resize(static_cast<size_t>(size.QuadPart));
+        bytes.resize(static_cast<size_t>(current.fileSize));
         DWORD totalRead = 0;
         while (totalRead < bytes.size())
         {
@@ -1109,14 +1104,60 @@ SettingsWriteSeam g_settingsWriteSeam{};
     {
         return HRESULT_FROM_WIN32(GetLastError());
     }
+    if ((information.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0)
+        return HRESULT_FROM_WIN32(ERROR_CANT_ACCESS_FILE);
+
     SettingsFileStamp read{};
-    read.volumeSerialNumber = information.dwVolumeSerialNumber;
-    read.fileIndexHigh      = information.nFileIndexHigh;
-    read.fileIndexLow       = information.nFileIndexLow;
-    read.lastWriteTime      = (static_cast<uint64_t>(information.ftLastWriteTime.dwHighDateTime) << 32U) | information.ftLastWriteTime.dwLowDateTime;
-    read.fileSize           = (static_cast<uint64_t>(information.nFileSizeHigh) << 32U) | information.nFileSizeLow;
-    stamp                   = read;
+    FILE_ID_INFO identity{};
+    if (GetFileInformationByHandleEx(file, FileIdInfo, &identity, sizeof(identity)))
+    {
+        read.volumeSerialNumber  = identity.VolumeSerialNumber;
+        read.hasExtendedIdentity = true;
+        std::memcpy(read.fileId.data(), identity.FileId.Identifier, read.fileId.size());
+    }
+    else
+    {
+        const uint64_t legacyId = (static_cast<uint64_t>(information.nFileIndexHigh) << 32U) | information.nFileIndexLow;
+        read.volumeSerialNumber = information.dwVolumeSerialNumber;
+        std::memcpy(read.fileId.data(), &legacyId, sizeof(legacyId));
+    }
+    read.lastWriteTime = (static_cast<uint64_t>(information.ftLastWriteTime.dwHighDateTime) << 32U) | information.ftLastWriteTime.dwLowDateTime;
+    read.fileSize      = (static_cast<uint64_t>(information.nFileSizeHigh) << 32U) | information.nFileSizeLow;
+    stamp              = read;
     return S_OK;
+}
+
+// Some filesystems finalize the write time on close. A newly opened handle must prove both the object and its bytes.
+[[nodiscard]] bool ReadClassicSettingsStamp(const std::wstring& target,
+                                            const SettingsFileStamp& published,
+                                            std::string_view bytes,
+                                            SettingsFileStamp& current) noexcept
+{
+    wil::unique_hfile file{CreateFileW(target.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
+    if (! published.hasExtendedIdentity || ! file || FAILED(ReadHandleStamp(file.get(), current)) || ! current.hasExtendedIdentity ||
+        current.volumeSerialNumber != published.volumeSerialNumber || current.fileId != published.fileId || current.fileSize != bytes.size())
+        return false;
+
+    wchar_t fileSystem[16]{};
+    if (! GetVolumeInformationByHandleW(file.get(), nullptr, 0, nullptr, nullptr, nullptr, fileSystem, ARRAYSIZE(fileSystem)) ||
+        (std::wstring_view(fileSystem) != L"NTFS" && std::wstring_view(fileSystem) != L"ReFS"))
+        return false;
+
+    std::array<char, 4096> buffer{};
+    while (! bytes.empty())
+    {
+        DWORD read      = 0;
+        const auto size = static_cast<DWORD>(std::min(bytes.size(), buffer.size()));
+        if (! ReadFile(file.get(), buffer.data(), size, &read, nullptr) || read != size || std::memcmp(buffer.data(), bytes.data(), size) != 0)
+            return false;
+        bytes.remove_prefix(size);
+    }
+    return true;
+}
+
+[[nodiscard]] bool IsSettingsSharingError(HRESULT result) noexcept
+{
+    return result == HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION) || result == HRESULT_FROM_WIN32(ERROR_LOCK_VIOLATION);
 }
 
 [[nodiscard]] HRESULT RenameSettingsFile(HANDLE file, const std::wstring& target, bool posix, bool replaceExisting) noexcept
@@ -1216,9 +1257,9 @@ public:
     [[nodiscard]] HRESULT Rename(const std::wstring& target, bool posix, bool replaceExisting) noexcept
     {
 #if defined(REDXE_SETTINGS_TESTS)
-        if (posix && g_settingsWriteSeam.withoutPosixRename)
+        if (posix && FAILED(g_settingsWriteSeam.posixRenameFailure))
         {
-            return HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER);
+            return g_settingsWriteSeam.posixRenameFailure;
         }
 #endif
         if (const HRESULT result = RenameSettingsFile(_file.get(), target, posix, replaceExisting); FAILED(result))
@@ -1285,41 +1326,32 @@ private:
 // with POSIX semantics while the guard stays open; where the file system or Windows build has no POSIX rename, the
 // guard is released right before a classic replacement instead.
 // S_OK: committed, and `stamp` is the renamed file's stamp, read through the handle that renamed it before any other
-// program could open the file, or after a classic replacement once that handle closed (empty when that read failed).
-// S_FALSE: nothing was written, because target is missing, held, unreadable, or another file; `stamp` is its stamp
-// (zero when missing or unreadable). Otherwise the failure, and nothing was written.
+// program could open the file, or after proving identity and bytes following a classic close (empty without proof).
+// S_FALSE: nothing was written because the target is missing, held, or another revision. Otherwise return the error.
 [[nodiscard]] HRESULT ReplaceSettingsDocument(const std::wstring& target,
                                               const SettingsFileStamp& expected,
                                               std::string_view bytes,
                                               std::optional<SettingsFileStamp>& stamp) noexcept
 {
     stamp.reset();
-    const auto stillExpected = [&target, &expected, &stamp]() noexcept
+    const auto checkRevision = [&target, &expected, &stamp]() noexcept -> HRESULT
     {
         SettingsFileStamp current{};
-        if (QuerySettingsFileStamp(target, current) != S_OK)
-        {
-            current = SettingsFileStamp{};
-        }
-        stamp = current;
-        return current == expected;
+        const HRESULT result = QuerySettingsFileStamp(target, current);
+        stamp                = current;
+        return result == S_OK && current != expected ? S_FALSE : result;
     };
     wil::unique_hfile guard{CreateFileW(
-        target.c_str(), DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+        target.c_str(), DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
     if (! guard)
     {
-        // Held, missing, unreadable, or another file: the change waits. The expected file refusing the guard for any
-        // other reason (read-only, or its ACL) fails like a refused replacement.
-        const DWORD error       = GetLastError();
-        const bool expectedFile = stillExpected();
-        return error == ERROR_SHARING_VIOLATION || ! expectedFile ? S_FALSE : HRESULT_FROM_WIN32(error);
+        const HRESULT failedOpen = HRESULT_FROM_WIN32(GetLastError());
+        const HRESULT revision   = checkRevision();
+        return IsSettingsSharingError(failedOpen) || revision == S_FALSE ? S_FALSE : failedOpen;
     }
     SettingsFileStamp current{};
-    if (FAILED(ReadHandleStamp(guard.get(), current)))
-    {
-        stamp = SettingsFileStamp{};
-        return S_FALSE;
-    }
+    if (const HRESULT result = ReadHandleStamp(guard.get(), current); FAILED(result))
+        return result;
     if (current != expected)
     {
         stamp = current;
@@ -1339,13 +1371,11 @@ private:
 #endif
     // The guard shares delete, which the replacement needs, so another program can still replace, rename, or delete
     // the name meanwhile; that must not be undone. Only the moment between this check and the rename stays open.
-    if (! stillExpected())
-    {
-        return S_FALSE;
-    }
+    if (const HRESULT revision = checkRevision(); revision != S_OK)
+        return IsSettingsSharingError(revision) ? S_FALSE : revision;
     result           = temporary.Rename(target, true, true);
     const bool posix = result != HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER) && result != HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) &&
-                       result != HRESULT_FROM_WIN32(ERROR_INVALID_FUNCTION) && result != E_ACCESSDENIED;
+                       result != HRESULT_FROM_WIN32(ERROR_INVALID_FUNCTION);
     if (! posix)
     {
         // No POSIX rename here: a classic replacement refuses any open target, the guard included.
@@ -1356,22 +1386,21 @@ private:
             g_settingsWriteSeam.checkpoint(SettingsWritePhase::GuardReleased, g_settingsWriteSeam.context);
         }
 #endif
-        if (! stillExpected())
-        {
-            return S_FALSE;
-        }
+        if (const HRESULT revision = checkRevision(); revision != S_OK)
+            return IsSettingsSharingError(revision) ? S_FALSE : revision;
         result = temporary.Rename(target, false, true);
-        if (result == HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION) || result == E_ACCESSDENIED)
+        if (result == E_ACCESSDENIED)
         {
-            // Another program opened the file in the moment without the guard and holds it now, as one the guard
-            // could not open past: the change waits for a later persist instead of failing and rolling back.
-            (void)stillExpected();
-            return S_FALSE;
+            // A classic rename can report access denied for an open target. Defer only on evidence of contention.
+            const wil::unique_hfile probe{CreateFileW(target.c_str(), GENERIC_READ | DELETE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
+            if (! probe && IsSettingsSharingError(HRESULT_FROM_WIN32(GetLastError())))
+                result = HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION);
         }
     }
     if (FAILED(result))
     {
-        return result;
+        const HRESULT revision = checkRevision();
+        return revision == S_FALSE || IsSettingsSharingError(result) || IsSettingsSharingError(revision) ? S_FALSE : result;
     }
 #if defined(REDXE_SETTINGS_TESTS)
     if (g_settingsWriteSeam.checkpoint)
@@ -1379,20 +1408,24 @@ private:
         g_settingsWriteSeam.checkpoint(SettingsWritePhase::Renamed, g_settingsWriteSeam.context);
     }
 #endif
-    // After a classic replacement the guard is already gone, and the stamp waits for the renaming handle to close: a
-    // file system without POSIX rename (FAT, exFAT) may set the last write time only then.
-    if (! posix)
+    const bool readPublished = SUCCEEDED(temporary.ReadStamp(current));
+    stamp.reset();
+    if (posix)
     {
-        temporary.Close();
+        if (readPublished)
+            stamp = current;
+        return S_OK;
     }
-    if (posix ? SUCCEEDED(temporary.ReadStamp(current)) : QuerySettingsFileStamp(target, current) == S_OK)
+    temporary.Close();
+#if defined(REDXE_SETTINGS_TESTS)
+    if (g_settingsWriteSeam.checkpoint)
     {
-        stamp = current;
+        g_settingsWriteSeam.checkpoint(SettingsWritePhase::ClassicHandleClosed, g_settingsWriteSeam.context);
     }
-    else
-    {
-        stamp.reset();
-    }
+#endif
+    SettingsFileStamp reopened{};
+    if (readPublished && ReadClassicSettingsStamp(target, current, bytes, reopened))
+        stamp = reopened;
     return S_OK;
 }
 
@@ -2799,7 +2832,7 @@ HRESULT QuerySettingsFileStamp(std::wstring_view path, SettingsFileStamp& stamp)
                                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                            nullptr,
                                            OPEN_EXISTING,
-                                           FILE_ATTRIBUTE_NORMAL,
+                                           FILE_FLAG_OPEN_REPARSE_POINT,
                                            nullptr)};
         if (! file)
         {
@@ -3048,7 +3081,7 @@ HRESULT SettingsStore::Initialize(bool selfTest,
             {
                 _usedInitialFallback = true;
                 const UINT noticeId  = installResult == S_OK ? IDS_SETTINGS_RECOVERY_INSTALLED : IDS_SETTINGS_RECOVERY_PRESERVED;
-                _initialNotice = std::vformat(RedXeResources::LoadEmbeddedStringResourceView(nullptr, noticeId), std::make_wformat_args(backupPath.native()));
+                _initialNotice       = RedXeResources::FormatStringResource(nullptr, noticeId, backupPath.native());
             }
         }
         if (result == HRESULT_FROM_WIN32(ERROR_INVALID_DATA) || result == HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE))
@@ -3059,8 +3092,7 @@ HRESULT SettingsStore::Initialize(bool selfTest,
             _lastRejectedStamp     = stamp;
             if (! _initialNotice.empty())
                 _initialNotice += L"\n\n";
-            _initialNotice +=
-                std::vformat(RedXeResources::LoadEmbeddedStringResourceView(nullptr, IDS_SETTINGS_MANAGED_FALLBACK), std::make_wformat_args(_settingsPath));
+            _initialNotice += RedXeResources::FormatStringResource(nullptr, IDS_SETTINGS_MANAGED_FALLBACK, _settingsPath);
             if (! diagnostic.message.empty())
                 _initialNotice += L"\n\n" + FormatDiagnostic(diagnostic);
             return LoadAppSettingsFileCandidate(selectedTemplate.wstring(), settings);

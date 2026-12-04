@@ -28,7 +28,11 @@ struct RendererResourceTestAccess final
     }
     static HRESULT Recover(Renderer& renderer) noexcept
     {
-        return renderer.RecoverDevice();
+        return renderer.RecoverDevice(DXGI_ERROR_DEVICE_REMOVED);
+    }
+    static uint32_t RecoveryAttempts(const Renderer& renderer) noexcept
+    {
+        return renderer._recoveryAttempts;
     }
 };
 
@@ -46,6 +50,10 @@ struct PluginManagerGpuResourceTestAccess final
     static void ReplaceVisibility(PluginManager& plugins, IRedXeWidget* replacement) noexcept
     {
         plugins._widgets[0].widget = replacement;
+    }
+    static void ReplacePreparation(PluginManager& plugins, IRedXePreparedGpuWidget* replacement) noexcept
+    {
+        plugins._widgets[0].preparedGpuWidget = replacement;
     }
 };
 
@@ -118,6 +126,46 @@ public:
 private:
     wil::com_ptr_nothrow<IRedXeGpuWidget> _inner;
     wil::com_ptr_nothrow<ID3D11Texture2D> _staging;
+};
+
+class RecoveryFaultWidget final : public RedXeComObject<RecoveryFaultWidget, IRedXeGpuWidget, IRedXePreparedGpuWidget>
+{
+public:
+    explicit RecoveryFaultWidget(IRedXeGpuWidget* widget) noexcept : _widget(widget)
+    {
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceCreated(const RedXeGpuDeviceContext* context) noexcept override
+    {
+        if (failNextCreate)
+        {
+            failNextCreate = false;
+            return DXGI_ERROR_DEVICE_RESET;
+        }
+        return _widget->OnDeviceCreated(context);
+    }
+    void STDMETHODCALLTYPE OnDeviceLost() noexcept override
+    {
+        _widget->OnDeviceLost();
+    }
+    HRESULT STDMETHODCALLTYPE OnTargetSizeChanged(const RedXeGpuTargetSizeContext* context) noexcept override
+    {
+        return _widget->OnTargetSizeChanged(context);
+    }
+    HRESULT STDMETHODCALLTYPE Prepare(const RedXeGpuPreparationContext*) noexcept override
+    {
+        return prepareResult;
+    }
+    HRESULT STDMETHODCALLTYPE Render(const RedXeGpuFrameContext* context) noexcept override
+    {
+        return FAILED(renderResult) ? renderResult : _widget->Render(context);
+    }
+
+    HRESULT prepareResult = S_FALSE;
+    HRESULT renderResult  = S_OK;
+    bool failNextCreate   = false;
+
+private:
+    wil::com_ptr_nothrow<IRedXeGpuWidget> _widget;
 };
 #pragma warning(pop)
 
@@ -250,6 +298,82 @@ HRESULT FrameFingerprint(const Renderer& renderer, ID3D11Texture2D* staging, uin
     return S_OK;
 }
 } // namespace
+
+void TestRendererDeviceRecovery(bool& success) noexcept
+{
+    std::wcout << L"[ RUN      ] device recovery across prepare, recreate, render and present\n";
+    const auto check = [&](bool passed, const wchar_t* name) noexcept
+    {
+        if (! passed)
+            std::wcerr << L"FAIL device recovery: " << name << L'\n';
+        success = success && passed;
+    };
+    wil::unique_hwnd window{CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP,
+                                            L"STATIC",
+                                            L"RedXe recovery test",
+                                            WS_POPUP,
+                                            -32000,
+                                            -32000,
+                                            kWidth,
+                                            kHeight,
+                                            nullptr,
+                                            nullptr,
+                                            GetModuleHandleW(nullptr),
+                                            nullptr)};
+    if (! window)
+    {
+        check(false, L"hidden window creation");
+        return;
+    }
+    AppSettings settings{};
+    PluginManager plugins;
+    DashboardHost dashboard;
+    Renderer renderer;
+    const auto cleanup = wil::scope_exit([&]() noexcept
+    {
+        renderer.Shutdown();
+        dashboard.Shutdown();
+    });
+    HRESULT result     = ParseAppSettingsJson(R"({"version":{"major":5},"pages":[{"widgets":[{"plugin":"builtin.rotating-triangle"}]}]})", settings);
+    if (SUCCEEDED(result))
+        result = plugins.Initialize(settings);
+    if (SUCCEEDED(result))
+        result = dashboard.Initialize(plugins, window.get(), kWidth, kHeight, USER_DEFAULT_SCREEN_DPI, false);
+    wil::com_ptr_nothrow<RecoveryFaultWidget> fault;
+    if (SUCCEEDED(result) && plugins.GpuWidgetAt(0))
+        fault.attach(new (std::nothrow) RecoveryFaultWidget(plugins.GpuWidgetAt(0)));
+    if (! fault)
+    {
+        check(false, L"production GPU widget initialization");
+        return;
+    }
+    PluginManagerGpuResourceTestAccess::Replace(plugins, fault.get());
+    PluginManagerGpuResourceTestAccess::ReplacePreparation(plugins, fault.get());
+    result = renderer.Initialize(window.get(), true, dashboard);
+    if (FAILED(result))
+    {
+        check(false, L"WARP swap chain initialization");
+        return;
+    }
+
+    fault->prepareResult  = DXGI_ERROR_DEVICE_REMOVED;
+    fault->failNextCreate = true;
+    check(renderer.PrepareWidgets() == S_FALSE && RendererResourceTestAccess::RecoveryAttempts(renderer) == 2,
+          L"a lost preparation and failed rebuild share one budget");
+    fault->prepareResult = S_FALSE;
+    check(renderer.PrepareWidgets() == S_OK && renderer.Render(0.1f, 0.0f) == S_OK && renderer.LastFrameSuccessfulWidgetCount() == 1 &&
+              RendererResourceTestAccess::RecoveryAttempts(renderer) == 0,
+          L"the rebuilt plugin draws, and a successful present renews the budget");
+
+    fault->prepareResult = DXGI_ERROR_DEVICE_REMOVED;
+    fault->renderResult  = DXGI_ERROR_DEVICE_RESET;
+    check(renderer.PrepareWidgets() == S_FALSE && renderer.Render(0.2f, 0.1f) == S_FALSE && renderer.PrepareWidgets() == S_FALSE &&
+              RendererResourceTestAccess::RecoveryAttempts(renderer) == 3,
+          L"three successful rebuilds without a present exhaust the shared budget");
+    const auto generation = renderer.FrameLatencyGeneration();
+    check(renderer.Render(0.3f, 0.1f) == DXGI_ERROR_DEVICE_RESET && renderer.FrameLatencyGeneration() == generation,
+          L"a persistent loss reports the actual cause without another rebuild");
+}
 
 void TestGpuResourceRetirement(bool& success) noexcept
 {

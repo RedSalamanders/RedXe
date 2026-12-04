@@ -12,7 +12,8 @@ struct RuntimeProbeGraphics final
 {
     uint64_t generation   = 0;
     HRESULT presentResult = E_UNEXPECTED, statisticsResult = E_UNEXPECTED;
-    UINT presentCount = 0;
+    HRESULT lastPresentResult = E_UNEXPECTED;
+    UINT presentCount         = 0;
     DXGI_FRAME_STATISTICS statistics{};
     HRESULT localResult = E_NOINTERFACE, nonLocalResult = E_NOINTERFACE;
     DXGI_QUERY_VIDEO_MEMORY_INFO local{}, nonLocal{};
@@ -22,9 +23,10 @@ struct RuntimeProbeSample final
 {
     uint64_t tick = 0, intervalMilliseconds = 0, sampleMicroseconds = 0;
     uint32_t page = 0;
-    // Bits: continuous, visible, display on, suspended, cloaked, dock hidden, navigation, overlay motion, raised.
+    // Bits: continuous, visible, display on, suspended, cloaked, dock hidden, navigation, motion, raised, locked, disconnected, minimized.
     uint32_t state             = 0;
     uint64_t scheduledDeadline = 0;
+    uint32_t bufferReadyWakes = 0, capDeadlineWakes = 0;
     ProcessResourceSnapshot process;
     RuntimeProbeGraphics graphics;
     // Bits: successful-present delta, DXGI frame-statistics deltas. A reset/failure invalidates the next delta too.
@@ -34,7 +36,10 @@ struct RuntimeProbeSample final
     HRESULT avResult = S_FALSE;
     AVControl::ProbeStatistics av;
 };
-inline constexpr uint32_t kRuntimeProbeRaisedState = 1u << 8;
+inline constexpr uint32_t kRuntimeProbeRaisedState       = 1u << 8;
+inline constexpr uint32_t kRuntimeProbeLockedState       = 1u << 9;
+inline constexpr uint32_t kRuntimeProbeDisconnectedState = 1u << 10;
+inline constexpr uint32_t kRuntimeProbeMinimizedState    = 1u << 11;
 
 // Exactly one bounded line, including extreme numeric values. Array order is versioned in the performance contract.
 inline constexpr size_t kRuntimeProbeLineCapacity = 1024;

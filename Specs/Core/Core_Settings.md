@@ -69,6 +69,10 @@ stay unique; module file names MAY repeat so several settings-visible widgets ca
 
 ## Version 5 document
 
+`version.minor` is an unsigned 32-bit integer. Known numeric fields reject non-finite values with the field path.
+Opaque compatible newer-minor values survive unrelated edits. Unchanged persists and source-only patches retain
+the original text. Launcher shortcuts reject embedded NUL in their action, target and icon values at admission.
+
 RedXe reads the user document with yyjson's JSON5 and UTF-8 BOM flags. Comments, trailing commas, single-quoted
 strings, unquoted member names, and extended number syntax are accepted. The typed settings contract still checks
 types, ranges and finite numeric values. Duplicate object members are rejected after decoding their names. The source
@@ -388,8 +392,7 @@ nothing more, writes the held change once the file is free and still the documen
 replaces that in-memory document instead. An applied load and a write each settle a deferral whose notice was not
 taken yet, so no later persist reports it.
 
-The stamp check and the replacement form one guarded step, so that a save another program makes meanwhile is not
-overwritten. The host opens the target with `DELETE` access sharing only read and delete, which keeps every other writer
+The stamp check and the replacement form one guarded step. The host opens the target with `DELETE` access sharing only read and delete, which keeps every other writer
 out and fails (a deferral) while another program holds the file as above; for the few milliseconds the guard is open, a
 reader that does not share delete (most do not) is refused too and can read again. It checks the stamp through that
 guard, writes and flushes the temporary, checks that the path still names the guarded file, and renames the temporary
@@ -398,10 +401,12 @@ rename during that time is refused; an atomic replacement, rename, or deletion o
 sharing lets through, makes the persist defer instead of undoing it. Only the instant between that last check and the
 rename stays open. The stamp then recorded is the renamed file's own, read through the temporary's handle before any
 other program can open the file, never a later path query that an editor's save could answer. Where the file system or
-Windows build has no POSIX rename (FAT, exFAT, some network shares), release the guard and check the path again before
-the classic replacement. A completed save that changes the accepted version during that interval defers the persist.
-A program holding the target open at the classic rename also causes a deferral. Read the committed stamp by path
-once the temporary's handle closes, since such a file system may set the last write time only then. The
+Windows build reports that POSIX rename is unavailable, release the guard and check the path again before
+the classic replacement. A changed revision or demonstrably held file defers the persist. Permission and read-only refusals
+surface as write failures and roll back the edit. The classic path records a stamp after close only when a read handle
+that excludes writes and renames verifies the published volume, full 128-bit file ID, and committed bytes on NTFS or ReFS.
+When that proof is unavailable the write stays committed and the watcher loads the next revision from disk. Reads, watcher
+stamps, publishes and recovery backups all refuse a reparse point at the settings leaf. The
 guard opens without data access: measured 2026-10-07 on the same SSD with a probe of both write sequences, 300
 interleaved writes of a 24 KB document each, the guarded replacement took a median 3.5 ms (p95 6.7 ms) against 3.3 ms
 (p95 6.3 ms) for the previous unguarded write, while a guard opened for reading data took a median 4.3 ms to open the
@@ -414,7 +419,9 @@ fit a soft 120-byte line width; a single scalar property stays together even whe
 that width. Keep the root object, nonempty `declare`, `pages`, `widgets`, `columns`, `rows`, and `shortcuts` sections
 multiline, and put each nonempty array item on its own line. The internal plugin/factory settings representations remain
 compact. Reject a formatted result exceeding 1 MiB and roll back the typed and source state. Preserve semantic values,
-member order and compatible newer-minor fields. Formatting changes only whitespace outside JSON tokens and runs only
+member order and compatible newer-minor fields, including non-finite numeric tokens in opaque data. Known numeric
+fields require finite values and diagnostics identify the offending field. The version minor range is 0 through
+4,294,967,295. Launcher action, target and icon values cannot contain an embedded NUL. Formatting changes only whitespace outside JSON tokens and runs only
 when saving settings. The other writes keep the document's own text: the `dock.thickness` drag and the first-run dock
 are source edits that leave every byte outside their patch as it was, comments included, except that the first-run patch
 removes the template's commented-out `dock` example and the comment lines that introduce it ("Dock", "Cold load and

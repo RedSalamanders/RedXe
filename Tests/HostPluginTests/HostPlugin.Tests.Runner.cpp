@@ -80,6 +80,7 @@ void TestDataSourceLifetime(bool& success) noexcept;
 void TestConstructionWork(bool& success) noexcept;
 void TestConstructionPages(bool& success) noexcept;
 void TestGpuResourceRetirement(bool& success) noexcept;
+void TestRendererDeviceRecovery(bool& success) noexcept;
 HRESULT RecoverPageProbeTestDevice(Renderer& renderer) noexcept;
 
 struct PluginHostTestAccess final
@@ -6806,6 +6807,14 @@ void TestActionValidation(bool& success) noexcept
               L"Actions \"demo.*\" are unavailable: DemoPlugin published an invalid contract.",
           L"the compiled action notice formats its namespace and publisher",
           success);
+    constexpr LANGID french = MAKELANGID(LANG_FRENCH, SUBLANG_FRENCH);
+    Check(RedXeResources::LoadStringResourceForLanguage(nullptr, IDS_ACCESSIBILITY_DASHBOARD, french) == L"Tableau de bord RedXe" &&
+              RedXeResources::LoadStringResourceForLanguage(nullptr, IDS_COMMAND_UNKNOWN_ARGUMENT, french).starts_with(L"Argument inconnu") &&
+              RedXeResources::LoadStringResourceForLanguage(nullptr, IDS_COMMAND_USE_ALONE, french).empty() &&
+              RedXeResources::FormatStringResource(nullptr, IDS_COMMAND_USE_ALONE, L"--redmonitor") == L"Use --redmonitor by itself." &&
+              RedXeResources::FormatStringResource(nullptr, IDS_COMMAND_USE_ALONE) == L"Use {0} by itself.",
+          L"French UIA and CLI resources compile, missing translations fall back, and malformed formatting returns its resource text",
+          success);
 
     // Default namespaces execute inside the host; with device access disabled they count and act on nothing.
     host.SetDeviceAccessEnabled(false);
@@ -9081,6 +9090,7 @@ int wmain(int argumentCount, wchar_t** arguments)
     {
         bool success = true;
         TestGpuResourceRetirement(success);
+        TestRendererDeviceRecovery(success);
         return success ? 0 : 1;
     }
     if (argumentCount == 2 && arguments[1] && std::wstring_view(arguments[1]) == L"--data-source-lifetime")
@@ -9176,6 +9186,7 @@ int wmain(int argumentCount, wchar_t** arguments)
     TestGpuTargetSizeNotification(success);
     TestGpuPageLifetime(success);
     TestGpuResourceRetirement(success);
+    TestRendererDeviceRecovery(success);
     TestGpuWidgetCallbackFailures(success);
     TestPageCallbackProbe(success);
     TestSharedPluginRuntime(success);

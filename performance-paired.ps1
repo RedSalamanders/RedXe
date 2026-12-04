@@ -17,6 +17,8 @@ Reproducible seed for the order. A default of -1 selects and records a seed.
 Uses one revision for both labels to measure baseline variation.
 .PARAMETER OutputDirectory
 Parent for the unique study directory under the project's .build directory.
+.PARAMETER RetainWorktrees
+Keep the study's detached worktrees for inspection after recording the results.
 #>
 [CmdletBinding()]
 param(
@@ -25,7 +27,8 @@ param(
     [ValidateRange(5, 20)][int] $Blocks = 5,
     [ValidateRange(-1, [int]::MaxValue)][int] $Seed = -1,
     [switch] $CalibrationAA,
-    [string] $OutputDirectory = ''
+    [string] $OutputDirectory = '',
+    [switch] $RetainWorktrees
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -38,6 +41,7 @@ $root = $PSScriptRoot
 $engine = Join-Path $root '.ci-engine'
 Import-Module (Join-Path $engine 'Tools/Modules/Ci.Policy.psm1') -ErrorAction Stop
 Import-Module (Join-Path $engine 'Tools/Modules/Ci.Project.psm1') -ErrorAction Stop
+Import-Module (Join-Path $root 'Build/PairedWorktree.psm1') -ErrorAction Stop
 
 function Get-CleanCommit([string] $Tree) {
     $commit = Resolve-CiCommit $Tree 'HEAD'
@@ -100,9 +104,11 @@ $report = [ordered]@{
     builds = [ordered]@{}
     observations = [Collections.Generic.List[object]]::new()
     pairedDifferences = [Collections.Generic.List[object]]::new()
+    cleanup = @()
 }
 $study = Join-Path $evidence 'study.json'
 $hostPath = (Get-Process -Id $PID).Path
+$ownership = [Collections.Generic.List[object]]::new()
 
 function Get-AvBuild([string] $Tree, [string] $Source) {
     if ((Get-CleanCommit $Tree) -cne $Source) { throw "Build checkout changed. $Source" }
@@ -130,9 +136,7 @@ function Get-AvBuild([string] $Tree, [string] $Source) {
 }
 
 function New-AvBuild([string] $Role, [string] $Source) {
-    $tree = Join-Path $runRoot $Role
-    git -C $root -c core.longpaths=true worktree add --quiet --detach $tree $Source
-    if ($LASTEXITCODE) { throw "Could not check out $Role at $Source" }
+    $tree = Add-RedXePairedWorktree -Repository $root -RunRoot $runRoot -Role $Role -Source $Source -Ownership $ownership
     $treeEngine = Join-Path $tree '.ci-engine'
     git -c core.longpaths=true clone --quiet --no-hardlinks --no-checkout -- $engine $treeEngine
     if ($LASTEXITCODE) { throw 'Could not provision the pinned engine.' }
@@ -142,12 +146,16 @@ function New-AvBuild([string] $Role, [string] $Source) {
     if ($LASTEXITCODE -or (Get-CleanCommit $treeEngine) -cne $enginePin) { throw 'Could not select the pinned engine.' }
 
     $log = Join-Path $evidence "build-$Role.log"
-    & $hostPath -NoProfile -NonInteractive -File (Join-Path $tree 'build.ps1') -Platform x64 -Configuration Release -MaxCpuCount 2 *> $log
+    $buildScript = Join-Path $tree 'build.ps1'
+    $testMode = if ((Get-Command $buildScript).Parameters.ContainsKey('EnableTests')) { @('-EnableTests') } else { @() }
+    & $hostPath -NoProfile -NonInteractive -File $buildScript -Platform x64 -Configuration Release -MaxCpuCount 2 @testMode *> $log
     if ($LASTEXITCODE -or !(Select-String -LiteralPath $log -Pattern 'Diagnostics: 0 warning\(s\), 0 error\(s\)' -Quiet)) {
         throw "The measured Release build did not pass without warnings. $log"
     }
     $build = Get-AvBuild $tree $Source
-    Copy-Item -LiteralPath $build.provenance -Destination (Join-Path $evidence "build-$Role.json")
+    $savedProvenance = Join-Path $evidence "build-$Role.json"
+    Copy-Item -LiteralPath $build.provenance -Destination $savedProvenance
+    $build.provenance = $savedProvenance
     return $build
 }
 
@@ -267,5 +275,11 @@ try {
     $env:TEMP = $previousTemp
     $env:TMP = $previousTmp
     $env:VCPKG_BINARY_SOURCES = $previousBinarySources
+    $report | ConvertTo-Json -Depth 14 | Set-Content -LiteralPath $study -Encoding utf8NoBOM
+    $report.cleanup = @(foreach ($owned in $ownership) {
+        $result = Remove-RedXePairedWorktree -Repository $root -RunRoot $runRoot -Record $owned -Retain:$RetainWorktrees
+        if ($result.status -eq 'retained') { Write-Warning "Kept $($result.path). $($result.reason)" }
+        $result
+    })
     $report | ConvertTo-Json -Depth 14 | Set-Content -LiteralPath $study -Encoding utf8NoBOM
 }
