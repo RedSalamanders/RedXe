@@ -1,0 +1,1 @@
+- Archive the RedXe ecosystem audit with passing native x64 and ARM64 Release regression and clean-extraction ZIP evidence. Track the open live RDP and compositor-cloak checks in the delivery plan.

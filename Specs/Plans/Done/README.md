@@ -4,6 +4,8 @@ Completed plans are history: they record sequencing, rationale, and evidence, ne
 added here, newest first, in the change that moves it to Done, as a bullet that links its title to its file and
 ends with an em dash and its outcome.
 
+- [Ecosystem audit remediation](EcosystemAuditRemediation_2026-12-01.md) — completed 2026-12-04. Merged the settings, frame pacing, device recovery, crash, build and package fixes, qualified native x64 and ARM64, and recorded the remaining Windows field checks in the delivery plan.
+
 - [Skill and guidance remediation](SkillGuidanceRemediation_2026-10-28.md) — category-aware template guidance, current contract routing, bounded package/reference admission and tooling-only scope tests; native/model effectiveness remain separate.
 
 - [DxUi revision 4 adoption](DxUiRevision4Adoption_2026-10-13.md) — completed 2026-10-13: adopted validated DxUi main at API revision 4, updated the consumer lock and revision checks, passed three x64 product profiles and three ARM64 cross-builds, and repaired clean-host link evaluation; AV real-client gates remain on their active plan.
