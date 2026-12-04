@@ -21,7 +21,7 @@ void WriteUtf8(RedXeLogLevel level, std::string_view text) noexcept;
 // from the calling (main) thread. Exit 0 sent, 1 no provider, 2 no listener or a rejected write.
 [[nodiscard]] int RunProbe() noexcept;
 // The one line `--redmonitor-probe` prints for RunProbe's exit code.
-[[nodiscard]] const wchar_t* DescribeProbeResult(int exitCode) noexcept;
+[[nodiscard]] std::wstring DescribeProbeResult(int exitCode);
 // Bare Debug startup only: start an installed viewer on a thread-pool worker without waiting. Release does nothing.
 void QueueOptionalDebugViewerLaunch() noexcept;
 } // namespace MonitorDiagnostics

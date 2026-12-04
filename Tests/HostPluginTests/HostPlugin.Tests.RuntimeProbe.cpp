@@ -28,7 +28,7 @@ void TestRuntimeProbe(bool& success) noexcept
         probe.Start(5, 100);
         check(! probe.Due(5099) && probe.Due(5100), L"first sample is due at the selected interval");
         check(RuntimeProbeWaitTimeout(100, 2100, probe.Deadline()) == 2000 && RuntimeProbeWaitTimeout(100, 8100, probe.Deadline()) == 5000 &&
-                  RuntimeProbeWaitTimeout(5100, 0, probe.Deadline()) == 0,
+                  RuntimeProbeWaitTimeout(5100, 0, probe.Deadline()) == 0 && RuntimeProbeWaitTimeout(100, 100ULL + INFINITE, 0) == INFINITE - 1,
               L"diagnostic and frame deadlines retain the earliest wait");
         RuntimeProbeSample s;
         s.graphics.generation    = 1;
@@ -73,7 +73,8 @@ void TestRuntimeProbe(bool& success) noexcept
         Document document(yyjson_read(line.data(), bytes, 0));
         check(document && yyjson_get_uint(yyjson_obj_get(yyjson_doc_get_root(document.get()), "state")) == 262 &&
                   yyjson_arr_size(yyjson_obj_get(yyjson_doc_get_root(document.get()), "process")) == 11 &&
-                  yyjson_arr_size(yyjson_obj_get(yyjson_doc_get_root(document.get()), "present")) == 11,
+                  yyjson_arr_size(yyjson_obj_get(yyjson_doc_get_root(document.get()), "present")) == 11 &&
+                  yyjson_arr_size(yyjson_obj_get(yyjson_doc_get_root(document.get()), "frame_wait")) == 3,
               L"record is structured JSON with every diagnostic field");
         s.tick = s.intervalMilliseconds = s.sampleMicroseconds = s.scheduledDeadline = UINT64_MAX;
         s.page = s.state = s.process.valid = UINT32_MAX;
@@ -83,6 +84,8 @@ void TestRuntimeProbe(bool& success) noexcept
         s.graphics.generation                                                                      = UINT64_MAX;
         s.graphics.presentResult = s.graphics.statisticsResult = s.graphics.localResult = s.graphics.nonLocalResult = static_cast<HRESULT>(-1);
         s.graphics.presentCount = s.deltaValid = s.presents = s.presentDelta = s.refreshDelta = s.syncRefreshDelta = UINT32_MAX;
+        s.graphics.lastPresentResult                                                                               = static_cast<HRESULT>(-1);
+        s.bufferReadyWakes = s.capDeadlineWakes = UINT32_MAX;
         s.syncQpcDelta = s.syncGpuDelta = UINT64_MAX;
         s.graphics.local = s.graphics.nonLocal = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
         s.avResult                             = static_cast<HRESULT>(-1);

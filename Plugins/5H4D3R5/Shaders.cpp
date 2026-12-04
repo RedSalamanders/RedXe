@@ -1890,6 +1890,7 @@ extern "C" void __stdcall RedXePluginShutdown() noexcept
 {
 }
 
+#if defined(ENABLE_TESTS)
 extern "C" HRESULT __stdcall RedXeShadersMeasureTestSetup(const RedXeGpuDeviceContext* context, ShadersSetupTimings* timings) noexcept
 {
     if (! timings)
@@ -1947,3 +1948,4 @@ extern "C" HRESULT __stdcall RedXeShadersGetTestDiagnostics(ShadersTestDiagnosti
     diagnostics->lookupTableBakeCount       = gLookupTableBakeCount.load(std::memory_order_relaxed);
     return S_OK;
 }
+#endif

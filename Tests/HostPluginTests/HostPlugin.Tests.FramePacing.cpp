@@ -37,6 +37,30 @@ void TestContinuousFramePacing(bool& success) noexcept
     for (const auto& state : bypass)
         Check(
             ! LimitContinuousFrames(ContinuousFrameRate::Thirty, state), L"inactive, static, invalidated, page/overlay/dock motion bypasses the cap", success);
+    for (const auto rate : {ContinuousFrameRate::Display, ContinuousFrameRate::Thirty})
+    {
+        HostFrameState frame = settled;
+        PresentationSession session;
+        session.locked         = true;
+        frame.sessionAvailable = session.Available();
+        Check(SelectHostFrameAction(frame) == HostFrameAction::WaitForMessage && ! LimitContinuousFrames(rate, frame),
+              L"a lock bypasses both frame waits",
+              success);
+        session.connected      = false;
+        session.locked         = false;
+        frame.sessionAvailable = session.Available();
+        Check(SelectHostFrameAction(frame) == HostFrameAction::WaitForMessage && ! LimitContinuousFrames(rate, frame),
+              L"unlocking during a disconnect leaves both wait paths blocked",
+              success);
+        session.connected      = true;
+        frame.sessionAvailable = session.Available();
+        frame.frameInvalidated = true;
+        Check(SelectHostFrameAction(frame) == HostFrameAction::Render && ! LimitContinuousFrames(rate, frame),
+              L"a current frame is eligible immediately after reconnect",
+              success);
+        frame.windowCloaked = true;
+        Check(SelectHostFrameAction(frame) == HostFrameAction::WaitForMessage, L"a compositor cloak blocks even a dirty frame", success);
+    }
     for (const int hz : {60, 120})
     {
         ContinuousFramePacer pacer;

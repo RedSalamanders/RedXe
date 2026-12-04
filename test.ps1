@@ -141,6 +141,7 @@ $buildArguments = @{
     Configuration = $Configuration
     Platform = $Platform
     BuildNumber = $BuildNumber
+    EnableTests = $true
 }
 if ($Rebuild) {
     $buildArguments.Rebuild = $true
@@ -737,7 +738,7 @@ if (-not $helpTitle.Contains([string] [char] 0x2014)) {
 }
 foreach ($switch in @('--help', '--redmonitor', '--settings', '--warp', '--dock', '--dock-mode', '--dock-thickness',
         '--dock-reserve', '--dock-peek', '--capture', '--screenshot', '--page', '--widget', '--after', '--probe', '--self-test',
-        '--crash-probe', '--crash-test', '--crash-test-stack-overflow', '--crash-test-directory', '--redmonitor-probe', 'Exit codes:')) {
+        '--crash-probe', '--crash-test', '--crash-test-stack-overflow', '--crash-test-worker', '--crash-test-directory', '--redmonitor-probe', 'Exit codes:')) {
     if ($helpText -notmatch [regex]::Escape($switch)) {
         throw "RedXe.exe --help does not mention $switch."
     }
@@ -847,8 +848,9 @@ function Invoke-RedXeCrashTest {
             -Arguments $crashArguments -WorkingDirectory $repoRoot `
             -TimeoutSeconds $testTimeoutSeconds -LogPath $crashLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 -ProcessId ([ref] $crashProcessId) `
             -OutputLineCallback { param([string] $Line, [bool] $IsError) }
-    if ($crashExit -ne 127) {
-        throw "Crash harness returned exit code $crashExit; expected 127: $crashLog"
+    $expectedExit = if ($CrashArgument -eq '--crash-test-worker') { [BitConverter]::ToInt32([BitConverter]::GetBytes($ExpectedExceptionCode), 0) } else { 127 }
+    if ($crashExit -ne $expectedExit) {
+        throw "Crash harness returned exit code $crashExit, expected $expectedExit. $crashLog"
     }
 
     $dumps = @(Get-ChildItem -LiteralPath $crashTestDirectory -Filter '*.dmp' -File)
@@ -935,6 +937,8 @@ Invoke-RedXeCrashTest -CrashArgument '--crash-probe' -ExpectedExceptionCode 0xE0
     -Label 'fatal-process'
 Invoke-RedXeCrashTest -CrashArgument '--crash-test-stack-overflow' -ExpectedExceptionCode 0xC00000FDl `
     -Label 'stack-overflow'
+Invoke-RedXeCrashTest -CrashArgument '--crash-test-worker' -ExpectedExceptionCode 0xE000CAFEl `
+    -Label 'worker-fatal-process'
 
 $storeDirectory = Join-Path $evidence.Path ('crash-store-'+[guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($storeDirectory)

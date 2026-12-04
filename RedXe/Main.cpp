@@ -31,57 +31,23 @@ struct LocalFreeDeleter
     }
 };
 
-bool HasArgument(wchar_t* const* arguments, int argumentCount, std::wstring_view expected) noexcept
-{
-    for (int index = 1; index < argumentCount; ++index)
-    {
-        if (expected == arguments[index])
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
-[[nodiscard]] bool GetSettingsArgument(wchar_t* const* arguments, int argumentCount, std::wstring_view& selectedPath) noexcept
-{
-    selectedPath = {};
-    for (int index = 1; index < argumentCount; ++index)
-    {
-        if (std::wstring_view{arguments[index]} != RedXeSwitchName(RedXeSwitch::Settings))
-        {
-            continue;
-        }
-        if (! selectedPath.empty() || index + 1 >= argumentCount || arguments[index + 1][0] == L'\0')
-        {
-            return false;
-        }
-        selectedPath = arguments[++index];
-    }
-    return true;
-}
-
 // One optional `<switch> <value>` pair; false when the switch repeats or lacks its value.
 [[nodiscard]] bool GetValueArgument(wchar_t* const* arguments, int argumentCount, std::wstring_view expected, std::wstring_view& value) noexcept
 {
     value = {};
-    for (int index = 1; index < argumentCount; ++index)
+    for (int index = 1; index < argumentCount;)
     {
         const auto* entry = RedXeFindSwitch(arguments[index]);
-        if (! entry || entry->valueKind != RedXeSwitchValue::Separate)
+        if (entry && entry->valueKind == RedXeSwitchValue::Separate && expected == entry->name)
         {
-            continue;
-        }
-        const int valueIndex = index + 1;
-        if (expected == entry->name)
-        {
+            const int valueIndex = index + 1;
             if (! value.empty() || valueIndex >= argumentCount || arguments[valueIndex][0] == L'\0')
             {
                 return false;
             }
             value = arguments[valueIndex];
         }
-        ++index;
+        index = RedXeNextArgument(index, argumentCount, entry);
     }
     return true;
 }
@@ -173,20 +139,13 @@ void EmitCommandLineText(const std::wstring& text, bool error, bool quiet) noexc
     MessageBoxW(nullptr, text.c_str(), title.c_str(), static_cast<UINT>(MB_OK | (error ? MB_ICONERROR : MB_ICONINFORMATION)));
 }
 
-// A switch with a missing or invalid value (exit 2): a message box for a person; an unattended run
-// (RedXeIsUnattendedRun) gets the text where EmitCommandLineText puts it, never a box.
+// Route a missing or invalid value through the same terminal, redirection and unattended policy as other diagnostics.
 void ReportCommandLineError(UINT textId, bool unattended) noexcept
 {
     const auto text = RedXeResources::LoadStringResource(nullptr, textId);
-    if (! unattended)
-    {
-        const auto title = RedXeResources::LoadStringResource(nullptr, IDS_PRODUCT_TITLE);
-        MessageBoxW(nullptr, text.c_str(), title.c_str(), MB_OK | MB_ICONERROR);
-        return;
-    }
     try
     {
-        EmitCommandLineText(text + L"\n", true, true);
+        EmitCommandLineText(text + L"\n", true, unattended);
     }
     catch (...)
     {
@@ -207,40 +166,36 @@ int RunApplication(HINSTANCE instance, int showCommand) noexcept
 
     // Help wins over everything else on the line, and every other token must be a catalogued switch or its value
     // so a typo never runs the dashboard with a silently ignored option.
-    const bool selfTest = HasArgument(arguments.get(), argumentCount, RedXeSwitchName(RedXeSwitch::SelfTest));
+    const bool selfTest = RedXeHasSwitch(arguments.get(), argumentCount, RedXeSwitch::SelfTest);
     // test.ps1 runs the self-test and agents run captures unattended: such a run never waits on a modal box. Its caller
     // reads the exit code, the console or redirected output, and (for a capture) the JSONL log, and a failed Debug
     // check ends it with its report instead of a dialog.
     std::wstring_view screenshotPath;
     std::wstring_view crashProbeDirectory;
-    const bool validCapture     = GetValueArgument(arguments.get(), argumentCount, RedXeSwitchName(RedXeSwitch::Screenshot), screenshotPath);
-    const bool validCrashProbe  = GetValueArgument(arguments.get(), argumentCount, RedXeSwitchName(RedXeSwitch::CrashProbe), crashProbeDirectory);
-    const bool screenshotSwitch = ! validCapture || ! screenshotPath.empty();
-    const bool crashProbe       = ! validCrashProbe || ! crashProbeDirectory.empty();
-    const bool unattended       = RedXeIsUnattendedRun(selfTest, screenshotSwitch) || crashProbe;
+    const bool validCapture           = GetValueArgument(arguments.get(), argumentCount, RedXeSwitchName(RedXeSwitch::Screenshot), screenshotPath);
+    const bool validCrashProbe        = GetValueArgument(arguments.get(), argumentCount, RedXeSwitchName(RedXeSwitch::CrashProbe), crashProbeDirectory);
+    const bool screenshotSwitch       = ! validCapture || ! screenshotPath.empty();
+    const bool crashProbe             = ! validCrashProbe || ! crashProbeDirectory.empty();
+    const bool crashTest              = RedXeHasSwitch(arguments.get(), argumentCount, RedXeSwitch::CrashTest);
+    const bool stackOverflowCrashTest = RedXeHasSwitch(arguments.get(), argumentCount, RedXeSwitch::CrashTestStackOverflow);
+    const bool workerCrashTest        = RedXeHasSwitch(arguments.get(), argumentCount, RedXeSwitch::CrashTestWorker);
+    const int crashModes              = static_cast<int>(crashProbe) + crashTest + stackOverflowCrashTest + workerCrashTest;
+    const bool unattended             = RedXeIsUnattendedRun(selfTest, screenshotSwitch) || crashModes != 0;
     if (unattended)
     {
         RedXeFailureReports::RouteAwayFromDialogs();
     }
     try
     {
-        for (int index = 1; index < argumentCount; ++index)
+        if (RedXeHasSwitch(arguments.get(), argumentCount, RedXeSwitch::Help))
         {
-            if (RedXeIsHelpArgument(arguments.get()[index]))
-            {
-                // Help wins over every other switch, but `--self-test` or `--screenshot` beside it still means a caller
-                // that never waits on a box: without a console or a redirected stdout the catalog reaches only the
-                // debugger output.
-                EmitCommandLineText(RedXeFormatCommandLineHelp(), false, unattended);
-                return 0;
-            }
+            EmitCommandLineText(RedXeFormatCommandLineHelp(), false, unattended);
+            return 0;
         }
         if (const wchar_t* unknown = RedXeFindUnknownArgument(arguments.get(), argumentCount))
         {
-            std::wstring message = L"Unknown argument \"";
-            message += unknown;
-            message += L"\". Run RedXe.exe --help for the command line.\n";
-            EmitCommandLineText(message, true, unattended);
+            EmitCommandLineText(
+                RedXeResources::FormatStringResource(nullptr, IDS_COMMAND_UNKNOWN_ARGUMENT, std::wstring_view(unknown)) + L"\n", true, unattended);
             return 2;
         }
         // --redmonitor and --redmonitor-probe end the run alone on the line, before settings, plugins or windows exist
@@ -248,14 +203,15 @@ int RunApplication(HINSTANCE instance, int showCommand) noexcept
         for (const RedXeSwitch monitorSwitch : {RedXeSwitch::RedMonitor, RedXeSwitch::RedMonitorProbe})
         {
             const wchar_t* const name = RedXeSwitchName(monitorSwitch);
-            if (! HasArgument(arguments.get(), argumentCount, name))
+            if (! RedXeHasSwitch(arguments.get(), argumentCount, monitorSwitch))
             {
                 continue;
             }
             const bool probe = monitorSwitch == RedXeSwitch::RedMonitorProbe;
             if (argumentCount != 2)
             {
-                EmitCommandLineText(std::wstring{L"Use "} + name + L" by itself.\n", true, unattended || probe);
+                EmitCommandLineText(
+                    RedXeResources::FormatStringResource(nullptr, IDS_COMMAND_USE_ALONE, std::wstring_view(name)) + L"\n", true, unattended || probe);
                 return 2;
             }
             if (probe)
@@ -278,17 +234,15 @@ int RunApplication(HINSTANCE instance, int showCommand) noexcept
         return 2;
     }
 
-    const bool forceWarp  = selfTest || HasArgument(arguments.get(), argumentCount, RedXeSwitchName(RedXeSwitch::Warp));
+    const bool forceWarp  = selfTest || RedXeHasSwitch(arguments.get(), argumentCount, RedXeSwitch::Warp);
     uint32_t probeSeconds = 0;
     if (! RedXeParseProbeArguments(arguments.get(), argumentCount, probeSeconds))
     {
         ReportCommandLineError(IDS_USAGE_PROBE, unattended);
         return 2;
     }
-    const bool crashTest              = HasArgument(arguments.get(), argumentCount, RedXeSwitchName(RedXeSwitch::CrashTest));
-    const bool stackOverflowCrashTest = HasArgument(arguments.get(), argumentCount, RedXeSwitchName(RedXeSwitch::CrashTestStackOverflow));
     std::wstring_view settingsPath;
-    if (! GetSettingsArgument(arguments.get(), argumentCount, settingsPath))
+    if (! GetValueArgument(arguments.get(), argumentCount, RedXeSwitchName(RedXeSwitch::Settings), settingsPath))
     {
         ReportCommandLineError(IDS_USAGE_SETTINGS, unattended);
         return 2;
@@ -360,28 +314,35 @@ int RunApplication(HINSTANCE instance, int showCommand) noexcept
             }
         }
     }
-    if (crashProbe && (! validCrashProbe || crashTest || stackOverflowCrashTest))
+    if (! validCrashProbe || crashModes > 1)
     {
         ReportCommandLineError(IDS_USAGE_CRASH_PROBE, unattended);
         return 2;
     }
-    if (crashProbe || crashTest || stackOverflowCrashTest)
+    if (crashModes == 1)
     {
         if (ConfigureCrashTestDirectoryOverride(arguments.get(), argumentCount, crashProbeDirectory) != CrashDirectoryOverrideStatus::Configured)
         {
-            OutputDebugStringW(L"The crash-test output directory is invalid.\n");
+            ReportCommandLineError(IDS_USAGE_CRASH_PROBE, true);
             return 2;
         }
         if (stackOverflowCrashTest)
         {
             CrashHandler::TriggerStackOverflowCrashTest();
         }
+        if (workerCrashTest)
+        {
+            const HRESULT result = CrashHandler::TriggerWorkerCrashTest();
+            EmitCommandLineText(
+                RedXeResources::FormatStringResource(nullptr, IDS_COMMAND_WORKER_CRASH_FAILED, static_cast<unsigned>(result)) + L"\n", true, true);
+            return 2;
+        }
         CrashHandler::TriggerCrashTest();
     }
 
-    if (! unattended && probeSeconds == 0 && showCommand != SW_HIDE)
+    if (! unattended && probeSeconds == 0)
     {
-        CrashHandler::EnableInteractiveReports();
+        CrashHandler::EnableReports();
     }
 
     if (argumentCount == 1)

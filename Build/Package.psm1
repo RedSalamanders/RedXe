@@ -15,7 +15,7 @@ $script:PackageProduct = 'RedXe'
 $script:PackageRootBinaries = @('RedXe.exe', 'RedXeLauncher.exe', 'yyjson.dll')
 $script:PackageSettingsFiles = @('RedXe.settings.json', 'RedXe-debug.settings.json', 'SettingsStore.schema.json')
 $script:PackagePluginHelpers = @('AVControlBroker.exe', 'AVControlCamera.dll', 'AVControlCameraSetup.exe',
-    'WeatherLocation.exe', 'libcurl.dll', 'yyjson.dll', 'weathericons-regular-webfont.ttf', 'OFL.txt')
+    'WeatherLocation.exe', 'libcurl.dll', 'z.dll', 'yyjson.dll', 'weathericons-regular-webfont.ttf', 'OFL.txt')
 $script:PackageInstallerFiles = @('Install-RedXe.ps1', 'install.cmd', 'uninstall.cmd')
 $script:PackageBuildArtifactExtensions = @('.pdb', '.lib', '.exp', '.ilk', '.iobj', '.ipdb', '.obj', '.log', '.tlog')
 # Reject stale SDK files from older local builds; the browser-only Zoom plugin does not use them.
@@ -23,7 +23,8 @@ $script:PackageExcludedPluginDirectories = @('ZoomSdk')
 $script:PackageVcRuntimeRequired = @('msvcp140.dll', 'msvcp140_atomic_wait.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
 # Required DLLs that vcpkg builds. Directory.Build.targets copies the DLLs into the output and never their PDBs, so, like
 # the Visual C++ runtime above, they are shipped but have no PDB there and are not part of the symbols ZIP.
-$script:PackageVcpkgRuntimeBinaries = @('libcurl.dll', 'yyjson.dll')
+# The pinned Release libcurl links z.dll. A pin that changes the imported name must update the required entry too.
+$script:PackageVcpkgRuntimeBinaries = @('libcurl.dll', 'z.dll', 'yyjson.dll')
 # The linker commits a PDB and its image within milliseconds of each other, in either order (this repository's Debug
 # output shows the PDB between 0.5 ms before and 6 ms after its image). A PDB older than its binary by more than this
 # was not written by the link that produced the binary.
@@ -429,13 +430,35 @@ function Test-RedXePortablePackage {
         $selfTestExit = Invoke-RedXeStreamingProcess -FilePath (Join-Path $extraction 'RedXe.exe') -Arguments @('--self-test', '--warp') `
             -WorkingDirectory $extraction -EnvironmentOverrides $systemEnvironment -TimeoutSeconds 900 -LogPath $selfTestLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 `
             -OutputLineCallback { param([string] $Line, [bool] $IsError) }
-        if ($selfTestExit -ne 0) { throw "The packaged RedXe.exe --self-test --warp exited with $selfTestExit from $extraction (log: $selfTestLog)." }
+        if ($selfTestExit -ne 0) { throw "The packaged RedXe.exe --self-test --warp exited with $selfTestExit (log: $selfTestLog)." }
+
+        # Weather is on a secondary page of the deployed template. Make its draw part of the extraction pass.
+        $weatherSettings = Join-Path $extraction 'weather-smoke.json'
+        '{"version":{"major":5},"pages":[{"widgets":[{"plugin":"builtin.weather","locationMode":"manual","location":"48.86,2.35"}]}]}' |
+            Set-Content -LiteralPath $weatherSettings -Encoding utf8NoBOM
+        $weatherLog = "$smokeLogStem-weather.log"
+        $weatherExit = Invoke-RedXeStreamingProcess -FilePath (Join-Path $extraction 'RedXe.exe') -Arguments @('--self-test', '--warp', '--settings', $weatherSettings) `
+            -WorkingDirectory $extraction -EnvironmentOverrides $systemEnvironment -TimeoutSeconds 900 -LogPath $weatherLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 `
+            -OutputLineCallback { param([string] $Line, [bool] $IsError) }
+        if ($weatherExit -ne 0) { throw "The packaged Weather widget startup exited with $weatherExit (log: $weatherLog)." }
         $helpLog = "$smokeLogStem-launcher-help.log"
         $helpExit = Invoke-RedXeStreamingProcess -FilePath (Join-Path $extraction 'RedXeLauncher.exe') -Arguments @('--help') `
             -WorkingDirectory $extraction -EnvironmentOverrides $systemEnvironment -TimeoutSeconds 120 -LogPath $helpLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 `
             -OutputLineCallback { param([string] $Line, [bool] $IsError) }
         if ($helpExit -ne 0 -or (Get-Content -LiteralPath $helpLog -Raw) -notmatch '--self-test') {
             throw "The packaged RedXeLauncher.exe --help exited with $helpExit or printed no help (log: $helpLog)."
+        }
+        foreach ($case in @(
+            @{ name = 'missing-value'; arguments = @('--settings'); expected = '--settings followed by' },
+            @{ name = 'switch-operand'; arguments = @('--settings', '--help', '--dock'); expected = '--dock takes' }
+        )) {
+            $log = "$smokeLogStem-launcher-$($case.name).log"
+            $exitCode = Invoke-RedXeStreamingProcess -FilePath (Join-Path $extraction 'RedXeLauncher.exe') -Arguments $case.arguments `
+                -WorkingDirectory $extraction -EnvironmentOverrides $systemEnvironment -TimeoutSeconds 120 -LogPath $log -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 `
+                -OutputLineCallback { param([string] $Line, [bool] $IsError) }
+            if ($exitCode -ne 2 -or !(Select-String -LiteralPath $log -SimpleMatch $case.expected -Quiet)) {
+                throw "The packaged launcher did not forward the child result for $($case.name) (exit $exitCode, log: $log)."
+            }
         }
         return [pscustomobject]@{ Entries = $entries; ExecutionSkipped = $false }
     } finally {

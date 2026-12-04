@@ -15,6 +15,17 @@ enum class HostFrameAction
     Render,
 };
 
+struct PresentationSession final
+{
+    bool connected = true;
+    bool locked    = false;
+
+    [[nodiscard]] constexpr bool Available() const noexcept
+    {
+        return connected && ! locked;
+    }
+};
+
 struct HostFrameState final
 {
     bool windowVisible            = false;
@@ -30,12 +41,13 @@ struct HostFrameState final
     bool overlayMotionActive = false;
     // Autohide dock collapsed to its peek strip: exactly one grip frame after each hide (the invalidation), then the
     // host blocks like a minimized window regardless of continuous widgets or scheduled frames.
-    bool dockHidden = false;
+    bool dockHidden       = false;
+    bool sessionAvailable = true;
 };
 
 [[nodiscard]] constexpr HostFrameAction SelectHostFrameAction(const HostFrameState& state) noexcept
 {
-    if (! state.windowVisible || ! state.displayPoweredOn || state.rendererSuspended || state.windowCloaked)
+    if (! state.windowVisible || ! state.displayPoweredOn || state.rendererSuspended || state.windowCloaked || ! state.sessionAvailable)
     {
         return HostFrameAction::WaitForMessage;
     }

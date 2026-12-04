@@ -34,6 +34,8 @@ Third version component stamped into every version resource (Common/Version.h su
 means the commit count of HEAD (git rev-list --count), the same number the release workflow uses. Range 0..65535.
 .PARAMETER ProductionOnly
 Build only shipping Release targets and record production provenance without standalone test modules.
+.PARAMETER EnableTests
+Enable Release test-only host and plugin entrypoints for a regression build.
 .PARAMETER DxUiSdkInputDescriptor
 Independent verified pinned Release SDK descriptor under .build. Exact misses use source; Debug/ASan use source.
 #>
@@ -50,6 +52,7 @@ param(
     [switch] $Rebuild,
     [switch] $Run,
     [switch] $ProductionOnly,
+    [switch] $EnableTests,
 
     [ValidateRange(0, 256)]
     [int] $MaxCpuCount = 0,
@@ -63,6 +66,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ($env:CI_NATIVE_BUILDS_DISABLED -eq 'true') { throw 'Native builds are forbidden in compiler-free PR checks.' }
+if ($ProductionOnly -and $EnableTests) { throw 'Production builds cannot enable test entrypoints.' }
 if ($Analyze -and ($Clean -or $ProductionOnly -or $DxUiSdkInputDescriptor)) {
     throw '-Analyze requires an ordinary source build.'
 }
@@ -159,6 +163,7 @@ $arguments = @(
     "/p:Configuration=$Configuration",
     "/p:Platform=$Platform",
     "/p:RedXeBuildNumber=$BuildNumber",
+    "/p:RedXeEnableTests=$($EnableTests.IsPresent.ToString().ToLowerInvariant())",
     $workerArgument,
     '/nologo',
     '/verbosity:minimal'

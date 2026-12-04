@@ -347,11 +347,11 @@ static_assert(sizeof(AppSettings) <= kMaximumAppSettingsStorageBytes);
 
 struct SettingsFileStamp final
 {
-    uint32_t volumeSerialNumber = 0;
-    uint32_t fileIndexHigh      = 0;
-    uint32_t fileIndexLow       = 0;
+    std::array<uint8_t, 16> fileId{};
+    uint64_t volumeSerialNumber = 0;
     uint64_t lastWriteTime      = 0;
     uint64_t fileSize           = 0;
+    bool hasExtendedIdentity    = false;
 
     bool operator==(const SettingsFileStamp&) const noexcept = default;
 };
@@ -413,14 +413,14 @@ enum class SettingsReloadStatus : std::uint8_t
 // WriteFile call that fills a document's temporary file. `checkpoint` runs inside a guarded persist replacement: at
 // Flushed once the temporary is flushed, while the guard on the target is held and before the last identity check and
 // the rename; at GuardReleased, without POSIX rename only, after the guard is released and before the classic rename;
-// and at Renamed after the rename, before the new stamp is read through the renamed file's handle.
-// `withoutPosixRename` makes the POSIX replacement fail with ERROR_INVALID_PARAMETER, as a file system without it
-// does. A default-constructed seam restores the production behavior.
+// at Renamed after the rename, before the new stamp is read, and at ClassicHandleClosed before reopening the path.
+// A failing `posixRenameFailure` stands in for the POSIX rename result.
 enum class SettingsWritePhase : uint8_t
 {
     Flushed,
     GuardReleased,
     Renamed,
+    ClassicHandleClosed,
     BeforeRecoveryBackup,
     AfterRecoveryBackup,
 };
@@ -429,7 +429,7 @@ struct SettingsWriteSeam final
     BOOL (*writeFile)(HANDLE file, const void* bytes, DWORD size, DWORD* written) noexcept = nullptr;
     void (*checkpoint)(SettingsWritePhase phase, void* context) noexcept                   = nullptr;
     void* context                                                                          = nullptr;
-    bool withoutPosixRename                                                                = false;
+    HRESULT posixRenameFailure                                                             = S_OK;
 };
 void SetSettingsWriteSeamForTesting(const SettingsWriteSeam& seam) noexcept;
 #endif

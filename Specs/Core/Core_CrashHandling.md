@@ -40,7 +40,8 @@ marker, and dump path buffers are bounded to 1,024 UTF-16 characters; an overlon
 The artifact writer MUST use a process-wide atomic first-writer gate. Recursive faults return to termination.
 Another faulting thread can wait on the prepared completion event for up to ten seconds without starting another
 dump. Failure to locate storage, create a directory, load the system dump library, create a file, write a dump, or
-flush a marker remains best-effort.
+flush a marker remains best-effort. Healthy report setup prepares the selected directory, loads System32 `dbghelp.dll`
+and resolves `MiniDumpWriteDump` before publishing capture readiness.
 
 ## Diagnostic artifacts
 
@@ -54,21 +55,20 @@ The marker MUST be flushed and atomically replaced only after `MiniDumpWriteDump
 best-effort cleanup succeeds. Dump names MUST include the process identifier so independent RedXe processes do not
 select the same normal path.
 
-The handler MUST load `dbghelp.dll` from System32 on the fatal path instead of adding normal-startup DLL search or
-module-load work. Captures MUST be bounded to `MiniDumpNormal`, thread information, and unloaded-module information;
+Captures MUST be bounded to `MiniDumpNormal`, thread information, and unloaded-module information;
 they MUST NOT deliberately include full process memory or handle data.
 
-The UTF-16 call-stack report MUST record the exception code and address, process and thread identifiers, target
-architecture, and a bounded call stack of at most 64 current-thread frames. Every frame MUST include its instruction
-address. Module, symbol, source-file, and line details are best-effort and MUST be included when the System32 DbgHelp
-library can resolve them from the executable directory. Symbol handling MUST NOT use a network symbol path, prompt,
-or retry. Failure to create the text report MUST NOT prevent minidump marker commit or process termination.
-The portable package ships no PDBs, so a user's report names modules and addresses only. Each GitHub release
+The UTF-16 report records the exception code and address, process and thread identifiers, target architecture, and
+the raw instruction address from the captured context. The compromised process performs no symbol initialization,
+symbol I/O or stack walking. Symbolization runs against the saved minidump in a healthy debugger. Failure to create
+the text report leaves minidump marker commit and termination available. Each GitHub release
 publishes `RedXe-<version>-<platform>-Symbols.zip` with the exact PDBs of its shipped binaries
 ([Build_Packaging.md](../Build/Build_Packaging.md)); a developer symbolizes a returned minidump with it.
 
 Crash artifacts remain local. On a healthy interactive start, retain the newest ten post-adoption dumps by write
-time and their matching call-stack reports. Keep pre-adoption dumps, their reports and unrelated diagnostic files.
+time and their matching call-stack reports. Retention preserves a pair if either existing file is in use, unreadable
+or unsafe to remove. A writer holds the dump until it finishes publishing the report and marker. Keep pre-adoption
+dumps, their reports and unrelated diagnostic files.
 RedXe MUST NOT upload or transmit crash artifacts. A minidump can contain fragments of process memory, while a report contains executable addresses and local
 source paths when symbols are available; both MUST be treated as potentially sensitive diagnostic data.
 
@@ -76,7 +76,8 @@ source paths when symbols are available; both MUST be treated as potentially sen
 
 After the main window is ready on the next normal launch, RedXe MUST check for `last_crash.txt`. Self-tests, an
 unattended `--screenshot` run, and the deliberate crash process MUST NOT show or consume the user's marker; it waits
-for the next interactive start.
+for the next interactive start. Ordinary startup with `SW_HIDE` prepares crash capture and leaves the notice pending.
+An unattended probe selects its own diagnostic policy and never uses the ordinary crash directory.
 
 When a marker exists, RedXe MUST claim it under a delete-access handle that excludes a competing claim, then remove it
 before presenting a one-shot prompt. The prompt MUST identify the saved dump when the bounded marker can be read and MUST
@@ -98,7 +99,9 @@ nested message loop.
 `--crash-probe <directory>` MUST raise a non-continuable application exception after handler installation and before
 application or plugin initialization. `--crash-test` remains available for existing callers.
 `--crash-test-stack-overflow` MUST exhaust the main-thread stack to produce `0xC00000FD` through that same production
-boundary. Both legacy switches require `--crash-test-directory=<absolute-path>`. Use one probe form per invocation.
+boundary. `--crash-test-worker` exercises the process unhandled-exception filter on an owned worker and exits with
+the exception status. The three `--crash-test` modes require `--crash-test-directory=<absolute-path>`. Use one probe
+form per invocation.
 The supplied path MUST name an existing isolated directory within the build root. Missing, invalid, out-of-scope and
 reparse destinations MUST fail before the deliberate fault. Help, probes and unattended self-tests and captures
 never enable the interactive crash store.
@@ -107,9 +110,10 @@ The repository test entrypoint MUST launch each crash mode, and the invalid-over
 runner (`Invoke-RedXeStreamingProcess`, [`Build_Process.md`](../Build/Build_Process.md)) with a time budget and a log
 under `.build/<Platform>/<Configuration>/`. The runner's job keeps Windows Error Reporting's dialog away, so a crash
 path that stops handling its exception ends the run at once instead of holding it. Each crash mode writes into its own
-unique directory beneath `.build`. The entry point verifies these results for the shared, legacy and stack-overflow forms.
+unique directory beneath `.build`. The entry point verifies these results for the main, stack-overflow and worker forms.
 
-- the process exits through the top-level fatal boundary with the documented nonzero crash exit code (127);
+- the main-thread probes exit through the top-level fatal boundary with crash exit code 127, and the worker exits
+  through the unhandled-exception filter with status `0xE000CAFE`;
 - exactly one non-empty `.dmp` exists, starts with the `MDMP` signature, and has a non-empty in-bounds stream
   directory;
 - exactly one sibling UTF-16 `.txt` report exists and contains the deliberate exception code, the identifier of the
@@ -126,11 +130,10 @@ preserves legacy and unrelated files, and verifies a headless check followed by 
 
 ## Performance and resources
 
-Normal execution incurs fixed handler registration, four fixed 1,024-character path buffers, the
-main-thread stack guarantee, and atomic state. Crash
-handling MUST create no worker thread, timer, polling loop, periodic wake-up, or steady-state rendering work. Directory
-creation, `dbghelp.dll` loading, symbol walking, dump/report I/O, and marker I/O occur only on a fatal path. The report
-uses fixed formatting buffers, performs at most 64 frame iterations, and restricts symbol lookup to a local directory.
+Normal execution incurs healthy capture setup, fixed handler registration, fixed path and report scratch, the
+main-thread stack guarantee, and atomic state. Ordinary crash capture creates no worker, timer, polling loop, periodic
+wake-up or steady-state rendering work. The fatal path uses the prepared writer and scratch to publish dump, report
+and marker. The probe worker is created only by its explicit harness switch.
 Previous-marker I/O and bounded retention run once per healthy interactive start.
 
 These requirements supplement `Core_PerformanceAndResources.md`.

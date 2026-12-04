@@ -20,6 +20,7 @@
 #include <string_view>
 #include <thread>
 #include <windows.h>
+#include <wtsapi32.h>
 
 #pragma warning(push)
 #pragma warning(disable : 4625 4626 5026 5027 28182)
@@ -316,7 +317,7 @@ private:
     // when the window's monitor is now scanned out by another GPU.
     void CheckDeviceAdapter() noexcept;
     LRESULT HandleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam) noexcept;
-    LRESULT OnSize(HWND window, UINT width, UINT height) noexcept;
+    LRESULT OnSize(HWND window, UINT width, UINT height, bool minimized) noexcept;
     LRESULT OnDpiChanged(HWND window, UINT dpi, const RECT* suggestedBounds) noexcept;
     void OnPointerDown(HWND window, WPARAM wParam, LPARAM lParam) noexcept;
     void OnPointerUpdate(HWND window, WPARAM wParam, LPARAM lParam) noexcept;
@@ -447,13 +448,18 @@ private:
     HWND _actionNoticeDialog                      = nullptr;
     wil::unique_hpowernotify _displayPowerNotification;
     wil::unique_any<HWINEVENTHOOK, decltype(&::UnhookWinEvent), ::UnhookWinEvent> _windowCloakNotification;
+    wil::unique_any<HWND, decltype(&::WTSUnRegisterSessionNotification), ::WTSUnRegisterSessionNotification> _sessionNotification;
+    PresentationSession _presentationSession;
+    DWORD _sessionId = MAXDWORD;
     std::unique_ptr<PluginManager> _pluginManager;
     std::unique_ptr<DashboardHost> _dashboardHost;
     Renderer _renderer;
     SettingsStore _settingsStore;
     SettingsWatcher _settingsWatcher;
     RuntimeProbe _probe;
-    uint32_t _probeSeconds = 0;
+    uint32_t _probeSeconds     = 0;
+    uint32_t _bufferReadyWakes = 0;
+    uint32_t _capDeadlineWakes = 0;
     void TickRuntimeProbe() noexcept;
     [[nodiscard]] uint32_t RuntimeProbeState() const noexcept;
     TrayIcon _trayIcon;
@@ -552,6 +558,7 @@ private:
     bool _windowVisible                   = false;
     bool _displayPoweredOn                = true;
     bool _windowCloaked                   = false;
+    bool _windowMinimized                 = false;
     bool _frameInvalidated                = true;
     ULONGLONG _scheduledFrameDeadlineTick = 0;
     ContinuousFramePacer _continuousFramePacer;

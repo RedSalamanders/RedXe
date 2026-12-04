@@ -6,6 +6,7 @@
 #include <fstream>
 #include <string>
 #include <system_error>
+#include <wil/resource.h>
 
 bool TestCrashReportStore(const wchar_t* directory)
 {
@@ -48,6 +49,20 @@ bool TestCrashReportStore(const wchar_t* directory)
                     return false;
         }
     }
+    {
+        const wil::unique_hfile viewer{
+            CreateFileW(stacks.front().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+        if (! viewer)
+            return false;
+        CrashHandler::RetainRecentReports(root.c_str());
+        if (! std::filesystem::exists(dumps.front()) || ! std::filesystem::exists(stacks.front()))
+            return false;
+    }
+    if (! SetFileAttributesW(stacks.front().c_str(), FILE_ATTRIBUTE_READONLY))
+        return false;
+    CrashHandler::RetainRecentReports(root.c_str());
+    if (! SetFileAttributesW(stacks.front().c_str(), FILE_ATTRIBUTE_NORMAL) || ! std::filesystem::exists(dumps.front()))
+        return false;
     CrashHandler::RetainRecentReports(root.c_str());
     if (std::filesystem::exists(dumps.front()) || std::filesystem::exists(stacks.front()) || ! std::filesystem::exists(legacyDump) ||
         ! std::filesystem::exists(legacyStack) || ! std::filesystem::exists(unrelated))

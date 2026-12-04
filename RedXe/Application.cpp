@@ -12,6 +12,7 @@
 #include "FailureReports.h"
 #include "FluentIcons.h"
 #include "FrameScheduler.h"
+#include "MonitorDiagnostics.h"
 #include "NoticeWindow.h"
 #include "PageNavigation.h"
 #include "PlugInterfaces/Widget.h"
@@ -38,6 +39,8 @@
 #include <vector>
 #include <windowsx.h>
 
+#pragma comment(lib, "wtsapi32.lib")
+
 namespace
 {
 constexpr LONG kXeneonEdgeClientWidth        = 2560;
@@ -57,6 +60,20 @@ void CALLBACK OnWindowCloakEvent(HWINEVENTHOOK hook, DWORD, HWND window, LONG ob
     {
         PostMessageW(window, kWindowCloakChangedMessage, 0, 0);
     }
+}
+
+PresentationSession ReadPresentationSession() noexcept
+{
+    LPWSTR buffer = nullptr;
+    DWORD bytes   = 0;
+    if (! WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionInfoEx, &buffer, &bytes))
+        return {};
+    const auto release = wil::scope_exit([buffer]() noexcept { WTSFreeMemory(buffer); });
+    const auto* info   = reinterpret_cast<const WTSINFOEXW*>(buffer);
+    if (! info || bytes < sizeof(*info) || info->Level != 1)
+        return {};
+    const auto& session = info->Data.WTSInfoExLevel1;
+    return {.connected = session.SessionState != WTSDisconnected, .locked = session.SessionFlags == WTS_SESSIONSTATE_LOCK};
 }
 
 // Window-kind styles (UI_Windowing.md). No kind has a redirection surface: the main window never paints
@@ -551,7 +568,8 @@ struct FirstRunTopology final
 }
 
 // Kept for the ENABLE_TESTS plugin-admission regression.
-[[maybe_unused, nodiscard]] HRESULT DisablePluginAndRemoveWidgets(AppSettings& settings, std::string_view pluginId) noexcept
+#if defined(ENABLE_TESTS)
+[[nodiscard]] HRESULT DisablePluginAndRemoveWidgets(AppSettings& settings, std::string_view pluginId) noexcept
 {
     PluginSettings* plugin = FindPluginSettings(settings, pluginId);
     if (! plugin)
@@ -560,34 +578,14 @@ struct FirstRunTopology final
     }
     plugin->enabled = false;
 
-    uint32_t pageWrite = 0;
-    for (uint32_t pageIndex = 0; pageIndex < settings.dashboard.pageCount; ++pageIndex)
+    for (auto& page : settings.dashboard.pages)
     {
-        DashboardPageSettings page = settings.dashboard.pages[pageIndex];
-        uint32_t widgetWrite       = 0;
-        for (uint32_t widgetIndex = 0; widgetIndex < page.widgetCount; ++widgetIndex)
-        {
-            if (! SettingsIdEquals(page.widgets[widgetIndex].pluginId.View(), pluginId))
-            {
-                page.widgets[widgetWrite++] = page.widgets[widgetIndex];
-            }
-        }
-        page.widgetCount = widgetWrite;
-        page.widgets.resize(widgetWrite);
-        if (page.widgetCount == 0)
-        {
-            if (SettingsIdEquals(page.id.View(), settings.dashboard.activePageId.View()))
-            {
-                return E_INVALIDARG;
-            }
-            continue;
-        }
-        settings.dashboard.pages[pageWrite++] = page;
+        std::erase_if(page.widgets, [pluginId](const WidgetInstanceSettings& widget) { return SettingsIdEquals(widget.pluginId.View(), pluginId); });
+        page.widgetCount = static_cast<uint32_t>(page.widgets.size());
     }
-    settings.dashboard.pageCount = pageWrite;
-    settings.dashboard.pages.resize(pageWrite);
     return ValidateAppSettings(settings);
 }
+#endif
 
 // Logged before a failed live window-kind switch is rolled back: the reload is rejected and the previous kind stays.
 void LogWindowKindSwitchFailed(HRESULT result) noexcept
@@ -976,7 +974,8 @@ int Application::Run(int showCommand, std::wstring_view settingsPath) noexcept
     // show-without-focus and holds an autohide bar open (Core_CrashHandling.md "Previous-crash notice"). An unattended
     // run shows none and leaves the marker for the next interactive start.
     const bool noticeBeforeShow = _dockActive;
-    if (noticeBeforeShow && ! _unattended)
+    const bool showCrashNotice  = ! _unattended && showCommand != SW_HIDE;
+    if (noticeBeforeShow && showCrashNotice)
     {
         CrashHandler::ShowPreviousCrashUiIfPresent(nullptr);
     }
@@ -985,7 +984,7 @@ int Application::Run(int showCommand, std::wstring_view settingsPath) noexcept
     ShowWindow(_window.get(), _dockActive ? SW_SHOWNOACTIVATE : showCommand);
     UpdateWindow(_window.get());
     _windowVisible = IsWindowVisible(_window.get()) != FALSE;
-    if (! noticeBeforeShow && ! _unattended)
+    if (! noticeBeforeShow && showCrashNotice)
     {
         CrashHandler::ShowPreviousCrashUiIfPresent(_window.get());
     }
@@ -1067,7 +1066,7 @@ int Application::Run(int showCommand, std::wstring_view settingsPath) noexcept
         EvaluateDockHolds();
 
         const HostFrameState frameState{
-            .windowVisible            = _windowVisible,
+            .windowVisible            = _windowVisible && ! _windowMinimized,
             .displayPoweredOn         = _displayPoweredOn,
             .rendererSuspended        = _renderer.IsSuspended(),
             .windowCloaked            = _windowCloaked,
@@ -1077,6 +1076,7 @@ int Application::Run(int showCommand, std::wstring_view settingsPath) noexcept
             // A dock slide is visible motion like a raise settle: every frame presents until it ends.
             .overlayMotionActive = OverlayMotionInProgress() || _dockSlideActive,
             .dockHidden          = DockHidden(),
+            .sessionAvailable    = _presentationSession.Available(),
         };
         if (SelectHostFrameAction(frameState) == HostFrameAction::WaitForMessage)
         {
@@ -1122,7 +1122,7 @@ int Application::Run(int showCommand, std::wstring_view settingsPath) noexcept
         if (focusedViewPrepared || result == S_FALSE)
             RefreshTextServices(focusedViewPrepared);
         RefreshAccessibility(preparedWidgets);
-        if (SUCCEEDED(result))
+        if (result == S_OK || (result == S_FALSE && frameState.dockHidden))
             result = _renderer.Render(elapsedSeconds, deltaSeconds);
         _continuousFramePacer.ConsumeFrameLatency();
         if (FAILED(result))
@@ -1143,6 +1143,12 @@ int Application::Run(int showCommand, std::wstring_view settingsPath) noexcept
                 _continuousFramePacer.Reset();
                 _continuousFrameWait.Cancel();
             }
+        }
+        else if (result == S_FALSE)
+        {
+            // A rebuild replaced the presentation object. The next frame must use its current resources.
+            _frameInvalidated = true;
+            ClearScheduledFrameDeadline();
         }
         FlushPendingTransitionStage();
         result = UpdateDashboardVisibility();
@@ -1355,6 +1361,7 @@ int Application::RunSelfTest(std::wstring_view settingsPath) noexcept
     PluginHost::Instance().SetSettingsPersistHandler(&Application::SettingsPersistThunk, this);
 
 #if defined(ENABLE_TESTS)
+    if (PluginEnabled(*_settings, "builtin.matrix-rain"))
     {
         std::unique_ptr<AppSettings> matrixDisabled{new (std::nothrow) AppSettings{*_settings}};
         if (! matrixDisabled)
@@ -1379,6 +1386,10 @@ int Application::RunSelfTest(std::wstring_view settingsPath) noexcept
     {
         return FailSelfTest(L"Bundled plugin initialization failed.", result);
     }
+    if (PluginEnabled(*_settings, "builtin.weather") && ! GetModuleHandleW(L"Weather.dll"))
+    {
+        return FailSelfTest(L"The configured Weather module could not be loaded with its runtime dependencies.");
+    }
 
     result = InitializeDashboardRuntime();
     if (FAILED(result))
@@ -1396,6 +1407,28 @@ int Application::RunSelfTest(std::wstring_view settingsPath) noexcept
         return FailSelfTest(L"A configured service failed to start with device access disabled.", result);
     }
     PublishHostState();
+
+#if defined(ENABLE_TESTS)
+    {
+        // These messages target only the hidden fixture window. They exercise the application's independent
+        // lock and connection states without changing the Windows session running the test.
+        const auto session = std::exchange(_presentationSession, {});
+        const auto restore = wil::scope_exit([&]() noexcept { _presentationSession = session; });
+        const auto notify  = [&](WPARAM event) noexcept { (void)SendMessageW(_window.get(), WM_WTSSESSION_CHANGE, event, static_cast<LPARAM>(_sessionId)); };
+        _scheduledFrameDeadlineTick = GetTickCount64() + 1000;
+        _frameInvalidated           = false;
+        notify(WTS_SESSION_LOCK);
+        if (_presentationSession.Available() || _scheduledFrameDeadlineTick != 0 || _frameInvalidated)
+            return FailSelfTest(L"Session lock did not cancel the current frame deadline.");
+        notify(WTS_REMOTE_DISCONNECT);
+        notify(WTS_SESSION_UNLOCK);
+        if (_presentationSession.Available() || _frameInvalidated)
+            return FailSelfTest(L"Unlock resumed the disconnected session.");
+        notify(WTS_REMOTE_CONNECT);
+        if (! _presentationSession.Available() || ! _frameInvalidated)
+            return FailSelfTest(L"Reconnect did not invalidate one current frame.");
+    }
+#endif
 
     const size_t expectedGpuWidgetCount = CountGpuWidgets(*_pluginManager);
     result                              = _renderer.PrepareWidgets();
@@ -1537,6 +1570,14 @@ int Application::RunSelfTest(std::wstring_view settingsPath) noexcept
         {
             return FailSelfTest(L"A live reload did not switch the hidden window into a bar.", result);
         }
+#if defined(ENABLE_TESTS)
+        (void)SendMessageW(_window.get(), WM_SIZE, SIZE_MINIMIZED, 0);
+        if (! _renderer.IsSuspended())
+            return FailSelfTest(L"Minimizing the dock did not suspend rendering.");
+        (void)SendMessageW(_window.get(), WM_SIZE, SIZE_RESTORED, 0);
+        if (_renderer.IsSuspended() || ! _frameInvalidated || ! SelfTestWindowKindIs(true))
+            return FailSelfTest(L"Restoring the dock did not restore its full render size.");
+#endif
         std::unique_ptr<AppSettings> toStandard{new (std::nothrow) AppSettings{*_settings}};
         if (toStandard)
         {
@@ -1779,14 +1820,25 @@ HRESULT Application::RegisterWindowVisibilityNotifications(HWND window) noexcept
         return error != ERROR_SUCCESS ? HRESULT_FROM_WIN32(error) : E_FAIL;
     }
     SetLastError(ERROR_SUCCESS);
-    _windowCloakNotification.reset(SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, nullptr, OnWindowCloakEvent, 0, 0, WINEVENT_OUTOFCONTEXT));
+    _windowCloakNotification.reset(
+        SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, nullptr, OnWindowCloakEvent, GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT));
     if (! _windowCloakNotification || ! SetPropW(window, kWindowCloakHookProperty, _windowCloakNotification.get()))
     {
         const DWORD error = GetLastError();
         _windowCloakNotification.reset();
         return error != ERROR_SUCCESS ? HRESULT_FROM_WIN32(error) : E_FAIL;
     }
-    _windowCloaked = ReadWindowCloaked(window);
+    _windowCloaked       = ReadWindowCloaked(window);
+    _windowMinimized     = IsIconic(window) != FALSE;
+    _presentationSession = {};
+    (void)ProcessIdToSessionId(GetCurrentProcessId(), &_sessionId);
+    if (WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION))
+    {
+        _sessionNotification.reset(window);
+        _presentationSession = ReadPresentationSession();
+    }
+    else
+        MonitorDiagnostics::Write(RedXeLogLevelWarning, L"Windows session visibility notifications could not be registered.");
     return S_OK;
 }
 
@@ -3221,8 +3273,9 @@ HRESULT Application::StageTransitionPage(int direction, const uint32_t* targetPa
                 dashboard->Shutdown();
             }
         });
-        const bool visible  = _windowVisible && _displayPoweredOn && ! _renderer.IsSuspended() && ! _windowCloaked;
-        result              = dashboard->Initialize(*plugins, _window.get(), width, height, dpi, false);
+        const bool visible =
+            _windowVisible && ! _windowMinimized && _displayPoweredOn && _presentationSession.Available() && ! _renderer.IsSuspended() && ! _windowCloaked;
+        result = dashboard->Initialize(*plugins, _window.get(), width, height, dpi, false);
         if (SUCCEEDED(result))
             result = dashboard->SetHorizontalOffset(_pageCurrentOffset + direction * static_cast<LONG>(width));
         // Both pages share a dock slide's translation (zero once settled, as it is when navigation starts).
@@ -3646,7 +3699,7 @@ PageEdgeState Application::CurrentPageEdgeState() const noexcept
         return state;
     }
     state.rendererReady           = _rendererReady;
-    state.windowVisible           = _windowVisible && ! DockHidden();
+    state.windowVisible           = _windowVisible && ! _windowMinimized && _presentationSession.Available() && ! DockHidden();
     state.displayPoweredOn        = _displayPoweredOn;
     state.rendererSuspended       = _renderer.IsSuspended();
     state.rendererOccluded        = _windowCloaked;
@@ -5222,8 +5275,9 @@ void Application::RefreshAccessibility(uint64_t preparedWidgets) noexcept
     if (! _accessibility)
         return;
     // A collapsed autohide bar shows no widget, and a sliding one moves them on every frame, like a page settle.
-    if (! _dashboardHost || ! _window || ! _windowVisible || ! _displayPoweredOn || _renderer.IsSuspended() || _windowCloaked || PageNavigationInProgress() ||
-        OverlayMotionInProgress() || _settingsErrorDialog || DockHidden() || _dockSlideActive)
+    if (! _dashboardHost || ! _window || ! _windowVisible || _windowMinimized || ! _presentationSession.Available() || ! _displayPoweredOn ||
+        _renderer.IsSuspended() || _windowCloaked || PageNavigationInProgress() || OverlayMotionInProgress() || _settingsErrorDialog || DockHidden() ||
+        _dockSlideActive)
     {
         _accessibility->ClearViews();
         return;
@@ -5283,9 +5337,9 @@ void Application::HandleAccessibilityRequests() noexcept
 }
 void Application::RefreshTextServices(bool layoutPrepared) noexcept
 {
-    if (! _keyboardWidget || ! _dashboardHost || ! _window || GetFocus() != _window.get() || ! _windowVisible || ! _displayPoweredOn ||
-        _renderer.IsSuspended() || _windowCloaked || PageNavigationInProgress() || OverlayMotionInProgress() ||
-        (_raisedActive && _keyboardWidgetIndex != _raisedWidgetIndex))
+    if (! _keyboardWidget || ! _dashboardHost || ! _window || GetFocus() != _window.get() || ! _windowVisible || _windowMinimized ||
+        ! _presentationSession.Available() || ! _displayPoweredOn || _renderer.IsSuspended() || _windowCloaked || PageNavigationInProgress() ||
+        OverlayMotionInProgress() || (_raisedActive && _keyboardWidgetIndex != _raisedWidgetIndex))
     {
         ClearTextServices();
         return;
@@ -5990,29 +6044,25 @@ void Application::CloseSettingsError() noexcept
 
 bool Application::WaitUntilMessage() noexcept
 {
-    if (! _windowVisible || ! _displayPoweredOn || ! _rendererReady || _renderer.IsSuspended() || _windowCloaked || DashboardRequiresContinuousFrames() ||
-        DockHidden())
+    if (! _windowVisible || _windowMinimized || ! _presentationSession.Available() || ! _displayPoweredOn || ! _rendererReady || _renderer.IsSuspended() ||
+        _windowCloaked || DashboardRequiresContinuousFrames() || DockHidden())
     {
         ClearScheduledFrameDeadline();
     }
 
-    DWORD timeoutMilliseconds = INFINITE;
+    const ULONGLONG now = GetTickCount64();
     if (_scheduledFrameDeadlineTick != 0)
     {
-        const ULONGLONG now = GetTickCount64();
         if (now >= _scheduledFrameDeadlineTick)
         {
             _scheduledFrameDeadlineTick = 0;
             _frameInvalidated           = true;
             return true;
         }
-        const ULONGLONG remaining = _scheduledFrameDeadlineTick - now;
-        timeoutMilliseconds       = static_cast<DWORD>(remaining);
     }
 
-    if (_probe.Enabled())
-        timeoutMilliseconds = RuntimeProbeWaitTimeout(GetTickCount64(), _scheduledFrameDeadlineTick, _probe.Deadline());
-    const DWORD waitResult = MsgWaitForMultipleObjectsEx(0, nullptr, timeoutMilliseconds, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    const DWORD timeoutMilliseconds = RuntimeProbeWaitTimeout(now, _scheduledFrameDeadlineTick, _probe.Enabled() ? _probe.Deadline() : 0);
+    const DWORD waitResult          = MsgWaitForMultipleObjectsEx(0, nullptr, timeoutMilliseconds, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     if (waitResult == WAIT_OBJECT_0)
     {
         return true;
@@ -6051,6 +6101,8 @@ bool Application::WaitForFrameLatency() noexcept
     if (waitResult == WAIT_OBJECT_0)
     {
         _continuousFramePacer.AcceptFrameLatency(generation);
+        if (_probe.Enabled())
+            ++_bufferReadyWakes;
         return true;
     }
     if (waitResult == WAIT_OBJECT_0 + 1 || waitResult == WAIT_TIMEOUT)
@@ -6077,6 +6129,8 @@ bool Application::WaitForContinuousFrameDeadline(const HostFrameState& state) no
         CloseMainWindow();
         return false;
     }
+    if (ready && delay.count() > 0 && _probe.Enabled())
+        ++_capDeadlineWakes;
     return ready;
 }
 
@@ -6094,7 +6148,9 @@ uint32_t Application::RuntimeProbeState() const noexcept
 {
     return (DashboardRequiresContinuousFrames() ? 1u : 0u) | (_windowVisible ? 2u : 0u) | (_displayPoweredOn ? 4u : 0u) | (_renderer.IsSuspended() ? 8u : 0u) |
            (_windowCloaked ? 16u : 0u) | (DockHidden() ? 32u : 0u) | (PageNavigationInProgress() ? 64u : 0u) |
-           (OverlayMotionInProgress() || _dockSlideActive ? 128u : 0u) | (_raisedActive ? kRuntimeProbeRaisedState : 0u);
+           (OverlayMotionInProgress() || _dockSlideActive ? 128u : 0u) | (_raisedActive ? kRuntimeProbeRaisedState : 0u) |
+           (_presentationSession.locked ? kRuntimeProbeLockedState : 0u) | (! _presentationSession.connected ? kRuntimeProbeDisconnectedState : 0u) |
+           (_windowMinimized ? kRuntimeProbeMinimizedState : 0u);
 }
 
 void Application::TickRuntimeProbe() noexcept
@@ -6106,6 +6162,8 @@ void Application::TickRuntimeProbe() noexcept
     sample.page              = _settings->dashboard.activePageIndex;
     sample.state             = RuntimeProbeState();
     sample.scheduledDeadline = _scheduledFrameDeadlineTick;
+    sample.bufferReadyWakes  = _bufferReadyWakes;
+    sample.capDeadlineWakes  = _capDeadlineWakes;
     sample.process           = QueryProcessResources();
     sample.graphics          = _renderer.QueryProbeGraphics();
     auto& host               = PluginHost::Instance();
@@ -6180,8 +6238,9 @@ void Application::RefreshScheduledFrameDeadline() noexcept
 {
     // The current frame consumed its continuous deadline; avoid canceling an already-completed one-shot every frame.
     _scheduledFrameDeadlineTick = 0;
-    if (! _windowVisible || ! _displayPoweredOn || ! _rendererReady || _renderer.IsSuspended() || _windowCloaked || DashboardRequiresContinuousFrames() ||
-        (PageNavigationInProgress() && ! _pageSettleWaiting) || OverlayMotionInProgress() || _dockSlideActive || DockHidden())
+    if (! _windowVisible || _windowMinimized || ! _presentationSession.Available() || ! _displayPoweredOn || ! _rendererReady || _renderer.IsSuspended() ||
+        _windowCloaked || DashboardRequiresContinuousFrames() || (PageNavigationInProgress() && ! _pageSettleWaiting) || OverlayMotionInProgress() ||
+        _dockSlideActive || DockHidden())
     {
         return;
     }
@@ -6222,7 +6281,8 @@ HRESULT Application::UpdateDashboardVisibility() noexcept
         return S_OK;
     }
 
-    const bool visible = _windowVisible && _displayPoweredOn && ! _renderer.IsSuspended() && ! _windowCloaked && ! DockHidden();
+    const bool visible = _windowVisible && ! _windowMinimized && _presentationSession.Available() && _displayPoweredOn && ! _renderer.IsSuspended() &&
+                         ! _windowCloaked && ! DockHidden();
     if (! visible && _accessibility)
         _accessibility->ClearViews();
     if (! visible)
@@ -6422,7 +6482,7 @@ LRESULT Application::HandleMessage(HWND window, UINT message, WPARAM wParam, LPA
             break;
         case WM_SIZE:
         {
-            const LRESULT sizeResult = OnSize(window, LOWORD(lParam), HIWORD(lParam));
+            const LRESULT sizeResult = OnSize(window, LOWORD(lParam), HIWORD(lParam), wParam == SIZE_MINIMIZED);
             if (wParam != SIZE_MINIMIZED)
             {
                 ReplayDeferredSettingsReload();
@@ -6570,6 +6630,34 @@ LRESULT Application::HandleMessage(HWND window, UINT message, WPARAM wParam, LPA
             ClearScheduledFrameDeadline();
             _frameInvalidated = true;
             return 0;
+        case WM_WTSSESSION_CHANGE:
+        {
+            if (static_cast<DWORD>(lParam) != _sessionId)
+                return 0;
+            const bool available = _presentationSession.Available();
+            switch (wParam)
+            {
+                case WTS_CONSOLE_CONNECT:
+                case WTS_REMOTE_CONNECT: _presentationSession.connected = true; break;
+                case WTS_CONSOLE_DISCONNECT:
+                case WTS_REMOTE_DISCONNECT: _presentationSession.connected = false; break;
+                case WTS_SESSION_LOCK: _presentationSession.locked = true; break;
+                case WTS_SESSION_UNLOCK: _presentationSession.locked = false; break;
+                default: return 0;
+            }
+            if (available != _presentationSession.Available())
+            {
+                ClearScheduledFrameDeadline();
+                if (! available)
+                    _frameInvalidated = true;
+                if (const HRESULT result = UpdateDashboardVisibility(); FAILED(result))
+                {
+                    RecordRuntimeFailure(result, "session-visibility-failed");
+                    PostMessageW(window, WM_CLOSE, 0, 0);
+                }
+            }
+            return 0;
+        }
         case kWindowCloakChangedMessage:
         {
             const bool cloaked = ReadWindowCloaked(window);
@@ -6906,6 +6994,7 @@ LRESULT Application::HandleMessage(HWND window, UINT message, WPARAM wParam, LPA
             RemovePropW(window, kWindowCloakHookProperty);
             _windowCloakNotification.reset();
             _displayPowerNotification.reset();
+            _sessionNotification.reset();
             PostQuitMessage(0);
             return 0;
         case WM_NCDESTROY:
@@ -6922,14 +7011,28 @@ LRESULT Application::HandleMessage(HWND window, UINT message, WPARAM wParam, LPA
     return DefWindowProcW(window, message, wParam, lParam);
 }
 
-LRESULT Application::OnSize(HWND window, UINT width, UINT height) noexcept
+LRESULT Application::OnSize(HWND window, UINT width, UINT height, bool minimized) noexcept
 {
     _reachableClientCacheValid = false;
+    const bool wasMinimized    = std::exchange(_windowMinimized, minimized);
     if (_dockActive)
     {
         // PlaceDock owns the dock's dashboard size: a reveal or hide changes only the window, and every other
         // size change (DPI, monitor, thickness, edge) is applied through ResizeDockDashboard with the full bar.
-        RefreshPageEdgeAffordances();
+        if (_rendererReady && wasMinimized != minimized)
+        {
+            ClearScheduledFrameDeadline();
+            HRESULT result = minimized ? _renderer.Resize(0, 0) : ResizeDockDashboard();
+            if (minimized && SUCCEEDED(result))
+                result = UpdateDashboardVisibility();
+            if (FAILED(result))
+            {
+                RecordRuntimeFailure(result, "dock-resize-failed");
+                PostMessageW(window, WM_CLOSE, 0, 0);
+            }
+        }
+        else
+            RefreshPageEdgeAffordances();
         return 0;
     }
     ClearKeyboardFocus();
@@ -6947,6 +7050,8 @@ LRESULT Application::OnSize(HWND window, UINT width, UINT height) noexcept
 
     ClearScheduledFrameDeadline();
 
+    if (minimized)
+        width = height = 0;
     const UINT dpi = GetDpiForWindow(window);
     HRESULT result = dpi != 0 && _dashboardHost ? _dashboardHost->Resize(width, height, dpi) : HRESULT_FROM_WIN32(GetLastError());
     if (SUCCEEDED(result))

@@ -16,6 +16,7 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -483,6 +484,48 @@ struct DiagnosticSink final
             {
                 return false;
             }
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool RejectNonFiniteNumbers(DiagnosticSink& sink, JsonPathBuffer& path, yyjson_val* value) noexcept
+{
+    if (yyjson_is_real(value) && ! std::isfinite(yyjson_get_real(value)))
+        return sink.Fail(path.View(), "Expected a finite number.");
+    if (yyjson_is_obj(value))
+    {
+        yyjson_obj_iter iterator = yyjson_obj_iter_with(value);
+        while (yyjson_val* key = yyjson_obj_iter_next(&iterator))
+        {
+            const auto scope = path.PushName(std::string_view(yyjson_get_str(key), yyjson_get_len(key)));
+            if (! RejectNonFiniteNumbers(sink, path, yyjson_obj_iter_get_val(key)))
+                return false;
+        }
+    }
+    else if (yyjson_is_arr(value))
+    {
+        size_t index             = 0;
+        yyjson_arr_iter iterator = yyjson_arr_iter_with(value);
+        while (yyjson_val* item = yyjson_arr_iter_next(&iterator))
+        {
+            const auto scope = path.PushIndex(index++);
+            if (! RejectNonFiniteNumbers(sink, path, item))
+                return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool RejectNonFinitePreferences(DiagnosticSink& sink, JsonPathBuffer& path, yyjson_val* object, std::initializer_list<const char*> names) noexcept
+{
+    for (const char* name : names)
+    {
+        yyjson_val* value = yyjson_obj_get(object, name);
+        if (yyjson_is_real(value) && ! std::isfinite(yyjson_get_real(value)))
+        {
+            const auto scope = path.PushName(name);
+            return sink.Fail(path.View(), "Expected a finite number.");
         }
     }
     return true;
@@ -1105,7 +1148,8 @@ struct DiagnosticSink final
 [[nodiscard]] bool ParseFlattenedPluginObject(
     yyjson_val* definition, AppSettings& settings, WidgetInstanceSettings& widget, uint32_t instanceIndex, DiagnosticSink& sink, JsonPathBuffer& path) noexcept
 {
-    if (! RejectRetiredMembers(sink, path, definition) || ! RejectReservedSplitMembers(sink, path, definition))
+    if (! RejectRetiredMembers(sink, path, definition) || ! RejectReservedSplitMembers(sink, path, definition) ||
+        ! RejectNonFiniteNumbers(sink, path, definition))
         return false;
     if (yyjson_obj_get(definition, "use"))
     {
@@ -1228,6 +1272,8 @@ struct DiagnosticSink final
         const auto scope = path.PushName("plugin");
         return sink.Fail(path.View(), "A service plugin may be configured only once.");
     }
+    if (! RejectNonFiniteNumbers(sink, path, definition))
+        return false;
 
     unique_mut_doc extracted{yyjson_mut_doc_new(nullptr)};
     yyjson_mut_val* keys = extracted ? CopyObjectSkipping(extracted.get(), definition, {"plugin"}) : nullptr;
@@ -1351,6 +1397,8 @@ struct DiagnosticSink final
         plugin = std::string_view(yyjson_get_str(declaredPlugin), yyjson_get_len(declaredPlugin));
     }
 
+    if (! RejectNonFiniteNumbers(sink, path, authored))
+        return false;
     unique_mut_doc baseDocument{yyjson_mut_doc_new(nullptr)};
     unique_mut_doc patchDocument{yyjson_mut_doc_new(nullptr)};
     yyjson_mut_val* base  = baseDocument ? CopyObjectSkipping(baseDocument.get(), declaration, {"plugin"}) : nullptr;
@@ -1639,6 +1687,16 @@ HRESULT ParseAppSettingsJsonV5(std::string_view json,
         {
             const auto schemaScope = path.PushName("$schema");
             return sink.FailHr(path.View(), "When present, $schema must be \"SettingsStore.schema.json\" or \"RedXe.settings.schema.json\".");
+        }
+        if (! RejectNonFinitePreferences(sink, path, root, {"logRetentionDays", "continuousFrameRate"}))
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        {
+            const auto dockScope = path.PushName("dock");
+            if (! RejectNonFinitePreferences(sink,
+                                             path,
+                                             yyjson_obj_get(root, "dock"),
+                                             {"thickness", "peek", "revealDelayMilliseconds", "hideDelayMilliseconds", "animationMilliseconds"}))
+                return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
 
         auto parsed          = std::make_unique<AppSettings>();

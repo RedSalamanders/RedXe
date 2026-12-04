@@ -75,6 +75,7 @@ try {
     if ($required | Where-Object { $_.Contains('\') }) { throw 'Required entries must use forward slashes.' }
     Assert-RedXePackageEntries -RepoRoot $repo -Entries $required
     Reject 'a package missing a plugin' { Assert-RedXePackageEntries -RepoRoot $repo -Entries ($required | Where-Object { $_ -ne 'Plugins/MatrixRain.dll' }) }
+    Reject 'a package missing the pinned libcurl zlib dependency' { Assert-RedXePackageEntries -RepoRoot $repo -Entries ($required | Where-Object { $_ -cne 'Plugins/z.dll' }) } -Naming @('Plugins/z.dll')
     Reject 'a package with a legacy settings schema' { Assert-RedXePackageEntries -RepoRoot $repo -Entries ($required + 'Settings/RedXe.settings.schema.json') }
     Reject 'a package with a PDB' { Assert-RedXePackageEntries -RepoRoot $repo -Entries ($required + 'RedXe.pdb') }
     Reject 'a package with the Zoom SDK' { Assert-RedXePackageEntries -RepoRoot $repo -Entries ($required + 'Plugins/ZoomSdk/tp.dll') }
@@ -281,7 +282,7 @@ try {
     # first-party binary (and none for the CRT and vcpkg DLLs), archives exactly those PDBs.
     $realRequired = Get-RedXePackageRequiredEntries -RepoRoot $repo
     $realOutput = Join-Path $fixture 'symbol-output-real'
-    $notBuiltHere = $runtimeDlls + @('libcurl.dll', 'yyjson.dll')
+    $notBuiltHere = $runtimeDlls + @('libcurl.dll', 'z.dll', 'yyjson.dll')
     $realExpected = [Collections.Generic.List[string]]::new()
     foreach ($entry in @($realRequired | Where-Object { $_ -match '\.(exe|dll)$' })) {
         $leaf = Split-Path -Leaf $entry

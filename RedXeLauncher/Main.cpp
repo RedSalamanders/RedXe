@@ -10,7 +10,9 @@
 // --screenshot, the crash harness, an unknown argument) are awaited so the caller sees their output and exit code.
 #include <windows.h>
 
+#include "Common/Resources.h"
 #include "RedXe/CommandLine.h"
+#include "RedXe/resource.h"
 
 #include <shellapi.h>
 
@@ -23,21 +25,10 @@
 namespace
 {
 constexpr wchar_t kTargetExecutable[] = L"RedXe.exe";
-constexpr wchar_t kErrorCaption[]     = L"RedXe";
-
-void ShowError(std::wstring_view message) noexcept
+template <class... Args> int ReportError(UINT id, Args&&... args) noexcept
 {
-    const std::wstring text(message);
-    (void)MessageBoxW(nullptr, text.c_str(), kErrorCaption, MB_OK | MB_ICONERROR);
-}
-
-[[nodiscard]] std::wstring FormatWin32Failure(std::wstring_view what, DWORD error)
-{
-    std::wstring text(what);
-    text.append(L" (Win32 error ");
-    text.append(std::to_wstring(error));
-    text.append(L").");
-    return text;
+    (void)RedXeResources::MessageBoxResource(nullptr, nullptr, id, IDS_PRODUCT_TITLE, MB_OK | MB_ICONERROR, std::forward<Args>(args)...);
+    return 1;
 }
 
 [[nodiscard]] std::wstring StripLongPathPrefix(std::wstring path)
@@ -146,29 +137,6 @@ void ShowError(std::wstring_view message) noexcept
     return quoted;
 }
 
-[[nodiscard]] bool ShouldAwaitTarget(wchar_t* const* arguments, int argumentCount) noexcept
-{
-    // RedXe.exe reports an unknown argument and exits 2 at once, through the same scanner.
-    if (RedXeFindUnknownArgument(arguments, argumentCount) != nullptr)
-    {
-        return true;
-    }
-    for (int index = 1; index < argumentCount; ++index)
-    {
-        if (! arguments[index])
-        {
-            continue;
-        }
-        const std::wstring_view argument(arguments[index]);
-        const RedXeCommandLineSwitch* entry = RedXeFindSwitch(argument);
-        if (entry && entry->launcherWaitForExit)
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
 [[nodiscard]] HANDLE InheritableStandardHandle(DWORD standardHandle) noexcept
 {
     const HANDLE handle = GetStdHandle(standardHandle);
@@ -177,40 +145,35 @@ void ShowError(std::wstring_view message) noexcept
 
 int Launch()
 {
-    // The shim links the CRT statically and needs only system DLLs; never search the link directory.
+    // The shipping shim uses a static CRT. The instrumented ASan profile uses the shared debug CRT.
     (void)SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
 
     const std::wstring launchedPath = GetLaunchedModulePath();
     if (launchedPath.empty())
     {
-        ShowError(FormatWin32Failure(L"Could not read the launcher path", GetLastError()));
-        return 1;
+        return ReportError(IDS_LAUNCHER_MODULE_PATH_FAILED, GetLastError());
     }
     const std::wstring finalPath = ResolveFinalPath(launchedPath);
     if (finalPath.empty())
     {
-        ShowError(FormatWin32Failure(L"Could not resolve the launcher target path for " + launchedPath, GetLastError()));
-        return 1;
+        return ReportError(IDS_LAUNCHER_RESOLVE_FAILED, launchedPath, GetLastError());
     }
     const std::wstring packageDirectory = GetParentDirectory(finalPath);
     if (packageDirectory.empty())
     {
-        ShowError(L"Could not determine the package directory from " + finalPath + L".");
-        return 1;
+        return ReportError(IDS_LAUNCHER_PACKAGE_DIRECTORY_FAILED, finalPath);
     }
     const std::wstring targetPath = packageDirectory + L"\\" + kTargetExecutable;
     if (GetFileAttributesW(targetPath.c_str()) == INVALID_FILE_ATTRIBUTES)
     {
-        ShowError(targetPath + L" was not found beside the launcher. Reinstall the RedXe package.");
-        return 1;
+        return ReportError(IDS_LAUNCHER_TARGET_MISSING, targetPath);
     }
 
     int argumentCount = 0;
     const wil::unique_hlocal_ptr<wchar_t*> arguments(CommandLineToArgvW(GetCommandLineW(), &argumentCount));
     if (! arguments)
     {
-        ShowError(FormatWin32Failure(L"Could not parse the command line", GetLastError()));
-        return 1;
+        return ReportError(IDS_LAUNCHER_ARGUMENTS_FAILED, GetLastError());
     }
 
     std::wstring commandLine = QuoteArgument(targetPath);
@@ -234,26 +197,23 @@ int Launch()
     PROCESS_INFORMATION process{};
     if (! CreateProcessW(targetPath.c_str(), mutableCommandLine.data(), nullptr, nullptr, TRUE, 0, nullptr, packageDirectory.c_str(), &startup, &process))
     {
-        ShowError(FormatWin32Failure(L"Could not start " + targetPath, GetLastError()));
-        return 1;
+        return ReportError(IDS_LAUNCHER_START_FAILED, targetPath, GetLastError());
     }
     const wil::unique_handle processHandle(process.hProcess);
     const wil::unique_handle threadHandle(process.hThread);
 
-    if (! ShouldAwaitTarget(arguments.get(), argumentCount))
+    if (! RedXeLauncherWaits(arguments.get(), argumentCount))
     {
         return 0;
     }
     if (WaitForSingleObject(processHandle.get(), INFINITE) != WAIT_OBJECT_0)
     {
-        ShowError(FormatWin32Failure(L"Failed while waiting for " + targetPath, GetLastError()));
-        return 1;
+        return ReportError(IDS_LAUNCHER_WAIT_FAILED, targetPath, GetLastError());
     }
     DWORD exitCode = 1;
     if (! GetExitCodeProcess(processHandle.get(), &exitCode))
     {
-        ShowError(FormatWin32Failure(L"Could not read the exit code of " + targetPath, GetLastError()));
-        return 1;
+        return ReportError(IDS_LAUNCHER_EXIT_FAILED, targetPath, GetLastError());
     }
     // The CRT hands wmain's int to ExitProcess unchanged, so an NTSTATUS crash code reaches the caller bit for bit.
     return static_cast<int>(exitCode);

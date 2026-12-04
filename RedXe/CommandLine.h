@@ -31,6 +31,7 @@ enum class RedXeSwitch : uint8_t
     CrashProbe,
     CrashTest,
     CrashTestStackOverflow,
+    CrashTestWorker,
     CrashTestDirectory,
     RedMonitorProbe,
     Count,
@@ -199,12 +200,20 @@ inline constexpr std::array<RedXeCommandLineSwitch, static_cast<size_t>(RedXeSwi
                            L"Raise a stack-overflow test crash.",
                            L"Diagnostics",
                            true},
+    RedXeCommandLineSwitch{RedXeSwitch::CrashTestWorker,
+                           L"--crash-test-worker",
+                           nullptr,
+                           RedXeSwitchValue::None,
+                           nullptr,
+                           L"Raise a test crash on a worker thread.",
+                           L"Diagnostics",
+                           true},
     RedXeCommandLineSwitch{RedXeSwitch::CrashTestDirectory,
                            L"--crash-test-directory",
                            nullptr,
                            RedXeSwitchValue::Joined,
                            L"<directory>",
-                           L"An existing isolated directory under the build root. Required by both crash tests.",
+                           L"An existing isolated directory under the build root. Required by the --crash-test modes.",
                            L"Diagnostics"},
     RedXeCommandLineSwitch{RedXeSwitch::RedMonitorProbe,
                            L"--redmonitor-probe",
@@ -313,19 +322,46 @@ inline constexpr std::array<const wchar_t*, 4> kRedXeCommandLineGroups{L"General
 
 // First argument that is neither a catalog switch nor the value of a separate-value switch, else nullptr. A
 // separate-value switch consumes the following argument whatever it looks like, the way Main.cpp reads it.
+[[nodiscard]] constexpr int RedXeNextArgument(int index, int count, const RedXeCommandLineSwitch* entry) noexcept
+{
+    return index + 1 + (entry && entry->valueKind == RedXeSwitchValue::Separate && index + 1 < count ? 1 : 0);
+}
+
+[[nodiscard]] inline bool RedXeHasSwitch(wchar_t* const* arguments, int argumentCount, RedXeSwitch id) noexcept
+{
+    for (int index = 1; index < argumentCount;)
+    {
+        const auto* entry = RedXeFindSwitch(arguments[index]);
+        if (entry && entry->id == id)
+            return true;
+        index = RedXeNextArgument(index, argumentCount, entry);
+    }
+    return false;
+}
+
+[[nodiscard]] inline bool RedXeLauncherWaits(wchar_t* const* arguments, int argumentCount) noexcept
+{
+    for (int index = 1; index < argumentCount;)
+    {
+        const auto* entry = RedXeFindSwitch(arguments[index]);
+        if (! entry || entry->launcherWaitForExit ||
+            (entry->valueKind == RedXeSwitchValue::Separate && (index + 1 == argumentCount || arguments[index + 1][0] == L'\0')))
+            return true;
+        index = RedXeNextArgument(index, argumentCount, entry);
+    }
+    return false;
+}
+
 [[nodiscard]] inline const wchar_t* RedXeFindUnknownArgument(wchar_t* const* arguments, int argumentCount) noexcept
 {
-    for (int index = 1; index < argumentCount; ++index)
+    for (int index = 1; index < argumentCount;)
     {
         const RedXeCommandLineSwitch* entry = RedXeFindSwitch(arguments[index]);
         if (! entry)
         {
             return arguments[index];
         }
-        if (entry->valueKind == RedXeSwitchValue::Separate && index + 1 < argumentCount)
-        {
-            ++index;
-        }
+        index = RedXeNextArgument(index, argumentCount, entry);
     }
     return nullptr;
 }

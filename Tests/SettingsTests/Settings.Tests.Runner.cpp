@@ -1166,6 +1166,45 @@ constexpr std::string_view kRepresentative = R"json(
         return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     }
 
+    constexpr auto opaque = R"json({version:{major:5,minor:4294967295},future:Infinity,pages:[{futurePage:NaN,widgets:[{plugin:'builtin.matrix-rain'}]}]})json";
+    if (FAILED(ParseAppSettingsJson(opaque, parsed)) || parsed.versionMinor != UINT32_MAX ||
+        PatchWidgetInstanceSettings(parsed, parsed.dashboard.pages[0].widgets[0].id.View(), R"({"seed":17})") != S_OK ||
+        parsed.sourceDocument.find("Infinity") == std::string::npos || parsed.sourceDocument.find("NaN") == std::string::npos ||
+        FAILED(ParseAppSettingsJson(parsed.sourceDocument, parsed)))
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    const std::string accepted = parsed.sourceDocument;
+    if (SUCCEEDED(PatchWidgetInstanceSettings(parsed, parsed.dashboard.pages[0].widgets[0].id.View(), R"({"seed":Infinity})")) ||
+        parsed.sourceDocument != accepted || FAILED(ExpectRejected(R"({"version":{"major":5,"minor":4294967296},"pages":[{}]})")))
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    struct NonFiniteCase final
+    {
+        std::string_view document;
+        std::string_view path;
+    };
+    for (const NonFiniteCase& item : {
+             NonFiniteCase{R"({version:{major:5},dock:{thickness:Infinity},pages:[{}]})", "$.dock.thickness"},
+             NonFiniteCase{R"({version:{major:5},pages:[{widgets:[{plugin:'builtin.matrix-rain',seed:NaN}]}]})", "$.pages[0].widgets[0].seed"},
+             NonFiniteCase{R"({version:{major:5},declare:{M:{plugin:'builtin.matrix-rain'}},pages:[{widgets:[{use:'M',seed:1e400}]}]})",
+                           "$.pages[0].widgets[0].seed"},
+         })
+    {
+        SettingsParseDiagnostic diagnostic{};
+        if (SUCCEEDED(ParseAppSettingsJsonDetailed(item.document, parsed, diagnostic)) || diagnostic.path != item.path ||
+            diagnostic.message.find("finite") == std::string::npos)
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+    for (const std::string_view item : {
+             R"({"action":"system.launch\u0000suffix","target":"C:\\Windows\\notepad.exe"})",
+             R"({"target":"C:\\Windows\\notepad.exe\u0000suffix"})",
+             R"({"target":"C:\\Windows\\notepad.exe","icon":"png:C:\\icons\\sample.png\u0000suffix"})",
+         })
+    {
+        const auto text =
+            std::string(R"({"version":{"major":5},"pages":[{"widgets":[{"plugin":"builtin.launcher","shortcuts":[)") + std::string(item) + "]}]}]}";
+        if (FAILED(ExpectRejected(text)))
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+
     try
     {
         std::string tooMany = R"json({"version":{"major":5},"pages":[)json";
@@ -1928,7 +1967,8 @@ constexpr std::string_view kRepresentative = R"json(
         {
             const bool endsOnItsOwn = entry.id == RedXeSwitch::Help || entry.id == RedXeSwitch::RedMonitor || entry.id == RedXeSwitch::RedMonitorProbe ||
                                       entry.id == RedXeSwitch::Screenshot || entry.id == RedXeSwitch::SelfTest || entry.id == RedXeSwitch::CrashProbe ||
-                                      entry.id == RedXeSwitch::CrashTest || entry.id == RedXeSwitch::CrashTestStackOverflow;
+                                      entry.id == RedXeSwitch::CrashTest || entry.id == RedXeSwitch::CrashTestStackOverflow ||
+                                      entry.id == RedXeSwitch::CrashTestWorker;
             if (entry.launcherWaitForExit != endsOnItsOwn)
             {
                 std::wprintf(L"The launcher wait policy of %s does not match whether it ends on its own.\n", entry.name);
@@ -1997,6 +2037,11 @@ constexpr std::string_view kRepresentative = R"json(
         wchar_t* valid[]{exe, settings, path, dock, edge, mode, autohide, screenshot, png, warp, crash};
         wchar_t* invalid[]{exe, settings, path, stray, warp};
         wchar_t* dangling[]{exe, warp, settings};
+        wchar_t helpToken[] = L"--help";
+        wchar_t empty[]     = L"";
+        wchar_t* operand[]{exe, settings, helpToken};
+        wchar_t* actualHelp[]{exe, settings, helpToken, helpToken};
+        wchar_t* emptyOperand[]{exe, settings, empty};
         if (RedXeFindUnknownArgument(valid, static_cast<int>(std::size(valid))) != nullptr ||
             RedXeFindUnknownArgument(invalid, static_cast<int>(std::size(invalid))) != stray ||
             RedXeFindUnknownArgument(dangling, static_cast<int>(std::size(dangling))) != nullptr || RedXeFindUnknownArgument(valid, 1) != nullptr)
@@ -2004,6 +2049,10 @@ constexpr std::string_view kRepresentative = R"json(
             std::wprintf(L"The unknown-argument scanner misjudged a command line.\n");
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
+        if (RedXeHasSwitch(operand, 3, RedXeSwitch::Help) || RedXeLauncherWaits(operand, 3) || ! RedXeHasSwitch(actualHelp, 4, RedXeSwitch::Help) ||
+            ! RedXeLauncherWaits(actualHelp, 4) || ! RedXeLauncherWaits(dangling, 3) || ! RedXeLauncherWaits(emptyOperand, 3) ||
+            ! RedXeLauncherWaits(invalid, static_cast<int>(std::size(invalid))))
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         return S_OK;
     }
     catch (...)
@@ -3470,6 +3519,7 @@ struct EditorAtCommit final
     enum class Act : uint8_t
     {
         SaveInPlace,
+        EditPublishedSeed,
         ReplaceAtomically,
         Delete,
         Create,
@@ -3505,16 +3555,33 @@ void ActAtCommit(SettingsWritePhase phase, void* context) noexcept
             editor.error = editor.held ? ERROR_SUCCESS : GetLastError();
             return;
         }
-        if (editor.act == EditorAtCommit::Act::SaveInPlace || editor.act == EditorAtCommit::Act::Create)
+        if (editor.act == EditorAtCommit::Act::SaveInPlace || editor.act == EditorAtCommit::Act::EditPublishedSeed || editor.act == EditorAtCommit::Act::Create)
         {
+            std::string edited;
+            std::string_view bytes = editor.bytes;
+            if (editor.act == EditorAtCommit::Act::EditPublishedSeed)
+            {
+                if (FAILED(ReadFile(editor.file, edited)))
+                {
+                    editor.error = ERROR_READ_FAULT;
+                    return;
+                }
+                const auto at = edited.find("\"seed\": 40");
+                if (at == std::string::npos)
+                {
+                    editor.error = ERROR_NOT_FOUND;
+                    return;
+                }
+                edited.replace(at, std::string_view("\"seed\": 40").size(), "\"seed\": 44");
+                bytes = edited;
+            }
             const DWORD disposition = editor.act == EditorAtCommit::Act::Create ? CREATE_NEW : OPEN_EXISTING;
             wil::unique_hfile file{
                 CreateFileW(editor.file.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, disposition, FILE_ATTRIBUTE_NORMAL, nullptr)};
             DWORD written = 0;
-            editor.error =
-                file && SetEndOfFile(file.get()) && WriteFile(file.get(), editor.bytes.data(), static_cast<DWORD>(editor.bytes.size()), &written, nullptr)
-                    ? ERROR_SUCCESS
-                    : GetLastError();
+            editor.error  = file && SetEndOfFile(file.get()) && WriteFile(file.get(), bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr)
+                                ? ERROR_SUCCESS
+                                : GetLastError();
             return;
         }
         std::filesystem::path saved = editor.file;
@@ -3621,6 +3688,40 @@ void ActAtCommit(SettingsWritePhase phase, void* context) noexcept
                 store.InitialNotice().find(L"A fresh default configuration was installed.") != std::wstring::npos)
                 return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
+        const auto local     = root / L"reparse";
+        const auto directory = local / L"RedXe" / L"Settings";
+        std::filesystem::create_directories(directory);
+        const auto target = local / L"owned-target.json";
+        {
+            std::ofstream source(target, std::ios::binary);
+            if (! source.write(invalid.data(), static_cast<std::streamsize>(invalid.size())))
+                return E_FAIL;
+        }
+        const auto link = directory / selectedName;
+        if (! CreateSymbolicLinkW(link.c_str(), target.c_str(), SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE))
+        {
+            const DWORD error = GetLastError();
+            if (error == ERROR_PRIVILEGE_NOT_HELD || error == ERROR_NOT_SUPPORTED)
+            {
+                std::wprintf(L"Settings reparse fixture unavailable on this volume or account (Win32 %lu).\n", error);
+                return S_OK;
+            }
+            return HRESULT_FROM_WIN32(error);
+        }
+        SettingsFileStamp unexpected{};
+        AppSettings probe{};
+        SettingsStore store;
+        std::unique_ptr<AppSettings> accepted;
+        constexpr HRESULT inaccessible = HRESULT_FROM_WIN32(ERROR_CANT_ACCESS_FILE);
+        std::string bytes;
+        if (QuerySettingsFileStamp(link.wstring(), unexpected) != inaccessible || LoadAppSettingsFile(link.wstring(), probe) != inaccessible ||
+            store.Initialize(false, {}, accepted, local.wstring()) != inaccessible || accepted ||
+            (GetFileAttributesW(link.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) == 0 || FAILED(ReadFile(target, bytes)) || bytes != invalid)
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        for (const auto& entry : std::filesystem::directory_iterator(directory))
+            if (entry.path().filename().wstring().starts_with(prefix))
+                return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        std::wprintf(L"Settings read and cold recovery refused the reparse leaf.\n");
         return S_OK;
     }
     catch (...)
@@ -3808,7 +3909,7 @@ void ActAtCommit(SettingsWritePhase phase, void* context) noexcept
         editor.act   = EditorAtCommit::Act::Hold;
         editor.calls = 0;
         SettingsWriteSeam classicHeld{};
-        classicHeld.withoutPosixRename = true;
+        classicHeld.posixRenameFailure = HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER);
         classicHeld.checkpoint         = &ActAtCommit;
         classicHeld.context            = &editor;
         SetSettingsWriteSeamForTesting(classicHeld);
@@ -3839,7 +3940,7 @@ void ActAtCommit(SettingsWritePhase phase, void* context) noexcept
 
         // The next classic replacement commits against the newly accepted file.
         SettingsWriteSeam classic{};
-        classic.withoutPosixRename = true;
+        classic.posixRenameFailure = HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER);
         SetSettingsWriteSeamForTesting(classic);
         if (persistSeed(store, *loaded, id, 37) != S_OK || ! fileSeed(37) || ! ownWriteSeen() || store.TakeDeferredPersistNotice() ||
             CountTemporaries(directory) != 0)
@@ -3847,6 +3948,43 @@ void ActAtCommit(SettingsWritePhase phase, void* context) noexcept
             std::wprintf(L"A persist without POSIX rename did not commit through the classic replacement.\n");
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
+        classic.checkpoint = &ActAtCommit;
+        classic.context    = &editor;
+        editor.phase       = SettingsWritePhase::ClassicHandleClosed;
+        editor.bytes       = R"json({"version":{"major":5},"pages":[{"widgets":[{"plugin":"builtin.matrix-rain","seed":44}]}]})json";
+        for (const EditorAtCommit::Act act : {EditorAtCommit::Act::ReplaceAtomically, EditorAtCommit::Act::EditPublishedSeed})
+        {
+            editor.act   = act;
+            editor.calls = 0;
+            SetSettingsWriteSeamForTesting(classic);
+            if (persistSeed(store, *loaded, id, 40) != S_OK || editor.calls != 1 || editor.error != ERROR_SUCCESS || ! memorySeed(*loaded, 40) ||
+                ! fileSeed(44) || ! applyChangedFile() || ! memorySeed(*loaded, 44) || CountTemporaries(directory) != 0)
+            {
+                std::wprintf(L"A post-classic save was mistaken for the committed settings (error %lu).\n", editor.error);
+                return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            }
+        }
+        std::string editorBytes;
+        if (FAILED(ReadFile(file, editorBytes)))
+            return E_FAIL;
+
+        editor.phase               = SettingsWritePhase::GuardReleased;
+        editor.calls               = 0;
+        classic.posixRenameFailure = E_ACCESSDENIED;
+        SetSettingsWriteSeamForTesting(classic);
+        if (persistSeed(store, *loaded, id, 41) != E_ACCESSDENIED || editor.calls != 0 || ! memorySeed(*loaded, 44) || ! holds(editorBytes) ||
+            store.TakeDeferredPersistNotice() || CountTemporaries(directory) != 0)
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+
+        classic.posixRenameFailure = HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER);
+        classic.checkpoint         = nullptr;
+        SetSettingsWriteSeamForTesting(classic);
+        if (! SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_READONLY))
+            return HRESULT_FROM_WIN32(GetLastError());
+        const auto unprotect = wil::scope_exit([&]() noexcept { (void)SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_NORMAL); });
+        if (! FAILED(persistSeed(store, *loaded, id, 42)) || ! memorySeed(*loaded, 44) || ! holds(editorBytes) || store.TakeDeferredPersistNotice() ||
+            CountTemporaries(directory) != 0)
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         return S_OK;
     }
     catch (...)

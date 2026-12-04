@@ -62,6 +62,7 @@ if ($Phase -in @('ReleaseTestBuild','Qualification','Production')) {
         if($sdkDescriptor){$buildArguments+=@('-DxUiSdkInputDescriptor',$sdkDescriptor)}
     }
     if ($Phase -eq 'Production') { $buildArguments += '-ProductionOnly' }
+    else { $buildArguments += '-EnableTests' }
     Run 'build.ps1' $buildArguments
     Import-Module (Join-Path $root 'Build/DxUiRestore.psm1')
     $pin=Read-RedXeDxUiLock -LockFile (Join-Path $root 'Dependencies/DxUi.lock.json')
