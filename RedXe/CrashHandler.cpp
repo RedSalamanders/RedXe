@@ -248,7 +248,7 @@ wchar_t g_reportText[512]{};
         StringCchPrintfW(g_reportText,
                          std::size(g_reportText),
                          L"ExceptionCode=0x%08lX\r\nExceptionAddress=0x%016llX\r\nProcessId=%lu\r\nThreadId=%lu\r\nArchitecture=%s\r\n\r\n"
-                         L"Callstack:\r\n00 0x%016llX\r\nFrameCount=1\r\n",
+                         L"Callstack:\r\n00 0x%016llX (unknown)!(unknown)+0x0\r\nFrameCount=1\r\n",
                          record ? record->ExceptionCode : 0UL,
                          static_cast<unsigned long long>(address),
                          GetCurrentProcessId(),
