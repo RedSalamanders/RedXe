@@ -1144,8 +1144,10 @@ int Application::Run(int showCommand, std::wstring_view settingsPath) noexcept
         if (focusedViewPrepared || result == S_FALSE)
             RefreshTextServices(focusedViewPrepared);
         RefreshAccessibility(preparedWidgets);
+        PresentationOutcome outcome =
+            result == S_FALSE ? PresentationOutcome::Rebuilt : (FAILED(result) ? PresentationOutcome::Failed : PresentationOutcome::Skipped);
         if (result == S_OK || (result == S_FALSE && frameState.dockHidden))
-            result = _renderer.Render(elapsedSeconds, deltaSeconds);
+            result = _renderer.Render(elapsedSeconds, deltaSeconds, &outcome);
         _continuousFramePacer.ConsumeFrameLatency();
         if (FAILED(result))
         {
@@ -1154,23 +1156,25 @@ int Application::Run(int showCommand, std::wstring_view settingsPath) noexcept
             CloseMainWindow();
             continue;
         }
-        if (SUCCEEDED(result) && result != S_FALSE)
+        const PresentationFollowUp followUp =
+            EvaluatePresentationOutcome(outcome, _frameInvalidated, _settings->continuousFrameRate, frameState.continuousFramesRequired);
+        _frameInvalidated = followUp.nextFrameInvalidated;
+        if (followUp.refreshScheduledDeadline)
         {
-            _frameInvalidated = false;
             RefreshScheduledFrameDeadline();
-            if (_settings->continuousFrameRate == ContinuousFrameRate::Thirty && frameState.continuousFramesRequired)
-                _continuousFramePacer.Presented(ContinuousFramePacer::Clock::now());
-            else
-            {
-                _continuousFramePacer.Reset();
-                _continuousFrameWait.Cancel();
-            }
         }
-        else if (result == S_FALSE)
+        else
         {
-            // A rebuild replaced the presentation object. The next frame must use its current resources.
-            _frameInvalidated = true;
             ClearScheduledFrameDeadline();
+        }
+        if (followUp.advanceContinuousPacer)
+        {
+            _continuousFramePacer.Presented(ContinuousFramePacer::Clock::now());
+        }
+        else
+        {
+            _continuousFramePacer.Reset();
+            _continuousFrameWait.Cancel();
         }
         FlushPendingTransitionStage();
         result = UpdateDashboardVisibility();
@@ -1178,6 +1182,10 @@ int Application::Run(int showCommand, std::wstring_view settingsPath) noexcept
         {
             RecordRuntimeFailure(result, "visibility-failed");
             CloseMainWindow();
+        }
+        else if (followUp.waitForMessageBeforeRetry)
+        {
+            (void)WaitUntilMessage();
         }
     }
 
