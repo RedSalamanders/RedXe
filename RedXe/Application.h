@@ -47,6 +47,10 @@ public:
     // App-bar callback registered with the shell for the dock window kind (ABN_POSCHANGED, ABN_FULLSCREENAPP, ...).
     static constexpr UINT kDockAppBarMessage         = WM_APP + 6;
     static constexpr UINT kScreenshotCompleteMessage = WM_APP + 7;
+    static constexpr UINT_PTR kScreenshotTimerId     = 0x5C5;
+    // One-shot dwell or hide timer of the autohide dock; at most one is armed and every state exit kills it.
+    static constexpr UINT_PTR kDockTimerId                = 0x5C6;
+    static constexpr UINT_PTR kDockDashboardResizeTimerId = 0x5C9;
 
     Application(HINSTANCE instance, bool forceWarp) noexcept;
     ~Application();
@@ -212,7 +216,8 @@ private:
     // bar sliding out stays visible until its slide ends.
     [[nodiscard]] bool DockHidden() const noexcept
     {
-        return DockHiddenOrHiding() && ! _dockSlideActive;
+        return _dockActive && _dock.mode == DockMode::Autohide &&
+               DockAutohidePhaseIsCollapsedStrip(ResolveDockAutohidePhase(_dockReveal, _dockSlideActive, _dockResizeDrag));
     }
     // Autohide slide (DockPlacement.h DockSlide*): the window's visible thickness travels between the peek strip and
     // the full bar over dock.animationMilliseconds, one SetWindowPos per presented frame, with the full-size
@@ -237,11 +242,17 @@ private:
     // only revealed the bar, so the rest of its contact up to the release goes nowhere; one on a bar sliding in settled
     // the slide, and every later point of its contact adds `shift` (DockSettleShift) so it stays on what the user aimed
     // at. The mouse (pointer id 0 here) and one touch or pen contact each keep a record; their next press replaces it.
+    enum class DockPressPhase : uint8_t
+    {
+        Idle = 0,
+        RevealOnly,
+        SettleShifted,
+    };
+
     struct DockPress final
     {
-        bool active      = false;
-        bool revealOnly  = false;
-        UINT32 pointerId = 0;
+        DockPressPhase phase = DockPressPhase::Idle;
+        UINT32 pointerId     = 0;
         POINT shift{};
     };
     // Records the press of contact `pointerId` routed as `route`, settling a slide for SettleShifted; a press routed
@@ -250,7 +261,8 @@ private:
     // `client` of contact `pointerId` plus the shift its press recorded; unchanged for any other contact.
     [[nodiscard]] static POINT DockPressPoint(const DockPress& press, UINT32 pointerId, POINT client) noexcept
     {
-        return press.active && ! press.revealOnly && press.pointerId == pointerId ? POINT{client.x + press.shift.x, client.y + press.shift.y} : client;
+        return press.phase == DockPressPhase::SettleShifted && press.pointerId == pointerId ? POINT{client.x + press.shift.x, client.y + press.shift.y}
+                                                                                            : client;
     }
     // What follows a reveal or hide reaching its window size: focus and hover cleanup for a hidden bar, dashboard
     // visibility, host chrome (the grip), and one frame.
@@ -347,10 +359,6 @@ private:
     void SetRaiseCloseHovered(bool hovered) noexcept;
     void CancelPageNavigation() noexcept;
     void ReleasePagePointerCaptures(HWND window) noexcept;
-    void AdoptPageTouches(const UINT32* ids, const POINT* positions, uint32_t count, bool grabbingSettle) noexcept;
-    [[nodiscard]] LONG PageTouchDeltaX() const noexcept;
-    [[nodiscard]] LONG PageTouchDeltaY() const noexcept;
-    [[nodiscard]] bool PageTouchesContain(UINT32 pointerId) const noexcept;
     [[nodiscard]] PageEdgeState CurrentPageEdgeState() const noexcept;
     // Client rectangle with work-area width clipping, always full client height. Edge bands hug the reachable
     // left/right so they stay pointer-reachable when the window is wider than its monitor, and they span the window
@@ -482,6 +490,15 @@ private:
     std::optional<uint32_t> _transitionPageIndex;
     std::unique_ptr<PluginManager> _transitionPluginManager;
     std::unique_ptr<DashboardHost> _transitionDashboardHost;
+    enum class ScreenshotPhase : uint8_t
+    {
+        Idle = 0,
+        PendingNavigation,
+        WaitingDelay,
+        Capturing,
+        Completed,
+    };
+
     struct ScreenshotRequest final
     {
         std::wstring path;
@@ -489,19 +506,18 @@ private:
         uint32_t delayMilliseconds = 3000;
         // Crop to this widget ordinal on the captured page; UINT32_MAX captures the whole window.
         uint32_t widgetOrdinal = UINT32_MAX;
-        bool pending           = false;
+        ScreenshotPhase phase  = ScreenshotPhase::Idle;
         // Set only by the `--screenshot` command line: the window closes once the capture has run.
         bool closeWhenDone = false;
-        bool navigated     = false;
-        bool complete      = false;
         ULONGLONG dueTick  = 0;
         // A request that ends before its capture finishes reports this; the capture's own result replaces it.
         HRESULT result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
+
+        [[nodiscard]] constexpr bool IsActive() const noexcept
+        {
+            return phase != ScreenshotPhase::Idle;
+        }
     };
-    static constexpr UINT_PTR kScreenshotTimerId = 0x5C5;
-    // One-shot dwell or hide timer of the autohide dock; at most one is armed and every state exit kills it.
-    static constexpr UINT_PTR kDockTimerId                = 0x5C6;
-    static constexpr UINT_PTR kDockDashboardResizeTimerId = 0x5C8;
 
     ScreenshotRequest _screenshot{};
     // Joinable exactly while a capture runs. The worker writes its result before it ends, and the UI thread reads it
@@ -536,10 +552,10 @@ private:
     LONG _dockVisiblePx          = 0;
     UINT64 _dockSlideStartQpc    = 0;
     UINT64 _dockSlideDurationQpc = 0;
-    // Set around the host's own SetWindowPos of the bar (a placement, a reveal or hide, every slide step, a drag
-    // preview), so WM_WINDOWPOSCHANGED sends the shell no ABM_WINDOWPOSCHANGED for it: a placement sends its own once,
-    // and the others send none, never one per slide frame.
-    bool _dockResizing = false;
+    // Incremented around the host's own SetWindowPos of the bar (a placement, a reveal or hide, every slide step, a
+    // drag preview), so WM_WINDOWPOSCHANGED sends the shell no ABM_WINDOWPOSCHANGED for it: a placement sends its own
+    // once, and the others send none, never one per slide frame.
+    uint32_t _dockResizingDepth = 0;
     DockPlacementRequests _dockPlacement{};
     bool _dockPointerInside  = false;
     bool _dockPinnedByAction = false;
@@ -555,7 +571,7 @@ private:
     // Between WM_ENTERSIZEMOVE and WM_EXITSIZEMOVE: the system move/size loop owns the window's rectangle.
     bool _inSizeMove = false;
     // A settings reload waits for the end of the move/size loop or for the restore of a minimized window.
-    bool _settingsReloadDeferred          = false;
+    SettingsReloadState _settingsReload{};
     bool _forceWarp                       = false;
     bool _unattended                      = false;
     bool _classRegistered                 = false;
@@ -568,70 +584,89 @@ private:
     ULONGLONG _scheduledFrameDeadlineTick = 0;
     ContinuousFramePacer _continuousFramePacer;
     ContinuousFrameWait _continuousFrameWait;
-    HRESULT _runtimeFailure                        = S_OK;
-    UINT64 _pagePointerQpc                         = 0;
-    UINT64 _qpcFrequency                           = 0;
-    float _pageVelocityPxPerSec                    = 0.0f;
-    static constexpr uint32_t kPageSwipeMaxTouches = 3;
-    struct PageSwipeTouch final
-    {
-        UINT32 id     = 0;
-        LONG startX   = 0;
-        LONG startY   = 0;
-        LONG x        = 0;
-        LONG y        = 0;
-        bool captured = false;
-    };
-    std::array<PageSwipeTouch, kPageSwipeMaxTouches> _pageTouches{};
-    uint32_t _pageTouchCount               = 0;
-    LONG _pageCentroidX                    = 0;
-    LONG _pageCurrentOffset                = 0;
-    bool _pagePointerActive                = false;
-    bool _pagePointerCaptured              = false;
-    bool _pagePanStarted                   = false;
-    bool _pageGestureIgnored               = false;
-    bool _pageSettleActive                 = false;
-    bool _pageSettleWaiting                = false;
-    uint64_t _pageConstructionDeadlineTick = 0;
-    bool _pageSettleCommit                 = false;
-    LONG _pageSettleStart                  = 0;
-    LONG _pageSettleTarget                 = 0;
-    UINT64 _pageSettleStartQpc             = 0;
-    UINT64 _pageSettleDurationQpc          = 0;
-    int _pageStagePendingDirection         = 0;
-    int _pageTransitionDirection           = 0;
-    bool _raisedActive                     = false;
-    size_t _raisedWidgetIndex              = SIZE_MAX;
-    RaisedLayout _raisedLayout{};
-    RECT _raiseTile{};
-    SIZE _raiseTargetPixels{};
-    BYTE _raiseDimAlpha     = 0;
-    bool _raiseSettleActive = false;
-    bool _raiseDismissing   = false;
-    RaisedLayout _raiseSettleFrom{};
-    RaisedLayout _raiseSettleTo{};
-    BYTE _raiseDimFrom             = 0;
-    BYTE _raiseDimTo               = 0;
-    UINT64 _raiseSettleStartQpc    = 0;
-    UINT64 _raiseSettleDurationQpc = 0;
-    bool _raiseCloseHovered        = false;
-    ULONGLONG _activateTick        = 0;
+    HRESULT _runtimeFailure = S_OK;
+    UINT64 _qpcFrequency    = 0;
+    PageSwipeController _pageSwipe{};
+    WidgetRaiseSession _widgetRaise{};
+    ULONGLONG _activateTick = 0;
     POINT _activatePoint{};
     size_t _activateWidgetIndex = SIZE_MAX;
+    enum class InteractivePointerPhase : uint8_t
+    {
+        Idle = 0,
+        Pressed,
+        Captured,
+    };
+
+    struct InteractivePointerSession final
+    {
+        InteractivePointerPhase phase = InteractivePointerPhase::Idle;
+        size_t widgetIndex            = SIZE_MAX;
+        uint32_t pointerId            = 0;
+        uint32_t kind                 = RedXePointerKindMouse;
+        bool consumed                 = false;
+
+        [[nodiscard]] constexpr bool HasWidget() const noexcept
+        {
+            return widgetIndex != SIZE_MAX;
+        }
+
+        [[nodiscard]] constexpr bool IsCaptured() const noexcept
+        {
+            return phase == InteractivePointerPhase::Captured;
+        }
+
+        constexpr void BeginPressed(size_t index, uint32_t id, uint32_t pointerKind, bool wasConsumed) noexcept
+        {
+            phase       = InteractivePointerPhase::Pressed;
+            widgetIndex = index;
+            pointerId   = id;
+            kind        = pointerKind;
+            consumed    = wasConsumed;
+        }
+
+        constexpr void PromoteCaptured() noexcept
+        {
+            if (widgetIndex != SIZE_MAX)
+            {
+                phase = InteractivePointerPhase::Captured;
+            }
+        }
+
+        constexpr void ClearCapture() noexcept
+        {
+            if (phase == InteractivePointerPhase::Captured)
+            {
+                phase = widgetIndex != SIZE_MAX ? InteractivePointerPhase::Pressed : InteractivePointerPhase::Idle;
+            }
+        }
+
+        constexpr void Reset() noexcept
+        {
+            *this = InteractivePointerSession{};
+        }
+    };
+
+    struct KeyboardFocusSession final
+    {
+        wil::com_ptr_nothrow<IRedXeKeyboardWidget> widget;
+        size_t index  = SIZE_MAX;
+        uint32_t view = 0;
+
+        [[nodiscard]] bool HasFocus() const noexcept
+        {
+            return static_cast<bool>(widget) && index != SIZE_MAX;
+        }
+    };
+
     WheelNavigator _wheel{};
-    size_t _interactivePointerWidget = SIZE_MAX;
-    bool _interactivePointerConsumed = false;
-    bool _interactiveOwnsPointer     = false;
-    uint32_t _interactivePointerId   = 0;
-    uint32_t _interactivePointerKind = RedXePointerKindMouse;
-    wil::com_ptr_nothrow<IRedXeKeyboardWidget> _keyboardWidget;
+    InteractivePointerSession _interactivePointer{};
+    KeyboardFocusSession _keyboard{};
     std::unique_ptr<DxUi::TextInputServices> _textServices;
     std::shared_ptr<WidgetTextClient> _textClient;
-    size_t _keyboardWidgetIndex = SIZE_MAX;
-    uint32_t _keyboardView      = 0;
-    size_t _dragWidgetIndex     = SIZE_MAX;
-    bool _oleInitialized        = false;
-    bool _dropRegistered        = false;
+    size_t _dragWidgetIndex = SIZE_MAX;
+    bool _oleInitialized    = false;
+    bool _dropRegistered    = false;
     std::unique_ptr<ApplicationDropTarget> _dropTarget;
     bool _xeneonIsolationAllowed = false;
     bool _xeneonIsolated         = false;

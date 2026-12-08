@@ -2369,7 +2369,7 @@ uint32_t PluginHost::StartedServiceCount() const noexcept
     uint32_t count = 0;
     for (const ServiceSlot& slot : _services)
     {
-        count += slot.started ? 1U : 0U;
+        count += slot.state == ServiceSlotState::Started ? 1U : 0U;
     }
     return count;
 }
@@ -2392,7 +2392,7 @@ IRedXeService* PluginHost::ServiceFor(const char* pluginId) const noexcept
     }
     for (const ServiceSlot& slot : _services)
     {
-        if (slot.spec && slot.started && RedXeAsciiEqualsIgnoreCase(slot.spec->pluginId, pluginId))
+        if (slot.spec && slot.state == ServiceSlotState::Started && RedXeAsciiEqualsIgnoreCase(slot.spec->pluginId, pluginId))
         {
             return slot.service.get();
         }
@@ -2440,20 +2440,21 @@ HRESULT PluginHost::CreateService(ServiceSlot& slot, const ServiceSettings& sett
     slot.service.attach(static_cast<IRedXeService*>(serviceObject));
     (void)slot.service.query_to(slot.worker.put());
     slot.settings = settings.privateConfiguration;
+    slot.state    = ServiceSlotState::CreatedStopped;
     return S_OK;
 }
 
 HRESULT PluginHost::StartService(ServiceSlot& slot) noexcept
 {
-    if (! slot.service)
+    if (! slot.service || slot.state == ServiceSlotState::Empty)
     {
         return E_UNEXPECTED;
     }
-    if (slot.started)
+    if (slot.state == ServiceSlotState::Started)
     {
         return S_OK;
     }
-    if (slot.stopPending || slot.lane.joinable())
+    if (slot.state == ServiceSlotState::DrainingTombstone || slot.lane.joinable())
     {
         return HRESULT_FROM_WIN32(ERROR_BUSY);
     }
@@ -2472,7 +2473,7 @@ HRESULT PluginHost::StartService(ServiceSlot& slot) noexcept
                            started);
         return started;
     }
-    slot.started = true;
+    slot.state = ServiceSlotState::Started;
     (void)RedXeHostLog(Interface(), RedXeLogLevelInfo, slot.spec->pluginId, nullptr, "service-started", "service started.");
     const HRESULT lane = StartDeviceLane(slot);
     if (FAILED(lane))
@@ -2485,11 +2486,10 @@ HRESULT PluginHost::StartService(ServiceSlot& slot) noexcept
 
 void PluginHost::StopService(ServiceSlot& slot, uint32_t drainMilliseconds) noexcept
 {
-    const bool wasStarted = slot.started || slot.stopPending;
+    const bool wasStarted = slot.state == ServiceSlotState::Started || slot.state == ServiceSlotState::DrainingTombstone;
     if (! StopDeviceLane(slot, drainMilliseconds))
     {
-        slot.stopPending = wasStarted;
-        slot.started     = false;
+        slot.state = wasStarted ? ServiceSlotState::DrainingTombstone : ServiceSlotState::Empty;
         return;
     }
     if (slot.service && wasStarted)
@@ -2503,8 +2503,7 @@ void PluginHost::StopService(ServiceSlot& slot, uint32_t drainMilliseconds) noex
                            "service stopped.",
                            stopped);
     }
-    slot.started       = false;
-    slot.stopPending   = false;
+    slot.state         = ServiceSlotState::Empty;
     slot.startDeferred = false;
     slot.worker.reset();
     slot.service.reset();
@@ -2537,6 +2536,7 @@ HRESULT PluginHost::StartDeviceLane(ServiceSlot& slot) noexcept
     }
     try
     {
+        slot.laneState.store(0, std::memory_order_relaxed);
         slot.lane = std::jthread([this, &slot](std::stop_token) noexcept { DeviceLane(slot); });
     }
     catch (const std::bad_alloc&)
@@ -2596,7 +2596,8 @@ bool PluginHost::StopDeviceLane(ServiceSlot& slot, uint32_t drainMilliseconds) n
     {
         SetEvent(slot.stopEvent.get());
     }
-    const DWORD waited = WaitForSingleObject(slot.lane.native_handle(), slot.laneTombstoned ? 0U : drainMilliseconds);
+    const bool alreadyTombstoned = slot.state == ServiceSlotState::DrainingTombstone;
+    const DWORD waited           = WaitForSingleObject(slot.lane.native_handle(), alreadyTombstoned ? 0U : drainMilliseconds);
     // A lane that already left RunDeviceWork has only its thread exit left, so joining it does not wait on the
     // plugin; otherwise the same exchange tells it to post kServiceLaneMessage when it returns.
     if (waited == WAIT_OBJECT_0 || (slot.laneState.fetch_or(kLaneAbandoned, std::memory_order_acq_rel) & kLaneReturned) != 0)
@@ -2605,11 +2606,14 @@ bool PluginHost::StopDeviceLane(ServiceSlot& slot, uint32_t drainMilliseconds) n
         slot.lane = std::jthread{};
         slot.wakeEvent.reset();
         slot.stopEvent.reset();
-        slot.laneTombstoned = false;
+        if (alreadyTombstoned)
+        {
+            slot.state = ServiceSlotState::CreatedStopped;
+        }
         slot.laneState.store(0, std::memory_order_release);
         return true;
     }
-    if (! slot.laneTombstoned)
+    if (! alreadyTombstoned)
     {
         (void)RedXeHostLog(Interface(),
                            RedXeLogLevelError,
@@ -2617,7 +2621,7 @@ bool PluginHost::StopDeviceLane(ServiceSlot& slot, uint32_t drainMilliseconds) n
                            nullptr,
                            "device-lane-drain-timeout",
                            "device lane did not return within the drain budget.");
-        slot.laneTombstoned = true;
+        slot.state = ServiceSlotState::DrainingTombstone;
     }
     return false;
 }
@@ -2645,10 +2649,10 @@ bool PluginHost::PrepareServiceSlot(size_t index, const AppSettings& settings, H
     {
         slot.spec = &kRedXeBundledServices[index];
     }
-    if (slot.stopPending)
+    if (slot.state == ServiceSlotState::DrainingTombstone)
     {
         StopService(slot);
-        if (slot.stopPending)
+        if (slot.state == ServiceSlotState::DrainingTombstone)
         {
             LogDeferredStart(slot, settings);
             if (SUCCEEDED(first))
@@ -2729,7 +2733,7 @@ HRESULT PluginHost::ApplyServiceSettings(const AppSettings& settings) noexcept
             }
             continue;
         }
-        if (configured->privateConfiguration == slot.settings && slot.started)
+        if (configured->privateConfiguration == slot.settings && slot.state == ServiceSlotState::Started)
         {
             continue;
         }
@@ -2745,9 +2749,13 @@ HRESULT PluginHost::ApplyServiceSettings(const AppSettings& settings) noexcept
                                "service rejected its effective settings.",
                                result);
         }
-        if (! slot.started)
+        if (slot.state != ServiceSlotState::Started)
         {
-            result = StartService(slot);
+            const HRESULT started = StartService(slot);
+            if (SUCCEEDED(result))
+            {
+                result = started;
+            }
         }
         if (FAILED(result) && SUCCEEDED(first))
         {
@@ -2780,7 +2788,7 @@ void PluginHost::PublishHostState(const RedXeHostState& state) noexcept
     }
     for (ServiceSlot& slot : _services)
     {
-        if (slot.service && slot.started)
+        if (slot.service && slot.state == ServiceSlotState::Started)
         {
             (void)slot.service->OnHostState(&state);
         }
@@ -3549,23 +3557,41 @@ void PluginHost::SetNetworkAccessEnabled(bool enabled) noexcept
         return;
     }
 
-    bool waitForIdle = false;
     AcquireSRWLockExclusive(&_networkLock);
+    bool anyInFlight = false;
     for (NetworkSlot& slot : _networkSlots)
     {
-        slot.active = false;
-        slot.due    = 0;
-        waitForIdle = waitForIdle || slot.inFlight;
+        slot.due = 0;
+        if (slot.state == NetworkSlotState::Scheduled)
+        {
+            slot.state = NetworkSlotState::Inactive;
+        }
+        else if (slot.state == NetworkSlotState::InFlight || slot.state == NetworkSlotState::Cancelling)
+        {
+            slot.state  = NetworkSlotState::Cancelling;
+            anyInFlight = true;
+        }
     }
-    ReleaseSRWLockExclusive(&_networkLock);
-    if (_networkCancelEvent)
+    if (anyInFlight && _networkCancelEvent)
     {
         SetEvent(_networkCancelEvent.get());
     }
-    if (waitForIdle && _networkIdleEvent)
+    const auto isBusy = [this]() noexcept
     {
-        (void)WaitForSingleObject(_networkIdleEvent.get(), INFINITE);
+        for (const NetworkSlot& slot : _networkSlots)
+        {
+            if (slot.state == NetworkSlotState::InFlight || slot.state == NetworkSlotState::Cancelling)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    while (isBusy())
+    {
+        (void)SleepConditionVariableSRW(&_networkIdleCv, &_networkLock, INFINITE, 0);
     }
+    ReleaseSRWLockExclusive(&_networkLock);
     JoinNetworkWorker();
 }
 
@@ -3596,7 +3622,7 @@ HRESULT PluginHost::RegisterNetworkWidget(IRedXeNetworkWidget* widget) noexcept
             ReleaseSRWLockExclusive(&_networkLock);
             return S_OK;
         }
-        if (! slot.widget && empty == kMaximumNetworkWidgets)
+        if (slot.state == NetworkSlotState::Empty && empty == kMaximumNetworkWidgets)
         {
             empty = index;
         }
@@ -3606,10 +3632,9 @@ HRESULT PluginHost::RegisterNetworkWidget(IRedXeNetworkWidget* widget) noexcept
         ReleaseSRWLockExclusive(&_networkLock);
         return HRESULT_FROM_WIN32(ERROR_BUSY);
     }
-    _networkSlots[empty].widget   = widget;
-    _networkSlots[empty].due      = 0;
-    _networkSlots[empty].active   = false;
-    _networkSlots[empty].inFlight = false;
+    _networkSlots[empty].widget = widget;
+    _networkSlots[empty].due    = 0;
+    _networkSlots[empty].state  = NetworkSlotState::Inactive;
     ReleaseSRWLockExclusive(&_networkLock);
     return S_OK;
 }
@@ -3621,12 +3646,14 @@ void PluginHost::UnregisterNetworkWidget(IRedXeNetworkWidget* widget) noexcept
         return;
     }
     SetNetworkWidgetActive(widget, false);
+    wil::com_ptr_nothrow<IRedXeNetworkWidget> retired;
     AcquireSRWLockExclusive(&_networkLock);
     for (NetworkSlot& slot : _networkSlots)
     {
         if (slot.widget.get() == widget)
         {
-            slot = NetworkSlot{};
+            retired = std::move(slot.widget);
+            slot    = NetworkSlot{};
             break;
         }
     }
@@ -3640,7 +3667,6 @@ void PluginHost::SetNetworkWidgetActive(IRedXeNetworkWidget* widget, bool active
         return;
     }
 
-    bool waitForIdle = false;
     AcquireSRWLockExclusive(&_networkLock);
     NetworkSlot* selected = nullptr;
     for (NetworkSlot& slot : _networkSlots)
@@ -3660,8 +3686,15 @@ void PluginHost::SetNetworkWidgetActive(IRedXeNetworkWidget* widget, bool active
     if (active)
     {
         const bool allow = _networkAccessEnabled.load(std::memory_order_acquire);
-        selected->active = allow;
         selected->due    = 0;
+        if (selected->state == NetworkSlotState::InFlight || selected->state == NetworkSlotState::Cancelling)
+        {
+            selected->state = allow ? NetworkSlotState::InFlight : NetworkSlotState::Cancelling;
+        }
+        else
+        {
+            selected->state = allow ? NetworkSlotState::Scheduled : NetworkSlotState::Inactive;
+        }
         ReleaseSRWLockExclusive(&_networkLock);
         if (allow && SUCCEEDED(EnsureNetworkWorker()) && _networkWakeEvent)
         {
@@ -3670,18 +3703,24 @@ void PluginHost::SetNetworkWidgetActive(IRedXeNetworkWidget* widget, bool active
         return;
     }
 
-    selected->active = false;
-    selected->due    = 0;
-    waitForIdle      = selected->inFlight;
-    if (waitForIdle && _networkCancelEvent)
+    selected->due = 0;
+    if (selected->state == NetworkSlotState::Scheduled)
     {
-        SetEvent(_networkCancelEvent.get());
+        selected->state = NetworkSlotState::Inactive;
+    }
+    else if (selected->state == NetworkSlotState::InFlight || selected->state == NetworkSlotState::Cancelling)
+    {
+        selected->state = NetworkSlotState::Cancelling;
+        if (_networkCancelEvent)
+        {
+            SetEvent(_networkCancelEvent.get());
+        }
+        while (selected->state == NetworkSlotState::InFlight || selected->state == NetworkSlotState::Cancelling)
+        {
+            (void)SleepConditionVariableSRW(&_networkIdleCv, &_networkLock, INFINITE, 0);
+        }
     }
     ReleaseSRWLockExclusive(&_networkLock);
-    if (waitForIdle && _networkIdleEvent)
-    {
-        (void)WaitForSingleObject(_networkIdleEvent.get(), INFINITE);
-    }
 }
 
 HRESULT PluginHost::EnsureNetworkWorker() noexcept
@@ -3698,11 +3737,9 @@ HRESULT PluginHost::EnsureNetworkWorker() noexcept
     _networkStopEvent.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     _networkWakeEvent.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     _networkCancelEvent.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    _networkIdleEvent.reset(CreateEventW(nullptr, TRUE, TRUE, nullptr));
-    if (! _networkStopEvent || ! _networkWakeEvent || ! _networkCancelEvent || ! _networkIdleEvent)
+    if (! _networkStopEvent || ! _networkWakeEvent || ! _networkCancelEvent)
     {
         const DWORD error = GetLastError();
-        _networkIdleEvent.reset();
         _networkCancelEvent.reset();
         _networkWakeEvent.reset();
         _networkStopEvent.reset();
@@ -3714,7 +3751,6 @@ HRESULT PluginHost::EnsureNetworkWorker() noexcept
     }
     catch (const std::bad_alloc&)
     {
-        _networkIdleEvent.reset();
         _networkCancelEvent.reset();
         _networkWakeEvent.reset();
         _networkStopEvent.reset();
@@ -3722,7 +3758,6 @@ HRESULT PluginHost::EnsureNetworkWorker() noexcept
     }
     catch (...)
     {
-        _networkIdleEvent.reset();
         _networkCancelEvent.reset();
         _networkWakeEvent.reset();
         _networkStopEvent.reset();
@@ -3741,7 +3776,7 @@ void PluginHost::NetworkWorker() noexcept
         AcquireSRWLockExclusive(&_networkLock);
         for (const NetworkSlot& slot : _networkSlots)
         {
-            if (slot.widget && slot.active && ! slot.inFlight)
+            if (slot.widget && slot.state == NetworkSlotState::Scheduled)
             {
                 timeout = std::min(timeout, WaitMilliseconds(now, slot.due));
             }
@@ -3758,13 +3793,18 @@ void PluginHost::NetworkWorker() noexcept
             return;
         }
 
-        wil::com_ptr_nothrow<IRedXeNetworkWidget> selected;
         AcquireSRWLockExclusive(&_networkLock);
-        const uint64_t afterWait = GetTickCount64();
-        NetworkSlot* dueSlot     = nullptr;
+        if (_networkStopEvent && WaitForSingleObject(_networkStopEvent.get(), 0) == WAIT_OBJECT_0)
+        {
+            ReleaseSRWLockExclusive(&_networkLock);
+            return;
+        }
+        const uint64_t afterWait      = GetTickCount64();
+        NetworkSlot* dueSlot          = nullptr;
+        IRedXeNetworkWidget* borrowed = nullptr;
         for (NetworkSlot& slot : _networkSlots)
         {
-            if (! slot.widget || ! slot.active || slot.inFlight)
+            if (! slot.widget || slot.state != NetworkSlotState::Scheduled)
             {
                 continue;
             }
@@ -3776,56 +3816,38 @@ void PluginHost::NetworkWorker() noexcept
         }
         if (dueSlot)
         {
-            selected          = dueSlot->widget;
-            dueSlot->inFlight = true;
-            if (_networkIdleEvent)
-            {
-                ResetEvent(_networkIdleEvent.get());
-            }
+            dueSlot->state = NetworkSlotState::InFlight;
+            borrowed       = dueSlot->widget.get();
             if (_networkCancelEvent)
             {
                 ResetEvent(_networkCancelEvent.get());
             }
         }
         ReleaseSRWLockExclusive(&_networkLock);
-        if (! selected)
+        if (! borrowed)
         {
             continue;
         }
 
         uint32_t delayMilliseconds = 0;
-        const HRESULT result       = selected->RunNetworkWork(_networkCancelEvent.get(), &delayMilliseconds);
+        const HRESULT result       = borrowed->RunNetworkWork(_networkCancelEvent.get(), &delayMilliseconds);
         AcquireSRWLockExclusive(&_networkLock);
-        for (NetworkSlot& slot : _networkSlots)
+        if (dueSlot->state == NetworkSlotState::Cancelling || ! _networkAccessEnabled.load(std::memory_order_acquire) || result == S_FALSE)
         {
-            if (slot.widget.get() != selected.get())
-            {
-                continue;
-            }
-            slot.inFlight = false;
-            if (! slot.active)
-            {
-                slot.due = 0;
-            }
-            else if (result == S_OK && delayMilliseconds >= 1 && delayMilliseconds <= kRedXeMaximumScheduledFrameDelayMilliseconds)
-            {
-                slot.due = GetTickCount64() + delayMilliseconds;
-            }
-            else if (result == S_FALSE)
-            {
-                slot.active = false;
-                slot.due    = 0;
-            }
-            else
-            {
-                slot.due = GetTickCount64() + 60'000ULL;
-            }
-            break;
+            dueSlot->state = NetworkSlotState::Inactive;
+            dueSlot->due   = 0;
         }
-        if (_networkIdleEvent)
+        else if (result == S_OK && delayMilliseconds >= 1 && delayMilliseconds <= kRedXeMaximumScheduledFrameDelayMilliseconds)
         {
-            SetEvent(_networkIdleEvent.get());
+            dueSlot->state = NetworkSlotState::Scheduled;
+            dueSlot->due   = GetTickCount64() + delayMilliseconds;
         }
+        else
+        {
+            dueSlot->state = NetworkSlotState::Scheduled;
+            dueSlot->due   = GetTickCount64() + 60'000ULL;
+        }
+        WakeAllConditionVariable(&_networkIdleCv);
         ReleaseSRWLockExclusive(&_networkLock);
     }
 }
@@ -3844,14 +3866,13 @@ void PluginHost::JoinNetworkWorker() noexcept
     AcquireSRWLockExclusive(&_networkLock);
     for (NetworkSlot& slot : _networkSlots)
     {
-        slot.inFlight = false;
+        if (slot.state == NetworkSlotState::InFlight || slot.state == NetworkSlotState::Cancelling)
+        {
+            slot.state = NetworkSlotState::Inactive;
+        }
     }
+    WakeAllConditionVariable(&_networkIdleCv);
     ReleaseSRWLockExclusive(&_networkLock);
-    if (_networkIdleEvent)
-    {
-        SetEvent(_networkIdleEvent.get());
-    }
-    _networkIdleEvent.reset();
     _networkCancelEvent.reset();
     _networkWakeEvent.reset();
     _networkStopEvent.reset();
@@ -3859,27 +3880,48 @@ void PluginHost::JoinNetworkWorker() noexcept
 
 void PluginHost::StopNetworkService() noexcept
 {
-    bool waitForIdle = false;
     AcquireSRWLockExclusive(&_networkLock);
+    bool anyInFlight = false;
     for (NetworkSlot& slot : _networkSlots)
     {
-        slot.active = false;
-        waitForIdle = waitForIdle || slot.inFlight;
+        if (slot.state == NetworkSlotState::Scheduled)
+        {
+            slot.state = NetworkSlotState::Inactive;
+        }
+        else if (slot.state == NetworkSlotState::InFlight || slot.state == NetworkSlotState::Cancelling)
+        {
+            slot.state  = NetworkSlotState::Cancelling;
+            anyInFlight = true;
+        }
     }
-    ReleaseSRWLockExclusive(&_networkLock);
-    if (_networkCancelEvent)
+    if (anyInFlight && _networkCancelEvent)
     {
         SetEvent(_networkCancelEvent.get());
     }
-    if (waitForIdle && _networkIdleEvent)
+    const auto isBusy = [this]() noexcept
     {
-        (void)WaitForSingleObject(_networkIdleEvent.get(), INFINITE);
+        for (const NetworkSlot& slot : _networkSlots)
+        {
+            if (slot.state == NetworkSlotState::InFlight || slot.state == NetworkSlotState::Cancelling)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    while (isBusy())
+    {
+        (void)SleepConditionVariableSRW(&_networkIdleCv, &_networkLock, INFINITE, 0);
     }
+    ReleaseSRWLockExclusive(&_networkLock);
     JoinNetworkWorker();
+
+    std::array<wil::com_ptr_nothrow<IRedXeNetworkWidget>, kMaximumNetworkWidgets> retired;
     AcquireSRWLockExclusive(&_networkLock);
-    for (NetworkSlot& slot : _networkSlots)
+    for (size_t index = 0; index < _networkSlots.size(); ++index)
     {
-        slot = NetworkSlot{};
+        retired[index]       = std::move(_networkSlots[index].widget);
+        _networkSlots[index] = NetworkSlot{};
     }
     ReleaseSRWLockExclusive(&_networkLock);
 }

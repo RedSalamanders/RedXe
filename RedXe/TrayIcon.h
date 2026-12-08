@@ -110,10 +110,18 @@ public:
     // The icon is in the notification area at version 4.
     [[nodiscard]] bool Added() const noexcept
     {
-        return _iconAdded;
+        return _registrationState == TrayRegistrationState::Added;
     }
 
 private:
+    enum class TrayRegistrationState : uint8_t
+    {
+        Hidden = 0,
+        WaitingForTaskbar,
+        RetryScheduled,
+        Added,
+    };
+
 #if defined(REDXE_HOST_PLUGIN_TESTS)
     friend struct PluginHostTestAccess;
 #endif
@@ -145,11 +153,10 @@ private:
     UINT _taskbarCreatedMessage = 0;
     ULONGLONG _lastEditTick     = 0;
     // Retries armed since the last Show, TaskbarCreated, or success.
-    uint32_t _addRetries  = 0;
-    bool _classRegistered = false;
-    // True only once NIM_SETVERSION has followed the add or update.
-    bool _iconAdded = false;
-    bool _menuOpen  = false;
+    uint32_t _addRetries                     = 0;
+    bool _classRegistered                    = false;
+    TrayRegistrationState _registrationState = TrayRegistrationState::Hidden;
+    bool _menuOpen                           = false;
     // Every Shell_NotifyIconW call and the taskbar probe; tests substitute fakes that never reach the shell.
     ShellNotify _shellNotify    = &Shell_NotifyIconW;
     TaskbarProbe _taskbarExists = &TrayIcon::TaskbarExists;

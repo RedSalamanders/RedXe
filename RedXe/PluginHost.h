@@ -400,12 +400,20 @@ private:
         uint32_t inFlight             = 0;
     };
 
+    enum class NetworkSlotState : uint8_t
+    {
+        Empty = 0,
+        Inactive,
+        Scheduled,
+        InFlight,
+        Cancelling,
+    };
+
     struct NetworkSlot final
     {
         wil::com_ptr_nothrow<IRedXeNetworkWidget> widget;
-        uint64_t due  = 0;
-        bool active   = false;
-        bool inFlight = false;
+        uint64_t due           = 0;
+        NetworkSlotState state = NetworkSlotState::Empty;
     };
 
     struct LogLineSlot final
@@ -421,6 +429,14 @@ private:
         // GetTickCount64 of the latest request, refreshed when an identical request coalesces into this slot.
         ULONGLONG queued = 0;
         bool used        = false;
+    };
+
+    enum class ServiceSlotState : uint8_t
+    {
+        Empty = 0,
+        CreatedStopped,
+        Started,
+        DrainingTombstone,
     };
 
 // Existing identity/RAII/reference traits intentionally delete these implicit operations.
@@ -442,10 +458,7 @@ private:
         // budget runs out. Each reads the other's bit in the same exchange, so exactly one acts: the UI thread joins
         // a lane that already returned, or the lane posts kServiceLaneMessage when it returns later.
         std::atomic<uint32_t> laneState{0};
-        bool started        = false;
-        bool laneRunning    = false;
-        bool stopPending    = false;
-        bool laneTombstoned = false;
+        ServiceSlotState state = ServiceSlotState::Empty;
         // service-start-deferred was logged for the current tombstone.
         bool startDeferred = false;
     };
@@ -531,11 +544,11 @@ private:
     wil::unique_event_nothrow _changeEvent;
     std::jthread _worker;
     std::array<NetworkSlot, kMaximumNetworkWidgets> _networkSlots;
-    SRWLOCK _networkLock = SRWLOCK_INIT;
+    SRWLOCK _networkLock              = SRWLOCK_INIT;
+    CONDITION_VARIABLE _networkIdleCv = CONDITION_VARIABLE_INIT;
     wil::unique_event_nothrow _networkStopEvent;
     wil::unique_event_nothrow _networkWakeEvent;
     wil::unique_event_nothrow _networkCancelEvent;
-    wil::unique_event_nothrow _networkIdleEvent;
     std::jthread _networkWorker;
     std::atomic<bool> _networkAccessEnabled{true};
     uint64_t _nextToken = 1;
