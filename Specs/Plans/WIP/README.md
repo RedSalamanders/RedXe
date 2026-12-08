@@ -42,6 +42,8 @@ and matched resource acceptance remain [release requirements](../../Plugins/Plug
 
 - **ACTIVE**: [Code conventions convergence](CodeConventionsConvergence_2026-11-19.md) — Local changes have merged. Owns the RedXe API 6 receiving work and routes the remaining source-bound replays.
 
+- **ACTIVE**: [Ten-day code review remediation (2026-11-28 to 2026-12-08)](TenDayCodeReviewRemediation_2026-12-08.md) — Next release: Sequenced remediation (`RV-01`..`RV-50`) for all verified correctness, safety, security, performance, simplification, and test-coverage findings from the 10-day review across `682b1e5..0a8f0c4` (host dock deadlock, `isolateXeneonDisplay` chrome re-entrancy, `CrashHandler` handles, `HostActions`/`Zoom` focus and sequence safety, `PowerSensors` alignment/EMI/PDH bugs, `ProcessViewer` widgets/cache/model/shader defects, and tooling/docs/spec drift).
+
 On completion, merge durable requirements into the owning domain spec, move the plan to `Specs/Plans/Done/`, and remove
 its row here.
 
