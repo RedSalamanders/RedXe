@@ -820,7 +820,7 @@ void Run(bool benchmark, bool domains)
     const RedXeDataSetDescriptor* descriptors = reinterpret_cast<const RedXeDataSetDescriptor*>(1);
     uint32_t descriptorCount                  = 99;
     Expect(source->GetDataSets(nullptr, &descriptorCount) == E_POINTER && descriptorCount == 0, "GetDataSets did not clear count on a null descriptor output");
-    Expect(source->GetDataSets(&descriptors, &descriptorCount) == S_OK && descriptors && descriptorCount == 23, "SystemData descriptors are unavailable");
+    Expect(source->GetDataSets(&descriptors, &descriptorCount) == S_OK && descriptors && descriptorCount == 24, "SystemData descriptors are unavailable");
     for (uint32_t index = 0; index < descriptorCount; ++index)
     {
         Expect(descriptors[index].dataSetId && descriptors[index].dataSetId[0] != '\0', "SystemData catalog contains an empty dataset ID");
@@ -868,13 +868,14 @@ void Run(bool benchmark, bool domains)
     const RedXeDataSetDescriptor* gpuEngineDescriptor        = FindDataSet(descriptors, descriptorCount, "gpu.engine");
     const RedXeDataSetDescriptor* gpuProcessDescriptor       = FindDataSet(descriptors, descriptorCount, "gpu.process");
     const RedXeDataSetDescriptor* powerSummaryDescriptor     = FindDataSet(descriptors, descriptorCount, "power.summary");
+    const RedXeDataSetDescriptor* cpuPowerDescriptor         = FindDataSet(descriptors, descriptorCount, "cpu.power");
     const RedXeDataSetDescriptor* batteryDescriptor          = FindDataSet(descriptors, descriptorCount, "battery.list");
     const RedXeDataSetDescriptor* thermalDescriptor          = FindDataSet(descriptors, descriptorCount, "thermal.sensor");
     const RedXeDataSetDescriptor* fanDescriptor              = FindDataSet(descriptors, descriptorCount, "fan.sensor");
     Expect(statusDescriptor && summaryDescriptor && processDescriptor && cpuSummaryDescriptor && cpuLogicalDescriptor && memoryDescriptor && threadDescriptor &&
                networkInterfaceDescriptor && networkProtocolDescriptor && storageDiskDescriptor && storageVolumeDescriptor && gpuAdapterDescriptor &&
-               gpuEngineDescriptor && gpuProcessDescriptor && powerSummaryDescriptor && batteryDescriptor && thermalDescriptor && fanDescriptor &&
-               statusDescriptor->maximumRows == 32 && statusDescriptor->recommendedIntervalMilliseconds == 5000 &&
+               gpuEngineDescriptor && gpuProcessDescriptor && powerSummaryDescriptor && cpuPowerDescriptor && batteryDescriptor && thermalDescriptor &&
+               fanDescriptor && statusDescriptor->maximumRows == 32 && statusDescriptor->recommendedIntervalMilliseconds == 5000 &&
                (statusDescriptor->flags & RedXeDataSetFlagLocalSensitive) == 0 && statusDescriptor->columnCount == 12 && summaryDescriptor->maximumRows == 1 &&
                (summaryDescriptor->flags & RedXeDataSetFlagLocalSensitive) == 0 && processDescriptor->maximumRows == 2048 &&
                processDescriptor->columnCount == 39 && summaryDescriptor->columnCount == 12 && cpuLogicalDescriptor->maximumRows == 1024 &&
@@ -885,7 +886,9 @@ void Run(bool benchmark, bool domains)
                storageVolumeDescriptor->recommendedIntervalMilliseconds == 5000 && gpuAdapterDescriptor->maximumRows == 32 &&
                gpuEngineDescriptor->maximumRows == 512 && gpuProcessDescriptor->maximumRows == 2048 &&
                (gpuProcessDescriptor->flags & RedXeDataSetFlagLocalSensitive) != 0 && powerSummaryDescriptor->maximumRows == 1 &&
-               powerSummaryDescriptor->recommendedIntervalMilliseconds == 5000 && batteryDescriptor->maximumRows == 32 &&
+               powerSummaryDescriptor->recommendedIntervalMilliseconds == 5000 && cpuPowerDescriptor->maximumRows == 1 &&
+               cpuPowerDescriptor->recommendedIntervalMilliseconds == 1000 && cpuPowerDescriptor->columnCount == 5 &&
+               cpuPowerDescriptor->flags == RedXeDataSetFlagTable && batteryDescriptor->maximumRows == 32 &&
                (batteryDescriptor->flags & RedXeDataSetFlagLocalSensitive) != 0 && thermalDescriptor->maximumRows == 128 &&
                thermalDescriptor->recommendedIntervalMilliseconds == 10000 && fanDescriptor->maximumRows == 128,
            "SystemData descriptor bounds are wrong");
@@ -953,7 +956,7 @@ void Run(bool benchmark, bool domains)
 
     Expect(CollectOneSnapshot(*source, "source.status", &snapshot) == S_OK && snapshot, "source status collection failed");
     ValidateSnapshot(*snapshot, *statusDescriptor);
-    Expect(snapshot->rowCount == 23, "source status does not contain one row per dataset");
+    Expect(snapshot->rowCount == descriptorCount, "source status does not contain one row per dataset");
     const uint32_t statusIdColumn = FindColumn(*statusDescriptor, "dataSetId");
     bool foundStatusRow           = false;
     bool foundSummaryRow          = false;
@@ -1148,6 +1151,56 @@ void Run(bool benchmark, bool domains)
            "power summary AC status quality is invalid");
     const bool batteryPresentGood      = snapshot->rows[0].values[batteryPresentColumn].quality == RedXeDataQualityGood;
     const uint64_t batteryPresentValue = snapshot->rows[0].values[batteryPresentColumn].uint64Value;
+
+    const auto computeEmiWatts = Resolve<SystemDataTestComputeEmiWattsFn>(module.get(), kSystemDataTestComputeEmiWattsExport);
+    double emiWatts            = -1.0;
+    Expect(computeEmiWatts(0ULL, 10000000000ULL, 0ULL, 10000000ULL, &emiWatts) == TRUE && std::abs(emiWatts - 36.0) < 0.0001,
+           "EMI watts math exact conversion failed");
+    Expect(computeEmiWatts(100ULL, 200ULL, 500ULL, 500ULL, &emiWatts) == FALSE, "EMI watts accepted zero delta time");
+    Expect(computeEmiWatts(500ULL, 400ULL, 100ULL, 200ULL, &emiWatts) == FALSE, "EMI watts accepted wrapped energy counter");
+    Expect(computeEmiWatts(100ULL, 200ULL, 500ULL, 400ULL, &emiWatts) == FALSE, "EMI watts accepted wrapped timestamp");
+
+    const auto classifyChannel = Resolve<SystemDataTestClassifyCpuPowerChannelFn>(module.get(), kSystemDataTestClassifyCpuPowerChannelExport);
+    Expect(classifyChannel(L"RAPL_Package0_Core0_CORE") == 2U, "RAPL Core0 channel misclassified as non-Core");
+    Expect(classifyChannel(L"RAPL_Package0_Core15_CORE") == 2U, "RAPL Core15 channel misclassified as non-Core");
+    Expect(classifyChannel(L"RAPL_Package0_PKG") == 1U, "RAPL Package0 PKG channel misclassified");
+    Expect(classifyChannel(L"RAPL_Package1_PKG") == 1U, "RAPL Package1 PKG channel misclassified");
+    Expect(classifyChannel(L"RAPL_Package0_DRAM") == 0U, "RAPL DRAM channel misclassified as Package/Core");
+    Expect(classifyChannel(L"RAPL_Package0_PP0") == 2U, "RAPL PP0 channel misclassified");
+    Expect(classifyChannel(L"RAPL_Package0_PP1") == 0U, "RAPL PP1 uncore channel misclassified");
+    Expect(classifyChannel(L"CPU Package") == 1U, "CPU Package channel misclassified");
+    Expect(classifyChannel(L"_Total") == 3U, "_Total channel misclassified");
+    Expect(classifyChannel(L"Battery0") == 0U, "unrelated Battery0 channel misclassified");
+
+    Expect(CollectOneSnapshot(*source, "cpu.power", &snapshot) == S_OK && snapshot, "cpu.power baseline collection failed");
+    const uint32_t packageWattsColumn = FindColumn(*cpuPowerDescriptor, "packageWatts");
+    const uint32_t coreWattsColumn    = FindColumn(*cpuPowerDescriptor, "coreWatts");
+    const uint32_t sourceKindColumn   = FindColumn(*cpuPowerDescriptor, "sourceKind");
+    const uint32_t channelsColumn     = FindColumn(*cpuPowerDescriptor, "channelCount");
+    for (int attempt = 0; attempt < 10; ++attempt)
+    {
+        Sleep(200);
+        Expect(CollectOneSnapshot(*source, "cpu.power", &snapshot) == S_OK && snapshot, "cpu.power collection failed");
+        if (snapshot->rows[0].values[packageWattsColumn].quality == RedXeDataQualityGood || snapshot->rows[0].values[sourceKindColumn].uint64Value == 0)
+        {
+            break;
+        }
+    }
+    ValidateSnapshot(*snapshot, *cpuPowerDescriptor);
+    Expect(snapshot->rowCount == 1 && snapshot->columnCount == 5, "cpu.power shape differs");
+    const RedXeDataValue& sourceKind = snapshot->rows[0].values[sourceKindColumn];
+    const RedXeDataValue& packageW   = snapshot->rows[0].values[packageWattsColumn];
+    const RedXeDataValue& coreW      = snapshot->rows[0].values[coreWattsColumn];
+    const RedXeDataValue& channels   = snapshot->rows[0].values[channelsColumn];
+    Expect(sourceKind.quality == RedXeDataQualityGood && sourceKind.uint64Value <= 2, "cpu.power sourceKind is invalid");
+    Expect(packageW.quality == RedXeDataQualityUnavailable || (std::isfinite(packageW.float64Value) && packageW.float64Value >= 0.0),
+           "cpu.power packageWatts is neither Unavailable nor a finite non-negative wattage");
+    Expect(coreW.quality == RedXeDataQualityUnavailable || (std::isfinite(coreW.float64Value) && coreW.float64Value >= 0.0),
+           "cpu.power coreWatts is neither Unavailable nor a finite non-negative wattage");
+    std::wcout << L"cpu.power probe: sourceKind=" << sourceKind.uint64Value << L" channels="
+               << (channels.quality == RedXeDataQualityGood ? channels.uint64Value : 0ULL) << L" packageWatts="
+               << (packageW.quality == RedXeDataQualityGood ? packageW.float64Value : -1.0) << L" coreWatts="
+               << (coreW.quality == RedXeDataQualityGood ? coreW.float64Value : -1.0) << L"\n";
 
     Expect(CollectOneSnapshot(*source, "battery.list", &snapshot) == S_OK && snapshot, "battery list collection failed");
     ValidateSnapshot(*snapshot, *batteryDescriptor);

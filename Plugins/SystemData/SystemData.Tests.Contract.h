@@ -43,12 +43,16 @@ struct SystemDataTestArenaOwnership final
 static_assert(sizeof(SystemDataTestArenaOwnership) == 40);
 
 // Quiescent test-only module controls, resolved by name; no host or public ABI dependency.
-inline constexpr char kSystemDataTestArenaOwnershipExport[]  = "RedXeSystemDataTestArenaOwnership";
-inline constexpr char kSystemDataTestAllocationFaultExport[] = "RedXeSystemDataTestAllocationFault";
-inline constexpr char kSystemDataTestDecodeWalkExport[]      = "RedXeSystemDataTestDecodeWalk";
-using SystemDataTestArenaOwnershipFn                         = HRESULT(WINAPI*)(SystemDataTestArenaOwnership*) noexcept;
-using SystemDataTestAllocationFaultFn                        = HRESULT(WINAPI*)(uint32_t) noexcept;
-using SystemDataTestDecodeWalkFn                             = BOOL(WINAPI*)(const void*, uint32_t, RedXeNativeWalkSample*) noexcept;
+inline constexpr char kSystemDataTestArenaOwnershipExport[]          = "RedXeSystemDataTestArenaOwnership";
+inline constexpr char kSystemDataTestAllocationFaultExport[]         = "RedXeSystemDataTestAllocationFault";
+inline constexpr char kSystemDataTestDecodeWalkExport[]              = "RedXeSystemDataTestDecodeWalk";
+inline constexpr char kSystemDataTestComputeEmiWattsExport[]         = "RedXeSystemDataTestComputeEmiWatts";
+inline constexpr char kSystemDataTestClassifyCpuPowerChannelExport[] = "RedXeSystemDataTestClassifyCpuPowerChannel";
+using SystemDataTestArenaOwnershipFn                                 = HRESULT(WINAPI*)(SystemDataTestArenaOwnership*) noexcept;
+using SystemDataTestAllocationFaultFn                                = HRESULT(WINAPI*)(uint32_t) noexcept;
+using SystemDataTestDecodeWalkFn                                     = BOOL(WINAPI*)(const void*, uint32_t, RedXeNativeWalkSample*) noexcept;
+using SystemDataTestComputeEmiWattsFn                                = BOOL(WINAPI*)(uint64_t, uint64_t, uint64_t, uint64_t, double*) noexcept;
+using SystemDataTestClassifyCpuPowerChannelFn                        = uint32_t(WINAPI*)(const wchar_t*) noexcept;
 
 interface __declspec(uuid("1D56CC3A-AB5C-4ED5-8877-AD2D0FD01858")) __declspec(novtable) IRedXeSystemDataTestSource : IUnknown
 {

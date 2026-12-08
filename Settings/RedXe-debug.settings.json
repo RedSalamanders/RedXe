@@ -1,6 +1,6 @@
 {
   "$schema": "SettingsStore.schema.json",
-  "version": { "major": 5, "minor": 4 },
+  "version": { "major": 5, "minor": 5 },
   "wrapPages": false,
   "logRetentionDays": 15,
   "backgroundColor": "#000000",
@@ -8,6 +8,8 @@
   "continuousFrameRate": "display",
   // Notification-area icon (minor 3), off in Debug: set true, then double-click the icon to edit this file.
   "trayIcon": false,
+  // Run the active XENEON dashboard as a borderless topmost tool window out of taskbar and Alt+Tab while touch works natively (minor 5), off in Debug.
+  "isolateXeneonDisplay": false,
   // Screen-edge dock (minor 2): run RedXe as a bar along one edge of a monitor instead of the XENEON window.
   // Uncomment and edit; every member is optional. --dock <edge>[@<monitor>] and the other --dock* switches override
   // these for one run. See docs/usage.md "Dock".
@@ -41,6 +43,13 @@
         { "page": 1, "slot": 7, "face": "memory", "label": "RAM" },
         { "page": 1, "slot": 8, "action": "logicon.keyPage.next", "label": "Zoom", "icon": "Video", "color": "#1F3A5F" },
         { "page": 2, "slot": 0, "action": "zoom.open", "label": "Zoom web", "icon": "Video" },
+        { "page": 2, "slot": 1, "action": "zoom.mute", "label": "Mic", "icon": "Microphone" },
+        { "page": 2, "slot": 2, "action": "zoom.video", "label": "Cam", "icon": "Camera" },
+        { "page": 2, "slot": 3, "action": "zoom.raiseHand", "label": "Hand", "icon": "Emoji" },
+        { "page": 2, "slot": 4, "action": "zoom.share", "label": "Share", "icon": "Share" },
+        { "page": 2, "slot": 5, "action": "zoom.chat", "label": "Chat", "icon": "Mail" },
+        { "page": 2, "slot": 6, "action": "zoom.focus", "label": "Focus", "icon": "Video" },
+        { "page": 2, "slot": 7, "action": "zoom.leave", "label": "Leave", "icon": "Cancel", "color": "#7A1E1E" },
         { "page": 2, "slot": 8, "action": "logicon.keyPage.goto", "target": "0", "label": "Home", "icon": "Home", "color": "#1F3A5F" }
       ],
       "dialpad": {
@@ -82,7 +91,12 @@
     "Gpu": { "plugin": "builtin.gpu-meter" },
     "GpuProcesses": { "plugin": "builtin.gpu-processes", "topN": 8 },
     "Power": { "plugin": "builtin.power-meter" },
-    "Thermal": { "plugin": "builtin.thermal-meter" }
+    "Thermal": { "plugin": "builtin.thermal-meter" },
+    "ProcessMonitor": { "plugin": "builtin.process-monitor" },
+    "CpuGraph": { "plugin": "builtin.cpu-graph" },
+    "MemoryGraph": { "plugin": "builtin.memory-graph" },
+    "CpuPowerGraph": { "plugin": "builtin.cpu-power-graph" },
+    "NetworkGraph": { "plugin": "builtin.network-graph" }
   },
   "pages": [
     {
@@ -116,6 +130,13 @@
         { "weight": 4, "rows": ["Processes", "GpuProcesses"] },
         { "weight": 3, "rows": ["Network", "Storage"] },
         { "weight": 3, "rows": ["Gpu", "Thermal", "Power"] }
+      ]
+    },
+    {
+      "name": "Telemetry",
+      "columns": [
+        { "weight": 5, "rows": ["CpuGraph", "MemoryGraph", "CpuPowerGraph", "NetworkGraph"] },
+        { "weight": 4, "widget": "ProcessMonitor" }
       ]
     },
     { "name": "Shaders", "widgets": ["Shaders"] }

@@ -311,7 +311,7 @@ void TestAllocationFailureAndFacadeRevisit()
             "failed first publication left a source, facade or record owner");
     auto provider        = Provider(host);
     const auto* identity = provider.get();
-    Require(PluginHostDataSourceTestAccess::RecordsBytes(host) == 23 * 24, "production source did not own count-sized scheduling records");
+    Require(PluginHostDataSourceTestAccess::RecordsBytes(host) == 24 * 24, "production source did not own count-sized scheduling records");
     std::wcout << L"provider_storage fixed_bytes=" << PluginHostDataSourceTestAccess::FixedBytes() << L" system_records_bytes="
                << PluginHostDataSourceTestAccess::RecordsBytes(host) << L'\n';
     provider.reset();
@@ -369,7 +369,7 @@ void TestFacadeLeasesAndRevisit()
         Require(SUCCEEDED(provider.query_to(identity.put())) && identity.get() == original, "revisit changed controlling provider identity");
         const RedXeDataSetDescriptor* descriptors = nullptr;
         uint32_t count                            = 0;
-        Require(provider->GetDataSets(&descriptors, &count) == S_OK && descriptors && count == 23, "revisit did not recreate the full production source");
+        Require(provider->GetDataSets(&descriptors, &count) == S_OK && descriptors && count == 24, "revisit did not recreate the full production source");
         identity.reset();
         provider.reset();
         Require(PluginHostDataSourceTestAccess::Sources(host) == 0, "repeated cold revisit retained source storage");
@@ -402,7 +402,7 @@ void TestAllocatedAndSharedSubscriptions()
         provider                                  = Provider(host);
         const RedXeDataSetDescriptor* descriptors = nullptr;
         uint32_t count                            = 0;
-        Require(provider->GetDataSets(&descriptors, &count) == S_OK && count == 23, "worker revisit metadata failed");
+        Require(provider->GetDataSets(&descriptors, &count) == S_OK && count == 24, "worker revisit metadata failed");
         auto subscription = Subscribe(provider.get(), sink.get());
         Require(subscription->SetActive(TRUE) == S_OK && subscription->SetActive(FALSE) == S_OK, "worker revisit plan activation failed");
         subscription.reset();

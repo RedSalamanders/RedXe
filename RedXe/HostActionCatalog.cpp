@@ -62,16 +62,21 @@ constexpr std::array kSystemActions{
     Action("system.restart", L"Restart", RedXeActionTargetNowOrSeconds, L"now or <seconds 0-3600>", RedXeActionFlagDestructive, 0, 3600),
     Action("system.shutdown.cancel", L"Cancel shutdown", RedXeActionTargetNone, L""),
     Action("system.process.close", L"Close application", RedXeActionTargetWindow, L"foreground, exe:<image.exe>, class:<class>, or title:<substring>"),
+    Action("system.window.focus", L"Focus window", RedXeActionTargetWindow, L"foreground, exe:<image.exe>, class:<class>, or title:<substring>"),
     Action("system.power.plan", L"Power plan", RedXeActionTargetText, L"balanced, highPerformance, powerSaver, or <GUID>"),
     Action("system.theme", L"Windows theme", RedXeActionTargetEnum, L"light, dark, or toggle", RedXeActionFlagNone, 0, 0, "light|dark|toggle"),
     Action("system.taskManager", L"Task Manager", RedXeActionTargetNone, L"", RedXeActionFlagDeferred),
 };
 
 constexpr std::array kKeysActions{
-    Action("keys.press", L"Press keys", RedXeActionTargetChords, L"<chord>[,<chord>...] such as Ctrl+Shift+Esc", RedXeActionFlagInjectsInput),
+    Action("keys.press",
+           L"Press keys",
+           RedXeActionTargetChords,
+           L"<chord|wait:ms>[,...][@<window>] such as Ctrl+Shift+Esc or Alt+A@exe:Zoom.exe",
+           RedXeActionFlagInjectsInput | RedXeActionFlagWindowSuffix),
     Action("keys.down", L"Hold keys", RedXeActionTargetChords, L"<chord>", RedXeActionFlagInjectsInput),
     Action("keys.up", L"Release keys", RedXeActionTargetChords, L"<chord>", RedXeActionFlagInjectsInput),
-    Action("keys.type", L"Type text", RedXeActionTargetText, L"<text>", RedXeActionFlagInjectsInput),
+    Action("keys.type", L"Type text", RedXeActionTargetText, L"<text>[@<window>]", RedXeActionFlagInjectsInput | RedXeActionFlagWindowSuffix),
     Action("keys.media",
            L"Media key",
            RedXeActionTargetEnum,

@@ -1,4 +1,4 @@
-# Zoom web actions
+# Zoom actions (browser join + keystroke controls)
 
 Status: normative. Owner: `Plugins/Actions/Zoom` (`zoom.action.dll`), the retired `builtin.zoom` services entry,
 `Tests/ZoomTests`, and the Zoom rows of [`Plugins_Actions.md`](Plugins_Actions.md). User guidance is
@@ -7,9 +7,10 @@ Status: normative. Owner: `Plugins/Actions/Zoom` (`zoom.action.dll`), the retire
 `zoom.action.dll` is a **dedicated action DLL** (`Plugins_Actions.md` "Publication ABI") for plugin id
 `builtin.zoom`. It publishes the `zoom` namespace and nothing else: no service, widget, settings contract, device
 worker, network worker, OAuth listener, credential store, Zoom Plugin SDK, or dependency on an installed Zoom
-Workplace client. It delegates browser opening to the host's `system.launch` action, which already enforces the
-automated-host device-access policy and performs the shell call on the host's launch worker, never the UI thread.
-`Execute` runs on the UI thread, and the DLL owns no background work or persistent connection between actions.
+Workplace client. It delegates every action over `IRedXeHost::RequestAction` to host actions (`system.launch` for web
+links, `system.window.focus` for focusing, `keys.press` for keystroke sequences), so automated-host, launch-worker, and
+UIPI input policies all apply uniformly without custom workers. `Execute` runs on the UI thread, and the DLL owns no
+background work or persistent connection between actions.
 
 ## Publication
 
@@ -18,12 +19,30 @@ The DLL advertises only `RedXePluginCapabilityActions` and exports `RedXeCreate`
 the empty `{"plugin":{},"instance":{}}` envelope the host passes (any other envelope is `ERROR_INVALID_DATA`, any
 other interface `E_NOINTERFACE`). The host maps the DLL when a binding in the `zoom` namespace is first validated,
 creates the one executor on the first `zoom.*` execution, and releases it at process teardown, so `zoom.*` bindings
-work in every document without a `services` entry. The DLL publishes exactly:
+work in every document without a `services` entry. The DLL publishes exactly 13 actions:
 
-| Action | Target | Result |
+| Action | Target | Result (empty `target` default for optional actions) |
 | --- | --- | --- |
 | `zoom.open` | None (an authored target is ignored) | Queue `system.launch` for `https://app.zoom.us/wc`. |
 | `zoom.join` | Meeting: a complete HTTPS Zoom link | Queue `system.launch` for the link unchanged. |
+| `zoom.focus` | Window (`RedXeActionFlagTargetOptional`) | Queue `system.window.focus` (`exe:Zoom.exe`). |
+| `zoom.mute` | Chords (`RedXeActionFlagTargetOptional \| RedXeActionFlagWindowSuffix \| RedXeActionFlagInjectsInput`) | Queue `keys.press` (`Alt+A@exe:Zoom.exe`). |
+| `zoom.video` | Chords (same flags) | Queue `keys.press` (`Alt+V@exe:Zoom.exe`). |
+| `zoom.share` | Chords (same flags) | Queue `keys.press` (`Alt+S@exe:Zoom.exe`). |
+| `zoom.share.pause` | Chords (same flags) | Queue `keys.press` (`Alt+T@exe:Zoom.exe`). |
+| `zoom.record` | Chords (same flags) | Queue `keys.press` (`Alt+R@exe:Zoom.exe`). |
+| `zoom.raiseHand` | Chords (same flags) | Queue `keys.press` (`Alt+Y@exe:Zoom.exe`). |
+| `zoom.chat` | Chords (same flags) | Queue `keys.press` (`Alt+H@exe:Zoom.exe`). |
+| `zoom.participants` | Chords (same flags) | Queue `keys.press` (`Alt+U@exe:Zoom.exe`). |
+| `zoom.view` | Chords (same flags) | Queue `keys.press` (`Alt+F1@exe:Zoom.exe`). |
+| `zoom.leave` | Chords (same flags) | Queue `keys.press` (`Alt+Q@exe:Zoom.exe`). |
+
+For the 11 forwarded focus/keystroke actions, when a binding authors a non-empty `target`, host binding validation
+checks it directly against the descriptor (`RedXeActionTargetWindow` or `RedXeActionTargetChords | RedXeActionFlagWindowSuffix`)
+and `Execute` forwards the authored target verbatim to `system.window.focus` or `keys.press`. Leaving `target` empty is
+valid because every one of those 11 actions carries `RedXeActionFlagTargetOptional` and substitutes its built-in
+default above. Users without Zoom Workplace installed can override `target` per button (for example `Alt+A@title:Zoom`
+against browser Zoom) or use `AVControl` for OS-level microphone/camera control.
 
 The Meeting grammar is `RedXeActions::ParseMeeting` (`Common/Actions`), which host binding validation and the pack
 share, so validation and execution agree by construction. A link MUST start with `https://`; its authority MUST be
@@ -42,21 +61,20 @@ manufacture a `pwd` token from a plaintext passcode, and the `<id>[:<passcode>]`
 target. A `zoom.join` binding whose target fails the grammar is an invalid binding: drawn as Logicon's red `!` face or
 Launcher's `Warning` tile and never dispatched.
 
-Both actions carry `RedXeActionFlagDeferred`: the host drains the queued `system.launch` request after `Execute`
-returns and opens the browser on its launch worker ([`Plugins_Actions.md`](Plugins_Actions.md) "Launch worker").
+All 13 actions carry `RedXeActionFlagDeferred`: the host drains the queued host action (`system.launch`,
+`system.window.focus`, or `keys.press`) after `Execute` returns (`Plugins_Actions.md`).
 `Execute` therefore returns `S_FALSE` once `RequestAction` accepts the request, whether queued or coalesced with an
 identical pending one, never `S_OK`, and passes a `RequestAction` failure through (`ERROR_BUSY` for a full ring,
 `E_UNEXPECTED` after shutdown). A launch worker that is full at drain time (`action-failed`, a Debug record that Release
-drops) and a browser that fails to open (`launch-failed`, a Warning) both happen after the pack has returned, so they
-are never this action's result. An unpublished name, or a `zoom.join` target that fails the grammar, returns `E_INVALIDARG` without requesting
-a host action.
+drops), an unmatched window selector (`ERROR_NOT_FOUND` on keystroke/focus actions), or a browser that fails to open
+(`launch-failed`, a Warning) happen after the pack has returned, so they are never this action's result. An unpublished
+name, or an authored target that fails the descriptor grammar, returns `E_INVALIDARG` without requesting a host action.
 
-The namespace does not publish desktop or SDK controls (`zoom.signIn`, `zoom.signOut`, `zoom.start`, `zoom.leave`,
-`zoom.end`, `zoom.audio`, `zoom.mute`, `zoom.video`, `zoom.share`, `zoom.record`, `zoom.raiseHand`, `zoom.reaction`,
-`zoom.chat.send`, `zoom.captions`, `zoom.participants.*`, `zoom.focus`), and neither shipped template binds them.
-Because document validation does not check a published namespace's verbs (`Plugins_Actions.md`), an existing binding
-to one of those names still loads; binding validation reports it as an unknown verb (`ERROR_NOT_FOUND`), so it is an
-invalid binding as well.
+The namespace deliberately omits SDK/account/stateful controls (`zoom.signIn`, `zoom.signOut`, `zoom.start`, `zoom.end`,
+`zoom.audio`, `zoom.reaction`, `zoom.chat.send`, `zoom.captions`, `zoom.participants.*`), and neither shipped template
+binds them. Because document validation does not check a published namespace's verbs (`Plugins_Actions.md`), an existing
+binding to one of those names still loads; binding validation reports it as an unknown verb (`ERROR_NOT_FOUND`), so it
+is an invalid binding as well.
 
 ## Retired services entry
 
@@ -89,9 +107,10 @@ execution performs bounded link validation and copies no meeting link; the host 
 slot, own their own bounded copies. The obsolete SDK import, OAuth, synthetic session, local MSAA path, and their binaries are absent from this product.
 
 `ZoomTests` loads the shipped DLL with a fake host and proves the actions-only metadata, the absent settings contract,
-the two-action contract with its Meeting and None kinds and Deferred flags, that `IRedXeService` is refused and the
-pack takes no settings, `S_FALSE` for a queued or coalesced launch and a passed-through ring failure, `zoom.open`
-ignoring an authored target, unchanged invite and web-client link forwarding, and refusal without a host request. It
+the 13-action contract with its Meeting, None, Window, Chords, and optional/window-suffix flags, that `IRedXeService`
+is refused and the pack takes no settings, `S_FALSE` for queued/coalesced host requests and a passed-through ring
+failure, `zoom.open` ignoring an authored target, unchanged invite and web-client link forwarding, default and custom
+forwarded `zoom.focus`/`zoom.mute`..`zoom.leave` targets, and refusal without a host request. It
 proves `ParseMeeting` against accepted links (`/j/`, both `/wc/` forms, an uppercase host, an 11-digit id, a fragment,
 the 512-byte bound, a 63-character label, a 253-character host) and rejected ones (`http`, an uppercase scheme, other
 hosts, `@`, `:`, `#`, `?`, `%`, and `\` in the authority, a port, an empty leading, inner, or trailing label, a label
@@ -102,7 +121,8 @@ accepts the retired members with any value and rejects any other member, also se
 templates (retired entry, retired members, and removed-verb bindings included) without a fallback or backup, records the
 retired entry with and without its members and with a sole retired member set to `null`, rejects any other member (also
 set to `null`) and a duplicate entry, and checks the schema's deprecated variant and properties. `HostPluginTests`
-proves the publisher is registered, the removed verbs are unknown, `zoom.open` ignores a target, `zoom.join` validates
-the accepted links and refuses malformed, spoofed, and empty-label ones, both actions execute through the dedicated
-executor without any service and drain as `system.launch`, and the retired entry warns once per load, also when its only
-retired member is `null`. `BuildProcessTests` keeps stale SDK binaries out of packages.
+proves the publisher is registered, legacy SDK verbs remain unknown, `zoom.open` ignores a target, `zoom.join` validates
+the accepted links and refuses malformed, spoofed, and empty-label ones, optional `zoom.*` targets forward to
+`system.window.focus`/`keys.press` with built-in defaults or custom overrides, `zoom.open`/`zoom.join` drain as
+`system.launch`, and the retired entry warns once per load, also when its only retired member is `null`.
+`BuildProcessTests` keeps stale SDK binaries out of packages.

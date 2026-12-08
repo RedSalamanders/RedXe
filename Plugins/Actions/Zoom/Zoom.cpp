@@ -40,6 +40,124 @@ constexpr std::array kZoomActions{
                           0,
                           0,
                           nullptr},
+    RedXeActionDescriptor{sizeof(RedXeActionDescriptor),
+                          RedXeActionFlagDeferred | RedXeActionFlagTargetOptional,
+                          "zoom.focus",
+                          L"Focus Zoom window",
+                          L"[foreground, exe:<image.exe>, class:<class>, or title:<substring>] (default exe:Zoom.exe)",
+                          RedXeActionTargetWindow,
+                          0,
+                          0,
+                          nullptr},
+    RedXeActionDescriptor{sizeof(RedXeActionDescriptor),
+                          RedXeActionFlagDeferred | RedXeActionFlagInjectsInput | RedXeActionFlagTargetOptional | RedXeActionFlagWindowSuffix,
+                          "zoom.mute",
+                          L"Mute / unmute Zoom audio",
+                          L"[<chord|wait:ms>[,...][@<window>]] (default Alt+A@exe:Zoom.exe)",
+                          RedXeActionTargetChords,
+                          0,
+                          0,
+                          nullptr},
+    RedXeActionDescriptor{sizeof(RedXeActionDescriptor),
+                          RedXeActionFlagDeferred | RedXeActionFlagInjectsInput | RedXeActionFlagTargetOptional | RedXeActionFlagWindowSuffix,
+                          "zoom.video",
+                          L"Start / stop Zoom video",
+                          L"[<chord|wait:ms>[,...][@<window>]] (default Alt+V@exe:Zoom.exe)",
+                          RedXeActionTargetChords,
+                          0,
+                          0,
+                          nullptr},
+    RedXeActionDescriptor{sizeof(RedXeActionDescriptor),
+                          RedXeActionFlagDeferred | RedXeActionFlagInjectsInput | RedXeActionFlagTargetOptional | RedXeActionFlagWindowSuffix,
+                          "zoom.share",
+                          L"Start / stop Zoom screen share",
+                          L"[<chord|wait:ms>[,...][@<window>]] (default Alt+S@exe:Zoom.exe)",
+                          RedXeActionTargetChords,
+                          0,
+                          0,
+                          nullptr},
+    RedXeActionDescriptor{sizeof(RedXeActionDescriptor),
+                          RedXeActionFlagDeferred | RedXeActionFlagInjectsInput | RedXeActionFlagTargetOptional | RedXeActionFlagWindowSuffix,
+                          "zoom.share.pause",
+                          L"Pause / resume Zoom screen share",
+                          L"[<chord|wait:ms>[,...][@<window>]] (default Alt+T@exe:Zoom.exe)",
+                          RedXeActionTargetChords,
+                          0,
+                          0,
+                          nullptr},
+    RedXeActionDescriptor{sizeof(RedXeActionDescriptor),
+                          RedXeActionFlagDeferred | RedXeActionFlagInjectsInput | RedXeActionFlagTargetOptional | RedXeActionFlagWindowSuffix,
+                          "zoom.record",
+                          L"Start / stop Zoom local recording",
+                          L"[<chord|wait:ms>[,...][@<window>]] (default Alt+R@exe:Zoom.exe)",
+                          RedXeActionTargetChords,
+                          0,
+                          0,
+                          nullptr},
+    RedXeActionDescriptor{sizeof(RedXeActionDescriptor),
+                          RedXeActionFlagDeferred | RedXeActionFlagInjectsInput | RedXeActionFlagTargetOptional | RedXeActionFlagWindowSuffix,
+                          "zoom.raiseHand",
+                          L"Raise / lower Zoom hand",
+                          L"[<chord|wait:ms>[,...][@<window>]] (default Alt+Y@exe:Zoom.exe)",
+                          RedXeActionTargetChords,
+                          0,
+                          0,
+                          nullptr},
+    RedXeActionDescriptor{sizeof(RedXeActionDescriptor),
+                          RedXeActionFlagDeferred | RedXeActionFlagInjectsInput | RedXeActionFlagTargetOptional | RedXeActionFlagWindowSuffix,
+                          "zoom.chat",
+                          L"Toggle Zoom chat",
+                          L"[<chord|wait:ms>[,...][@<window>]] (default Alt+H@exe:Zoom.exe)",
+                          RedXeActionTargetChords,
+                          0,
+                          0,
+                          nullptr},
+    RedXeActionDescriptor{sizeof(RedXeActionDescriptor),
+                          RedXeActionFlagDeferred | RedXeActionFlagInjectsInput | RedXeActionFlagTargetOptional | RedXeActionFlagWindowSuffix,
+                          "zoom.participants",
+                          L"Toggle Zoom participants",
+                          L"[<chord|wait:ms>[,...][@<window>]] (default Alt+U@exe:Zoom.exe)",
+                          RedXeActionTargetChords,
+                          0,
+                          0,
+                          nullptr},
+    RedXeActionDescriptor{sizeof(RedXeActionDescriptor),
+                          RedXeActionFlagDeferred | RedXeActionFlagInjectsInput | RedXeActionFlagTargetOptional | RedXeActionFlagWindowSuffix,
+                          "zoom.view",
+                          L"Switch Zoom gallery / speaker view",
+                          L"[<chord|wait:ms>[,...][@<window>]] (default Alt+F1@exe:Zoom.exe)",
+                          RedXeActionTargetChords,
+                          0,
+                          0,
+                          nullptr},
+    RedXeActionDescriptor{sizeof(RedXeActionDescriptor),
+                          RedXeActionFlagDeferred | RedXeActionFlagInjectsInput | RedXeActionFlagTargetOptional | RedXeActionFlagWindowSuffix,
+                          "zoom.leave",
+                          L"Leave Zoom meeting",
+                          L"[<chord|wait:ms>[,...][@<window>]] (default Alt+Q@exe:Zoom.exe)",
+                          RedXeActionTargetChords,
+                          0,
+                          0,
+                          nullptr},
+};
+struct ZoomForwardedAction final
+{
+    size_t descriptorIndex;
+    const char* hostAction;
+    const char* defaultTarget;
+};
+constexpr std::array kZoomForwardedActions{
+    ZoomForwardedAction{2, "system.window.focus", "exe:Zoom.exe"},
+    ZoomForwardedAction{3, "keys.press", "Alt+A@exe:Zoom.exe"},
+    ZoomForwardedAction{4, "keys.press", "Alt+V@exe:Zoom.exe"},
+    ZoomForwardedAction{5, "keys.press", "Alt+S@exe:Zoom.exe"},
+    ZoomForwardedAction{6, "keys.press", "Alt+T@exe:Zoom.exe"},
+    ZoomForwardedAction{7, "keys.press", "Alt+R@exe:Zoom.exe"},
+    ZoomForwardedAction{8, "keys.press", "Alt+Y@exe:Zoom.exe"},
+    ZoomForwardedAction{9, "keys.press", "Alt+H@exe:Zoom.exe"},
+    ZoomForwardedAction{10, "keys.press", "Alt+U@exe:Zoom.exe"},
+    ZoomForwardedAction{11, "keys.press", "Alt+F1@exe:Zoom.exe"},
+    ZoomForwardedAction{12, "keys.press", "Alt+Q@exe:Zoom.exe"},
 };
 constexpr std::array kZoomNamespaces{
     RedXeActionNamespace{sizeof(RedXeActionNamespace), static_cast<uint32_t>(kZoomActions.size()), Zoom::kActionNamespace, kZoomActions.data()}};
@@ -88,28 +206,54 @@ public:
             return E_INVALIDARG;
         }
         const std::string_view action(request->actionUtf8);
-        const char* url = nullptr;
+        const char* hostAction = "system.launch";
+        const char* hostTarget = nullptr;
         if (action == "zoom.open")
         {
             // A None target: an authored target is ignored (Action.h).
-            url = Zoom::kWebJoinPage;
+            hostTarget = Zoom::kWebJoinPage;
         }
         else if (action == "zoom.join" && request->targetUtf8 && RedXeActions::ParseMeeting(request->targetUtf8))
         {
-            url = request->targetUtf8;
+            hostTarget = request->targetUtf8;
         }
         else
         {
-            return E_INVALIDARG;
+            bool matched = false;
+            for (const ZoomForwardedAction& entry : kZoomForwardedActions)
+            {
+                const RedXeActionDescriptor& descriptor = kZoomActions[entry.descriptorIndex];
+                if (action == descriptor.name)
+                {
+                    if (request->targetUtf8 && request->targetUtf8[0] != '\0')
+                    {
+                        if (FAILED(RedXeActions::ValidateTarget(descriptor, request->targetUtf8)))
+                        {
+                            return E_INVALIDARG;
+                        }
+                        hostTarget = request->targetUtf8;
+                    }
+                    else
+                    {
+                        hostTarget = entry.defaultTarget;
+                    }
+                    hostAction = entry.hostAction;
+                    matched    = true;
+                    break;
+                }
+            }
+            if (! matched)
+            {
+                return E_INVALIDARG;
+            }
         }
-        RedXeActionRequest launch{};
-        launch.sizeBytes      = sizeof(launch);
-        launch.actionUtf8     = "system.launch";
-        launch.targetUtf8     = url;
-        launch.sourcePluginId = Zoom::kPluginId;
-        // Both actions are Deferred: the host drains the queued (or coalesced) system.launch after this returns and
-        // opens the browser on its launch worker; a refused request is returned unchanged.
-        const HRESULT queued = _host->RequestAction(&launch);
+        RedXeActionRequest forwarded{};
+        forwarded.sizeBytes      = sizeof(forwarded);
+        forwarded.actionUtf8     = hostAction;
+        forwarded.targetUtf8     = hostTarget;
+        forwarded.sourcePluginId = Zoom::kPluginId;
+        // All Zoom actions are Deferred: the host drains the queued request after Execute returns.
+        const HRESULT queued = _host->RequestAction(&forwarded);
         return FAILED(queued) ? queued : S_FALSE;
     }
 

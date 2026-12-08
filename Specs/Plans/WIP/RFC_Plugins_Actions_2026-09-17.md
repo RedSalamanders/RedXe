@@ -6,8 +6,10 @@ Status: ACTIVE — phase 1 is in the normative contracts. Remaining work is the 
 The Zoom SDK phase and the Zoom state-face portion of phase 4 are retired.
 
 The Zoom SDK, OAuth, Marketplace, and D8–D11 sections below are the original 17 September decision,
-not current behavior. Current Zoom behavior is `Specs/Plugins/Plugins_Zoom.md` and
-`Specs/Plans/Done/ReviewHardeningAndLocalZoom_2026-09-21.md`. Do not implement those sections.
+not current behavior. Current Zoom behavior (browser links plus keystroke-dispatched meeting controls with zero
+Zoom installation, SDK, OAuth, or Marketplace requirement) is [`Specs/Plugins/Plugins_Zoom.md`](../../Plugins/Plugins_Zoom.md),
+[`Specs/Plans/Done/ReviewHardeningAndLocalZoom_2026-09-21.md`](../Done/ReviewHardeningAndLocalZoom_2026-09-21.md), and
+`Specs/Plans/Done/ZoomBoundaryProcessMonitorAndLogGraphs_2026-12-07.md`. Do not implement those SDK/OAuth sections.
 Date: 2026-09-17 (decided and phase 1 landed the same day)
 Requested deliverables: one normalized `action` / `target` binding shape shared by Logicon and Launcher; a complete
 action catalog by namespace; a publication ABI through which any plugin DLL (widget provider, service, or a

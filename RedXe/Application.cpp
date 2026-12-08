@@ -21,6 +21,7 @@
 #include "WidgetRaise.h"
 #include "WidgetTextClient.h"
 #include "WindowCapture.h"
+#include "XeneonIsolation.h"
 #include "resource.h"
 
 #include <algorithm>
@@ -105,6 +106,7 @@ static_assert(TrayIcon::kAddResultMessage != TrayIcon::kCommandMessage && TrayIc
               TrayIcon::kAddResultMessage != PluginHost::kDataSnapshotInvalidateMessage && TrayIcon::kAddResultMessage != Application::kPageEdgeHoverMessage &&
               TrayIcon::kAddResultMessage != PluginHost::kHostActionMessage && TrayIcon::kAddResultMessage != PluginHost::kServiceLaneMessage &&
               TrayIcon::kAddResultMessage != Application::kDockAppBarMessage && TrayIcon::kAddResultMessage != Application::kScreenshotCompleteMessage);
+static_assert(Application::kDockAppBarMessage != Application::kScreenshotCompleteMessage);
 
 // PlanDockAppBar's messages are the shell's ABM_* values; PlaceDockPass sends them as listed.
 static_assert(kDockAppBarNew == ABM_NEW && kDockAppBarRemove == ABM_REMOVE && kDockAppBarQueryPos == ABM_QUERYPOS && kDockAppBarSetPos == ABM_SETPOS);
@@ -979,9 +981,15 @@ int Application::Run(int showCommand, std::wstring_view settingsPath) noexcept
     {
         CrashHandler::ShowPreviousCrashUiIfPresent(nullptr);
     }
-    // A dock is shown without taking the focus, like the taskbar: the user's current window keeps it, and an autohide
-    // bar collapses on its own after the hide delay instead of waiting for a click elsewhere.
-    ShowWindow(_window.get(), _dockActive ? SW_SHOWNOACTIVATE : showCommand);
+    // A dock (or an isolated XENEON display) is shown without taking the focus: the user's current window keeps focus.
+    _xeneonIsolationAllowed  = ! _unattended;
+    const bool isolateLaunch = _settings && XeneonIsolationActive(_settings->isolateXeneonDisplay, _xeneonIsolationAllowed, _dockActive, _xeneonFound, true);
+    if (isolateLaunch)
+    {
+        ApplyXeneonWindowChrome(true);
+        _xeneonIsolated = true;
+    }
+    ShowWindow(_window.get(), (_dockActive || isolateLaunch) ? SW_SHOWNOACTIVATE : showCommand);
     UpdateWindow(_window.get());
     _windowVisible = IsWindowVisible(_window.get()) != FALSE;
     if (! noticeBeforeShow && showCrashNotice)
@@ -995,6 +1003,7 @@ int Application::Run(int showCommand, std::wstring_view settingsPath) noexcept
     // The notification-area icon belongs to an interactive run; RunSelfTest never allows it.
     _trayIconAllowed = true;
     ApplyTrayIconSettings();
+    ApplyXeneonIsolationSettings();
 
     result = _settingsWatcher.Start(_window.get(), _settingsStore.SettingsDirectory());
     if (FAILED(result))
@@ -2362,6 +2371,10 @@ HRESULT Application::RestyleWindowKind(const DockSettings& next, bool rollback, 
     _rendererReady     = false;
     const bool wasDock = _dockActive;
     _dockActive        = false;
+    if (toDock && _xeneonIsolated)
+    {
+        _xeneonIsolated = false;
+    }
     if (wasDock)
     {
         // ABM_REMOVE: the shell gives a reserved work area back before the standard window is placed.
@@ -2425,6 +2438,7 @@ HRESULT Application::FinishWindowKindSwitch(bool rollback, const StandardPlaceme
         }
     }
     EvaluateDockHolds();
+    ApplyXeneonIsolationSettings();
     PushHostChrome();
     PublishHostState();
     _frameInvalidated = true;
@@ -3059,6 +3073,7 @@ HRESULT Application::ApplySettings(std::unique_ptr<AppSettings> settings) noexce
         (void)PluginHost::Instance().SetLogRetentionDays(_settings->logRetentionDays);
         (void)PluginHost::Instance().ApplyServiceSettings(*_settings);
         ApplyTrayIconSettings();
+        ApplyXeneonIsolationSettings();
         PublishHostState();
         ShowActionNotices();
         return S_OK;
@@ -3097,6 +3112,7 @@ HRESULT Application::ApplySettings(std::unique_ptr<AppSettings> settings) noexce
         // The window already has the candidate's kind, so only same-kind dock members remain, and they never fail.
         (void)ApplyDockSettings(_settings->dock);
         ApplyTrayIconSettings();
+        ApplyXeneonIsolationSettings();
         PublishHostState();
         ShowActionNotices();
         return S_OK;
@@ -3141,6 +3157,65 @@ void Application::ApplyTrayIconSettings() noexcept
     // shell refused. S_FALSE: the shell refused it (no taskbar yet, or a busy Explorer at sign-in); the owner tries
     // again while a taskbar exists and adds it when a taskbar announces itself.
     RecordTrayIconResult(_trayIcon.Show(_instance, _window.get()));
+}
+
+void Application::ApplyXeneonWindowChrome(bool isolated) noexcept
+{
+    if (! _window || _dockActive)
+    {
+        return;
+    }
+    const HWND window          = _window.get();
+    const bool wasVisible      = IsWindowVisible(window) != FALSE;
+    _xeneonChromeTransition    = true;
+    const auto clearTransition = wil::scope_exit([this]() noexcept { _xeneonChromeTransition = false; });
+#if defined(_DEBUG)
+    constexpr bool releaseBuild = false;
+#else
+    constexpr bool releaseBuild = true;
+#endif
+    const bool fullscreen     = isolated || (releaseBuild && _xeneonFound);
+    const DWORD style         = fullscreen ? kPopupWindowStyle : kTitledWindowStyle;
+    const DWORD extendedStyle = isolated ? kDockExtendedStyle : kStandardExtendedStyle;
+    if (wasVisible)
+    {
+        (void)ShowWindow(window, SW_HIDE);
+    }
+    const LONG_PTR keptStyle = GetWindowLongPtrW(window, GWL_STYLE) & WS_DISABLED;
+    (void)SetWindowLongPtrW(window, GWL_STYLE, keptStyle | static_cast<LONG_PTR>(style));
+    (void)SetWindowLongPtrW(window, GWL_EXSTYLE, static_cast<LONG_PTR>(extendedStyle & ~DWORD{WS_EX_TOPMOST}));
+    if (isolated && XeneonRectValid(_xeneonBounds))
+    {
+        (void)SetWindowPos(window,
+                           HWND_TOPMOST,
+                           _xeneonBounds.left,
+                           _xeneonBounds.top,
+                           _xeneonBounds.right - _xeneonBounds.left,
+                           _xeneonBounds.bottom - _xeneonBounds.top,
+                           SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+    else
+    {
+        (void)SetWindowPos(window, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        (void)PlaceStandardWindow(releaseBuild && _xeneonFound, nullptr);
+    }
+    if (wasVisible)
+    {
+        (void)ShowWindow(window, SW_SHOWNOACTIVATE);
+    }
+    _windowVisible = IsWindowVisible(window) != FALSE;
+}
+
+void Application::ApplyXeneonIsolationSettings() noexcept
+{
+    const bool wantIsolated =
+        _settings &&
+        XeneonIsolationActive(_settings->isolateXeneonDisplay, _xeneonIsolationAllowed, _dockActive, _xeneonFound, _windowVisible && ! _windowMinimized);
+    if (wantIsolated != _xeneonIsolated)
+    {
+        _xeneonIsolated = wantIsolated;
+        ApplyXeneonWindowChrome(wantIsolated);
+    }
 }
 
 void Application::RecordTrayIconResult(HRESULT result) noexcept
@@ -6303,6 +6378,8 @@ void Application::CloseMainWindow(ULONGLONG deadlineTick) noexcept
     // The icon goes with the window it commands; a crash skips this and the shell drops the icon on the next hover.
     _trayIconAllowed = false;
     _trayIcon.Hide();
+    _xeneonIsolationAllowed = false;
+    _xeneonIsolated         = false;
     if (_accessibility)
         _accessibility->Disconnect();
     _accessibility.reset();
@@ -6506,6 +6583,7 @@ LRESULT Application::HandleMessage(HWND window, UINT message, WPARAM wParam, LPA
             // actions skips, and a dock's selected monitor may have too; re-resolve the selector and re-place.
             (void)FindXeneonDisplay(_xeneonBounds, _xeneonFound);
             HostActions::SetXeneonDisplay(_xeneonBounds, _xeneonFound);
+            ApplyXeneonIsolationSettings();
             if (_dockActive)
             {
                 // A topology change can move what the shell reserved for the bar: reserve again even where nothing on
@@ -6577,6 +6655,11 @@ LRESULT Application::HandleMessage(HWND window, UINT message, WPARAM wParam, LPA
                 HostActions::OnHeldTimer();
                 return 0;
             }
+            if (wParam == HostActions::kSequenceTimerId)
+            {
+                HostActions::OnSequenceTimer();
+                return 0;
+            }
             if (wParam == kDockDashboardResizeTimerId)
             {
                 (void)KillTimer(window, kDockDashboardResizeTimerId);
@@ -6596,6 +6679,10 @@ LRESULT Application::HandleMessage(HWND window, UINT message, WPARAM wParam, LPA
             if (_windowVisible)
             {
                 _frameInvalidated = true;
+            }
+            if (! _xeneonChromeTransition)
+            {
+                ApplyXeneonIsolationSettings();
             }
             if (const HRESULT result = UpdateDashboardVisibility(); FAILED(result))
             {
@@ -7015,6 +7102,10 @@ LRESULT Application::OnSize(HWND window, UINT width, UINT height, bool minimized
 {
     _reachableClientCacheValid = false;
     const bool wasMinimized    = std::exchange(_windowMinimized, minimized);
+    if (! _xeneonChromeTransition && wasMinimized != minimized)
+    {
+        ApplyXeneonIsolationSettings();
+    }
     if (_dockActive)
     {
         // PlaceDock owns the dock's dashboard size: a reveal or hide changes only the window, and every other

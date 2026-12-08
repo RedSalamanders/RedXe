@@ -30,6 +30,7 @@
 #include "WheelNavigation.h"
 #include "WidgetRaise.h"
 #include "WindowCapture.h"
+#include "XeneonIsolation.h"
 #include <cstddef>
 
 #include <shellapi.h>
@@ -1754,6 +1755,49 @@ void TestTrayIconPolicy(bool& success) noexcept
     Check(TrayIconAddRetryDelayMilliseconds(0) == 1000 && TrayIconAddRetryDelayMilliseconds(1) == 2000 && TrayIconAddRetryDelayMilliseconds(2) == 4000 &&
               TrayIconAddRetryDelayMilliseconds(3) == 8000 && TrayIconAddRetryDelayMilliseconds(4) == 0 && TrayIconAddRetryDelayMilliseconds(UINT32_MAX) == 0,
           L"a refused add is retried four times with doubling delays from 1 s, then no more",
+          success);
+}
+
+void TestXeneonIsolation(bool& success) noexcept
+{
+    std::wcout << L"[ RUN      ] XENEON isolation policy and mouse fence\n";
+    Check(XeneonIsolationActive(true, true, false, true, true), L"isolation activates only when all guards hold", success);
+    Check(! XeneonIsolationActive(false, true, false, true, true) && ! XeneonIsolationActive(true, false, false, true, true) &&
+              ! XeneonIsolationActive(true, true, true, true, true) && ! XeneonIsolationActive(true, true, false, false, true) &&
+              ! XeneonIsolationActive(true, true, false, true, false),
+          L"isolation refuses setting off, unattended, dock mode, missing XENEON, or hidden window",
+          success);
+    Check(! XeneonMouseFenceActive(true, 0) && XeneonMouseFenceActive(true, 1) && ! XeneonMouseFenceActive(false, 2),
+          L"mouse fence never engages when XENEON is the sole display",
+          success);
+    Check(XeneonIsTouchOrPenExtraInfo(0xFF515700ULL) && XeneonIsTouchOrPenExtraInfo(0xFF515780ULL) && ! XeneonIsTouchOrPenExtraInfo(0ULL) &&
+              ! XeneonIsTouchOrPenExtraInfo(0x12345678ULL),
+          L"MI_WP_SIGNATURE distinguishes touch/pen events from physical mouse input",
+          success);
+
+    const RECT primary{0, 0, 1920, 1080};
+    const RECT secondary{-1920, 0, 0, 1080};
+    const RECT xeneon{0, 1080, 2560, 1800};
+    const std::array<RECT, 3> all{secondary, primary, xeneon};
+    std::array<RECT, 4> allowed{};
+    const size_t allowedCount = XeneonCollectAllowedMonitorRects(all.data(), all.size(), xeneon, allowed.data(), allowed.size());
+    Check(allowedCount == 2 && XeneonRectsEqual(allowed[0], secondary) && XeneonRectsEqual(allowed[1], primary),
+          L"allowed monitor list excludes only the XENEON display",
+          success);
+
+    POINT clamped{};
+    Check(! XeneonFencePoint(POINT{500, 1079}, xeneon, allowed.data(), allowedCount, clamped), L"points on primary stay untouched", success);
+    Check(! XeneonFencePoint(POINT{-500, 500}, xeneon, allowed.data(), allowedCount, clamped), L"points on secondary stay untouched", success);
+    Check(! XeneonFencePoint(POINT{500, 1120}, xeneon, allowed.data(), 0, clamped), L"fence returns false without allowed monitors", success);
+
+    Check(XeneonFencePoint(POINT{500, 1120}, xeneon, &primary, 1, clamped) && clamped.x == 500 && clamped.y == 1079,
+          L"physical mouse entering XENEON clamps vertically onto adjacent primary edge",
+          success);
+    Check(XeneonFencePoint(POINT{2100, 1120}, xeneon, &primary, 1, clamped) && clamped.x == 1919 && clamped.y == 1079,
+          L"physical mouse past primary overhang clamps to nearest corner",
+          success);
+    Check(XeneonFencePoint(POINT{100, 1100}, xeneon, allowed.data(), allowedCount, clamped) && clamped.x == 100 && clamped.y == 1079,
+          L"multi-monitor setup projects to nearest non-XENEON monitor edge",
           success);
 }
 
@@ -3657,7 +3701,7 @@ void TestDataProviderLookup(bool& success) noexcept
     {
         result = first->GetDataSets(&descriptors, &descriptorCount);
     }
-    Check(SUCCEEDED(result) && descriptors && descriptorCount == 23, L"host data provider exposes its source datasets", success);
+    Check(SUCCEEDED(result) && descriptors && descriptorCount == 24, L"host data provider exposes its source datasets", success);
 
     wil::com_ptr_nothrow<IRedXeDataProvider> unsupported;
     result = host.GetDataProvider("builtin.rotating-triangle", unsupported.put());
@@ -6712,6 +6756,20 @@ void TestActionValidation(bool& success) noexcept
     request.actionUtf8 = "keys.press";
     request.targetUtf8 = "Ctrl+Shift+Esc,Win+D";
     Check(host.ValidateAction(&request, nullptr) == S_OK, L"a chord sequence validates", success);
+    request.targetUtf8 = "Alt+A,wait:150,Enter@exe:Zoom.exe";
+    Check(host.ValidateAction(&request, nullptr) == S_OK, L"a key sequence with wait and window target validates", success);
+    request.targetUtf8 = "wait:150";
+    Check(host.ValidateAction(&request, nullptr) == E_INVALIDARG, L"a wait-only sequence with no chord is invalid", success);
+    request.targetUtf8 = "Alt+A@badselector";
+    Check(host.ValidateAction(&request, nullptr) == E_INVALIDARG, L"an invalid window suffix on keys.press is invalid", success);
+    request.actionUtf8 = "keys.type";
+    request.targetUtf8 = "alice@example.com";
+    Check(host.ValidateAction(&request, nullptr) == S_OK, L"keys.type preserves literal text containing @", success);
+    request.targetUtf8 = "hello@exe:notepad.exe";
+    Check(host.ValidateAction(&request, nullptr) == S_OK, L"keys.type accepts @<window> targeting", success);
+    request.actionUtf8 = "system.window.focus";
+    request.targetUtf8 = "exe:Zoom.exe";
+    Check(host.ValidateAction(&request, nullptr) == S_OK, L"system.window.focus validates a window selector", success);
     request.targetUtf8 = "Hyper+Q";
     Check(host.ValidateAction(&request, nullptr) == E_INVALIDARG, L"an unknown modifier is invalid", success);
     request.actionUtf8 = "keys.down";
@@ -6765,11 +6823,16 @@ void TestActionValidation(bool& success) noexcept
               host.ActionPublisherStateOf("zoom") == PluginHost::ActionPublisherState::Ready,
           L"the Zoom contract registers from zoom.action.dll",
           success);
+    request.actionUtf8 = "zoom.signIn";
+    request.targetUtf8 = nullptr;
+    Check(host.ValidateAction(&request, nullptr) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND), L"SDK/OAuth Zoom controls stay absent from zoom.action.dll", success);
     request.actionUtf8 = "zoom.mute";
-    request.targetUtf8 = "toggle";
-    Check(host.ValidateAction(&request, nullptr) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND),
-          L"client-only Zoom controls are absent from the browser contract",
-          success);
+    request.targetUtf8 = nullptr;
+    Check(host.ValidateAction(&request, nullptr) == S_OK, L"keystroke-linked zoom.mute validates with default target", success);
+    request.targetUtf8 = "Ctrl+Shift+A@title:Zoom";
+    Check(host.ValidateAction(&request, nullptr) == S_OK, L"keystroke-linked zoom.mute validates custom chord and window override", success);
+    request.targetUtf8 = "Hyper+Q";
+    Check(host.ValidateAction(&request, nullptr) == E_INVALIDARG, L"invalid keystroke override on zoom.mute is refused", success);
     request.actionUtf8 = "zoom.open";
     request.targetUtf8 = "https://zoom.us/j/1234567890";
     Check(host.ValidateAction(&request, nullptr) == S_OK, L"zoom.open ignores an authored target", success);
@@ -6853,10 +6916,13 @@ void TestActionValidation(bool& success) noexcept
     Check(host.ExecuteAction(&request) == S_FALSE && host.PendingHostActionCount() == 2, L"zoom.join queues the invite", success);
     request.targetUtf8 = "https://evil.example#.zoom.us/j/1234567890";
     Check(host.ExecuteAction(&request) == E_INVALIDARG && host.PendingHostActionCount() == 2, L"a spoofed invite is refused before the pack", success);
+    request.actionUtf8 = "zoom.mute";
+    request.targetUtf8 = nullptr;
+    Check(host.ExecuteAction(&request) == S_FALSE && host.PendingHostActionCount() == 3, L"zoom.mute queues its default keys.press request", success);
     host.DrainHostActions();
     const HostActions::Counters zoomCounters = HostActions::CopyCounters();
-    Check(host.PendingHostActionCount() == 0 && zoomCounters.launches == 2 && zoomCounters.executed == 2,
-          L"the queued Zoom launches drain through system.launch without launching",
+    Check(host.PendingHostActionCount() == 0 && zoomCounters.launches == 2 && zoomCounters.executed == 3 && zoomCounters.injectedInputs == 4,
+          L"the queued Zoom launches and shortcut keystrokes drain without acting on automated hosts",
           success);
     host.SetDeviceAccessEnabled(true);
 }
@@ -7204,6 +7270,39 @@ void TestHeldInputTimer(bool& success) noexcept
     Check(HostActions::CopyCounters().heldReleases == 1 && HostActions::CopyCounters().injectedInputs == detached,
           L"the window's close makes the last release attempt, so shutdown finds nothing left to release",
           success);
+
+    // Timed key sequences: keys.press with wait:<ms> injects the first segment immediately, returns S_FALSE, and
+    // delivers the remaining segment asynchronously when kSequenceTimerId fires without blocking the UI thread.
+    const RedXeActionDescriptor* keyPress = findDescriptor("keys.press", "Ctrl+A,wait:25,Ctrl+B");
+    Check(keyPress != nullptr, L"keys.press sequence descriptor is available", success);
+    if (keyPress)
+    {
+        HostActions::SetHostWindow(window.get(), logHost.Interface());
+        HostActions::ResetCounters();
+        const HRESULT seqResult = HostActions::Execute(*keyPress, "Ctrl+A,wait:25,Ctrl+B", false, nullptr);
+        Check(seqResult == S_FALSE && InjectedSince(0, {KeyInput(VK_CONTROL, false), KeyInput('A', false), KeyInput('A', true), KeyInput(VK_CONTROL, true)}),
+              L"timed sequence injects first segment immediately and defers post-wait chords",
+              success);
+        bool seqTimerDelivered      = false;
+        const ULONGLONG seqDeadline = GetTickCount64() + 1000;
+        while (GetTickCount64() < seqDeadline && ! seqTimerDelivered)
+        {
+            (void)MsgWaitForMultipleObjectsEx(0, nullptr, 50, QS_TIMER, MWMO_INPUTAVAILABLE);
+            MSG message{};
+            while (PeekMessageW(&message, window.get(), WM_TIMER, WM_TIMER, PM_REMOVE))
+            {
+                if (message.wParam == HostActions::kSequenceTimerId)
+                {
+                    seqTimerDelivered = true;
+                    HostActions::OnSequenceTimer();
+                }
+            }
+        }
+        Check(seqTimerDelivered && InjectedSince(4, {KeyInput(VK_CONTROL, false), KeyInput('B', false), KeyInput('B', true), KeyInput(VK_CONTROL, true)}),
+              L"sequence timer delivers remaining chords after wait:<ms>",
+              success);
+        HostActions::SetHostWindow(nullptr, nullptr);
+    }
     Check(SUCCEEDED(logHost.FlushLog(10'000)), L"the held-input log drains", success);
     const std::string bytes = ReadTodayLog(root);
     Check(CountText(bytes, "\"event\":\"held-release-failed\"") == 1 && CountText(bytes, "\"event\":\"held-release-abandoned\"") == 2 &&
@@ -9167,6 +9266,7 @@ int wmain(int argumentCount, wchar_t** arguments)
     TestDockCanvasHitTesting(success);
     TestDashboardSlideOffsetRetry(success);
     TestTrayIconPolicy(success);
+    TestXeneonIsolation(success);
     TestTrayIconOwner(success);
     TestDockPresentation(success);
     TestDockPresentationRebuild(success);

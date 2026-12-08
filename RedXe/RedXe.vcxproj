@@ -128,6 +128,7 @@
     <ClInclude Include="TrayIcon.h" />
     <ClInclude Include="WheelNavigation.h" />
     <ClInclude Include="WidgetRaise.h" />
+    <ClInclude Include="XeneonIsolation.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="Application.cpp" />

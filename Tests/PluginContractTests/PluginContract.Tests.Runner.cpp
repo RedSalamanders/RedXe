@@ -2841,7 +2841,7 @@ struct HeapSnapshot final
     const RedXePluginMetadata* metadata = nullptr;
     uint32_t metadataCount              = 0;
     result                              = enumerate(&metadata, &metadataCount);
-    if (FAILED(result) || ! metadata || metadataCount != 10)
+    if (FAILED(result) || ! metadata || metadataCount != 15)
     {
         return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     }
@@ -2856,6 +2856,11 @@ struct HeapSnapshot final
         "builtin.gpu-processes",
         "builtin.power-meter",
         "builtin.thermal-meter",
+        "builtin.process-monitor",
+        "builtin.cpu-graph",
+        "builtin.memory-graph",
+        "builtin.cpu-power-graph",
+        "builtin.network-graph",
     };
     for (uint32_t index = 0; index < metadataCount; ++index)
     {
@@ -2871,9 +2876,12 @@ struct HeapSnapshot final
                 return HRESULT_FROM_WIN32(ERROR_DUP_NAME);
             }
         }
-        const bool expectEmpty = std::strcmp(metadata[index].id, "builtin.process-viewer") != 0 &&
-                                 std::strcmp(metadata[index].id, "builtin.network-meter") != 0 && std::strcmp(metadata[index].id, "builtin.gpu-processes") != 0;
-        result                 = ValidateSettingsContract(module.get(), metadata[index].id, expectEmpty);
+        const bool expectEmpty =
+            std::strcmp(metadata[index].id, "builtin.process-viewer") != 0 && std::strcmp(metadata[index].id, "builtin.network-meter") != 0 &&
+            std::strcmp(metadata[index].id, "builtin.gpu-processes") != 0 && std::strcmp(metadata[index].id, "builtin.process-monitor") != 0 &&
+            std::strcmp(metadata[index].id, "builtin.cpu-graph") != 0 && std::strcmp(metadata[index].id, "builtin.memory-graph") != 0 &&
+            std::strcmp(metadata[index].id, "builtin.cpu-power-graph") != 0 && std::strcmp(metadata[index].id, "builtin.network-graph") != 0;
+        result = ValidateSettingsContract(module.get(), metadata[index].id, expectEmpty);
         if (FAILED(result))
         {
             return result;

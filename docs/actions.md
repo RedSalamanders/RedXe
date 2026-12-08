@@ -58,6 +58,7 @@ On an auto-hiding [dock](usage.md#dock) that is collapsed, these actions bring t
 | `system.shutdown`, `system.restart` | `now`, or seconds `0`–`3600` | Shut down / restart, with the Windows countdown when delayed |
 | `system.shutdown.cancel` | none | Cancel a delayed shutdown |
 | `system.process.close` | `foreground`, `exe:<name.exe>`, `class:<class>`, or `title:<text>` | Ask that application to close (never kills it) |
+| `system.window.focus` | `foreground`, `exe:<name.exe>`, `class:<class>`, or `title:<text>` | Restore if minimized and bring that window to the foreground |
 | `system.power.plan` | `balanced`, `highPerformance`, `powerSaver`, or a plan GUID | Switch the active power plan |
 | `system.theme` | `light`, `dark`, or `toggle` | Switch Windows between light and dark |
 | `system.taskManager` | none | Open Task Manager |
@@ -66,9 +67,9 @@ On an auto-hiding [dock](usage.md#dock) that is collapsed, these actions bring t
 
 | `action` | `target` | Effect |
 | --- | --- | --- |
-| `keys.press` | one or more chords: `Ctrl+Shift+Esc`, `Win+D`, `Ctrl+K,Ctrl+S` | Press and release them in order |
+| `keys.press` | up to 16 comma-separated steps mixing chords (`Ctrl+Shift+Esc`, `Win+D`, `Ctrl+K`) and delays (`wait:<ms>`, `10`–`2000` ms, max `5000` ms total wait), optionally ending with `@<window>` | Focus `@<window>` when given, then press/release chords and wait in sequence |
 | `keys.down`, `keys.up` | one chord | Hold / release it (anything still held is released after 2 s, and its later `up` then does nothing). Not on a Logicon control: `keys.down` there shows a red `!` and does nothing ([why](#when-something-is-wrong)) |
-| `keys.type` | text | Type it |
+| `keys.type` | text, optionally ending with `@<window>` | Focus `@<window>` when given, then type the text |
 | `keys.media` | `play-pause`, `stop`, `next-track`, `previous-track`, `volume-up`, `volume-down`, `mute` | Send that media key |
 | `keys.lock` | `caps`, `num`, `scroll` | Toggle that lock key |
 | `keys.layout` | `en-US`, `fr-FR`, … or an 8-digit keyboard layout id | Switch the foreground window's keyboard layout |
@@ -105,13 +106,26 @@ A `@<monitor>` is `primary`, `secondary` (your second screen: the first monitor 
 
 ### `zoom.*` — the Zoom actions
 
-See [Zoom](plugins/zoom.md). These actions open the Zoom web app in the default browser; RedXe needs no `services`
-entry, Zoom Workplace installation, or Marketplace application registration.
+See [Zoom](plugins/zoom.md). These actions either open the Zoom web app in the default browser or send customizable
+focus/keystroke commands to an open Zoom meeting window (`@exe:Zoom.exe` by default, or any custom `@<window>` /
+sequence target such as `Alt+A@title:Zoom`); RedXe needs no `services` entry, Zoom Workplace installation, or
+Marketplace application registration.
 
 | `action` | `target` | Effect |
 | --- | --- | --- |
-| `zoom.open` | none | Open the Zoom web join page |
-| `zoom.join` | an HTTPS `zoom.us` or `*.zoom.us` meeting link: an invite (`/j/<meeting id>`) or a browser-join link (`/wc/<meeting id>/join`, `/wc/join/<meeting id>`) | Open that link in the browser, preserving its passcode |
+| `zoom.open` | none | Open the Zoom web join page (`https://app.zoom.us/wc`) |
+| `zoom.join` | an HTTPS `zoom.us` or `*.zoom.us` meeting link (`/j/<id>`, `/wc/<id>/join`, `/wc/join/<id>`) | Open that link in the browser, preserving its passcode |
+| `zoom.focus` | optional `foreground`, `exe:<name.exe>`, `class:<class>`, or `title:<text>` (default `exe:Zoom.exe`) | Bring the Zoom window to the foreground |
+| `zoom.mute` | optional `[<chord\|wait:ms>[,...]][@<window>]` (default `Alt+A@exe:Zoom.exe`) | Mute / unmute microphone in Zoom |
+| `zoom.video` | optional `[<chord\|wait:ms>[,...]][@<window>]` (default `Alt+V@exe:Zoom.exe`) | Start / stop camera in Zoom |
+| `zoom.share` | optional `[<chord\|wait:ms>[,...]][@<window>]` (default `Alt+S@exe:Zoom.exe`) | Start / stop screen share in Zoom |
+| `zoom.share.pause` | optional `[<chord\|wait:ms>[,...]][@<window>]` (default `Alt+T@exe:Zoom.exe`) | Pause / resume screen share in Zoom |
+| `zoom.record` | optional `[<chord\|wait:ms>[,...]][@<window>]` (default `Alt+R@exe:Zoom.exe`) | Start / stop local recording in Zoom |
+| `zoom.raiseHand` | optional `[<chord\|wait:ms>[,...]][@<window>]` (default `Alt+Y@exe:Zoom.exe`) | Raise / lower hand in Zoom |
+| `zoom.chat` | optional `[<chord\|wait:ms>[,...]][@<window>]` (default `Alt+H@exe:Zoom.exe`) | Toggle meeting chat in Zoom |
+| `zoom.participants` | optional `[<chord\|wait:ms>[,...]][@<window>]` (default `Alt+U@exe:Zoom.exe`) | Toggle participants panel in Zoom |
+| `zoom.view` | optional `[<chord\|wait:ms>[,...]][@<window>]` (default `Alt+F1@exe:Zoom.exe`) | Switch gallery / speaker view in Zoom |
+| `zoom.leave` | optional `[<chord\|wait:ms>[,...]][@<window>]` (default `Alt+Q@exe:Zoom.exe`) | Trigger Leave Meeting in Zoom |
 
 ## When something is wrong
 

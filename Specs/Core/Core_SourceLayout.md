@@ -28,12 +28,12 @@ Plugins/
   GdiOrbit/         Double-buffered GDI window-widget DLL
   MatrixRain/       Production low-resource Direct3D digital-rain DLL
   5H4D3R5/          Build-time HLSL shader and demo catalog (twelve Shadertoy ports, the RedXe cosmic orb, Hillaire's sky atmosphere): single, random, or fading slideshow; ShadersSettings.h is the shared catalog/settings model; LICENSES.md the notices
-  ProcessViewer/    System Data GPU viewers sharing one Direct3D DLL
+  ProcessViewer/    System Data GPU viewers and logarithmic telemetry traces sharing one Direct3D DLL (ViewerGpu + LogTraceGpu, ProcessMonitorModel/Widget, LogGraphWidget)
   Launcher/         GPU shortcut launcher with jumbo icons, glyph tiles, taskbar-pin fallback, and action bindings
   Weather/          GPU weather widget with host-owned network lane
   AVControl/        DxUi retained controls, isolated audio/camera helper, profiles and virtual-camera source
   Logicon/          Headless MX Creative Console keypad and dialpad service (HID++ and Raw Input over the device lane, key faces, the `logicon` action namespace) plus the Debug monitor tile and the Probe tool
-  Actions/Zoom/     zoom.action.dll: browser-only dedicated action DLL publishing `zoom.open` and `zoom.join` (no service or settings); no Zoom installation, SDK, OAuth, or Marketplace application registration
+  Actions/Zoom/     zoom.action.dll: no-SDK dedicated action DLL publishing browser links (`zoom.open`, `zoom.join`) plus keystroke-dispatched meeting controls (`zoom.focus` and hotkey actions, with no service or settings); no Zoom installation, SDK, OAuth, or Marketplace application registration
 RedXeLauncher/
   Main.cpp          Dependency-free shim behind the winget `redxe` alias. Resolves its final path and starts the package-root RedXe.exe
 Installer/
@@ -57,6 +57,7 @@ RedXe/
   Settings.*        Typed yyjson persistence, paths, recovery, stamps, and persist merge
   SettingsWatcher.* Event-blocked directory notification; posts to the UI thread only
   TrayIcon.*        Notification-area icon: hidden owner window, double-click edits the settings, Edit settings/Exit menu
+  XeneonIsolation.h Pure policy, monitor-rect collection, and nearest-edge point clamping for `isolateXeneonDisplay`
   FluentIcons.h     Segoe Fluent Icons glyphs and font selection for all host chrome
   app.manifest      Per-monitor-v2 DPI and Windows compatibility metadata
 Tests/

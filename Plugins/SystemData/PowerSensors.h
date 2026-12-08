@@ -16,10 +16,36 @@ constexpr size_t kRedXePowerNameCharacters   = 128;
 constexpr size_t kRedXeBatteryPathCharacters = 260;
 constexpr size_t kRedXeChemistryCharacters   = 8;
 
-constexpr uint64_t kRedXeThermalKindGpu     = 0;
-constexpr uint64_t kRedXeThermalKindStorage = 1;
-constexpr uint64_t kRedXeThermalKindBattery = 2;
-constexpr uint64_t kRedXeThermalKindAcpi    = 3;
+constexpr uint64_t kRedXeThermalKindGpu            = 0;
+constexpr uint64_t kRedXeThermalKindStorage        = 1;
+constexpr uint64_t kRedXeThermalKindBattery        = 2;
+constexpr uint64_t kRedXeThermalKindAcpi           = 3;
+constexpr uint64_t kRedXeCpuPowerSourceUnavailable = 0;
+constexpr uint64_t kRedXeCpuPowerSourceEmi         = 1;
+constexpr uint64_t kRedXeCpuPowerSourcePdh         = 2;
+constexpr size_t kRedXeMaximumEmiDevices           = 4;
+constexpr size_t kRedXeMaximumEmiChannels          = 64;
+constexpr size_t kRedXeEmiIoBufferBytes            = 8192;
+constexpr size_t kRedXeCpuPowerPdhBufferBytes      = 8192;
+
+enum class RedXeCpuPowerChannelRole : uint8_t
+{
+    Other   = 0,
+    Package = 1,
+    Core    = 2,
+    Total   = 3,
+};
+
+struct RedXeCpuPowerRow final
+{
+    double packageWatts   = 0.0;
+    double coreWatts      = 0.0;
+    uint64_t channelCount = 0;
+    uint64_t sourceKind   = kRedXeCpuPowerSourceUnavailable;
+    wchar_t sensorName[kRedXePowerNameCharacters]{};
+    bool hasPackageWatts = false;
+    bool hasCoreWatts    = false;
+};
 
 struct RedXePowerSummaryRow final
 {
@@ -98,6 +124,16 @@ struct RedXeBatteryCache final
     bool tagValid = false;
     bool used     = false;
 };
+
+struct RedXeEmiDevice final
+{
+    wil::unique_hfile handle;
+    uint16_t channelCount = 0;
+    std::array<bool, kRedXeMaximumEmiChannels> channelIsPackage{};
+    std::array<bool, kRedXeMaximumEmiChannels> channelIsCore{};
+    std::array<uint64_t, kRedXeMaximumEmiChannels> prevEnergy{};
+    std::array<uint64_t, kRedXeMaximumEmiChannels> prevTime{};
+};
 #pragma warning(pop)
 
 struct RedXePowerState final
@@ -117,9 +153,28 @@ struct RedXePowerState final
     uint32_t acpiThermalCount  = 0;
     bool acpiThermalsTruncated = false;
     uint32_t fanInterfaceCount = 0;
+
+    RedXeCpuPowerRow cpuPower{};
+    std::array<RedXeEmiDevice, kRedXeMaximumEmiDevices> emiDevices{};
+    uint32_t emiDeviceCount = 0;
+    OVERLAPPED emiOverlapped{};
+    std::array<std::byte, kRedXeEmiIoBufferBytes> emiIoBuffer{};
+    wchar_t emiSensorName[kRedXePowerNameCharacters]{};
+    bool emiHasPrev             = false;
+    bool emiPartialCoreSkipped  = false;
+    bool emiUnavailable         = false;
+    HANDLE cpuPowerPdhQuery     = nullptr;
+    HANDLE cpuPowerPdhCounter   = nullptr;
+    bool cpuPowerPdhReady       = false;
+    bool cpuPowerPdhUnavailable = false;
+    std::array<std::byte, kRedXeCpuPowerPdhBufferBytes> cpuPowerPdhBuffer{};
 };
 
+[[nodiscard]] RedXeCpuPowerChannelRole RedXeClassifyCpuPowerChannel(const wchar_t* channelName) noexcept;
+[[nodiscard]] bool RedXeComputeEmiWatts(
+    uint64_t previousEnergyPWh, uint64_t currentEnergyPWh, uint64_t previousTime100ns, uint64_t currentTime100ns, double& watts) noexcept;
 void RedXePowerSampleSummary(RedXePowerState& state) noexcept;
 void RedXePowerSampleBatteries(RedXePowerState& state) noexcept;
 void RedXePowerSampleAcpiThermals(RedXePowerState& state) noexcept;
 void RedXePowerSampleFanPresence(RedXePowerState& state) noexcept;
+void RedXePowerSampleCpuPower(RedXePowerState& state) noexcept;

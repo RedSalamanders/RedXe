@@ -19,8 +19,9 @@ inline constexpr uint32_t kRedXeSettingsVersionMajor = 5;
 // Minor 1 added the optional additive `services` root member (headless service plugins such as Logicon); minor 2
 // added the optional additive `dock` root member (the screen-edge bar); minor 3 added the optional additive `trayIcon`
 // root member (the notification-area icon), the `secondary` monitor selector, and `dock.animationMilliseconds`.
-// Minor 4 adds optional continuousFrameRate, default display pacing.
-inline constexpr uint32_t kRedXeSettingsVersionMinor = 4;
+// Minor 4 adds optional continuousFrameRate, default display pacing; minor 5 adds optional additive
+// `isolateXeneonDisplay` (keep the mouse cursor off the XENEON display while allowing touch input).
+inline constexpr uint32_t kRedXeSettingsVersionMinor = 5;
 // The minor a document needs for `dock` (PatchDockThickness, PatchFirstRunDock), for the `secondary` selector, and for
 // `dock.animationMilliseconds`.
 inline constexpr uint32_t kRedXeSettingsDockMinor             = 2;
@@ -42,9 +43,12 @@ inline constexpr uint32_t kRedXeDefaultBackgroundRgb = 0x000000;
 inline constexpr wchar_t kRedXeLogFileNamePrefix[] = L"RedXe-debug-";
 // The notification-area icon when the document omits trayIcon: hidden by Debug, shown by Release.
 inline constexpr bool kRedXeDefaultTrayIcon = false;
+// Isolate the XENEON display from physical mouse entry (WH_MOUSE_LL fence + AppBar + tool window) while allowing touch.
+inline constexpr bool kRedXeDefaultIsolateXeneonDisplay = false;
 #else
-inline constexpr wchar_t kRedXeLogFileNamePrefix[] = L"RedXe-";
-inline constexpr bool kRedXeDefaultTrayIcon        = true;
+inline constexpr wchar_t kRedXeLogFileNamePrefix[]      = L"RedXe-";
+inline constexpr bool kRedXeDefaultTrayIcon             = true;
+inline constexpr bool kRedXeDefaultIsolateXeneonDisplay = true;
 #endif
 
 [[nodiscard]] inline bool RedXeFormatLogFileName(wchar_t* buffer, size_t capacity, const SYSTEMTIME& utcDate) noexcept
@@ -326,7 +330,9 @@ struct AppSettings final
     uint32_t backgroundRgb    = kRedXeDefaultBackgroundRgb;
     DockSettings dock         = DefaultDockSettings();
     // The `trayIcon` root member (minor 3): the notification-area icon of an interactive run.
-    bool trayIcon                           = kRedXeDefaultTrayIcon;
+    bool trayIcon = kRedXeDefaultTrayIcon;
+    // The `isolateXeneonDisplay` root member (minor 5): fence physical mouse out of XENEON while preserving touch.
+    bool isolateXeneonDisplay               = kRedXeDefaultIsolateXeneonDisplay;
     ContinuousFrameRate continuousFrameRate = ContinuousFrameRate::Display;
     std::string sourceDocument;
     std::vector<PluginSettings> plugins;

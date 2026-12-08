@@ -1,10 +1,15 @@
 #define REDXE_PLUGIN_EXPORTS
+#include "LogGraphWidget.h"
+#include "LogTraceGpu.h"
 #include "PageIndicator.h"
 #include "PlugInterfaces/Data.h"
 #include "PlugInterfaces/FactoryImpl.h"
 #include "PlugInterfaces/Host.h"
 #include "PlugInterfaces/Widget.h"
+#include "ProcessMonitorModel.h"
+#include "ProcessMonitorWidget.h"
 #include "ProcessViewer.Tests.Contract.h"
+#include "ProcessViewerHistoryCache.h"
 #include "ViewerGpu.h"
 #include "WheelDetent.h"
 
@@ -17,8 +22,10 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <memory>
 #include <new>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 #pragma warning(push)
@@ -1154,6 +1161,8 @@ struct ViewerSample final
     bool charging         = false;
     bool batteryPresent   = false;
 };
+static_assert(std::is_trivially_copyable_v<ViewerSample>, "ViewerSample must remain trivially copyable for bounded history cache");
+static_assert(sizeof(ViewerSample) <= ProcessViewerCache::kClassicSampleMaxBytes, "ViewerSample exceeds classic cache slot cap");
 
 // Only interpolated state: labels, counters and history still update on every delivered snapshot. Keeping the
 // target separate from the start pose prevents a second dataset (or an identical observation) restarting an ease.
@@ -1296,13 +1305,18 @@ public:
                  uint32_t topN,
                  bool hideIdle,
                  ViewerPanelColor panelColor,
-                 IRedXeHost* host) noexcept
+                 IRedXeHost* host,
+                 uint64_t instanceHash,
+                 uint64_t configHash) noexcept
         : _providerOwner(std::move(providerOwner)),
           _kind(kind),
           _topN(topN),
           _hideIdle(hideIdle),
           _panelColor(panelColor),
-          _host(host)
+          _host(host),
+          _instanceHash(instanceHash),
+          _configHash(configHash),
+          _drawList(std::make_unique<ViewerDrawList>())
     {
         g_liveWidgetCount.fetch_add(1, std::memory_order_relaxed);
         if (kind == ViewerKind::ProcessViewer)
@@ -1330,6 +1344,12 @@ public:
         }
         _sinks[0].reset();
         _sinks[1].reset();
+        AcquireSRWLockExclusive(&_lock);
+        if (_hasSample)
+        {
+            SaveCacheLocked();
+        }
+        ReleaseSRWLockExclusive(&_lock);
         if (_gpuHeld.exchange(false, std::memory_order_acq_rel))
         {
             ViewerGpuRelease();
@@ -1339,6 +1359,25 @@ public:
 
     [[nodiscard]] HRESULT InitializeSubscriptions(IRedXeDataProvider& provider) noexcept
     {
+        AcquireSRWLockExclusive(&_lock);
+        uint32_t restoredPage = 0;
+        if (ProcessViewerCache::LoadClassicWidget(static_cast<uint32_t>(_kind),
+                                                  reinterpret_cast<uintptr_t>(_host),
+                                                  _instanceHash,
+                                                  _configHash,
+                                                  &_pendingSample,
+                                                  sizeof(_pendingSample),
+                                                  restoredPage))
+        {
+            _sample = _pendingSample;
+            SnapDisplayed();
+            _samplePending = true;
+            _snapNextFrame = true;
+            _hasSample     = true;
+            _overflowPage.store(restoredPage, std::memory_order_relaxed);
+            ++_sampleRevision;
+        }
+        ReleaseSRWLockExclusive(&_lock);
         const ViewerCatalogEntry& entry = Catalog(_kind);
         const char* dataSets[2]         = {entry.dataSet0, entry.dataSet1};
         const uint32_t intervals[2]     = {entry.interval0, entry.interval1};
@@ -1380,8 +1419,10 @@ public:
         if (SUCCEEDED(result))
         {
             _samplePending = true;
+            _hasSample     = true;
             _pendingPulse  = HighBandActive(_pendingSample);
             ++_sampleRevision;
+            SaveCacheLocked();
             g_sampleCount.fetch_add(1, std::memory_order_relaxed);
         }
         ReleaseSRWLockExclusive(&_lock);
@@ -1418,6 +1459,10 @@ public:
             _pulsePending = false;
             _pendingPulse = false;
             SnapDisplayed();
+            if (_hasSample)
+            {
+                SaveCacheLocked();
+            }
             ReleaseSRWLockExclusive(&_lock);
         }
         return S_OK;
@@ -1780,7 +1825,12 @@ public:
         const float pulse   = _pulse;
         ReleaseSRWLockExclusive(&_lock);
 
-        ViewerDrawList list;
+        if (! _drawList)
+        {
+            return E_OUTOFMEMORY;
+        }
+        ViewerDrawList& list = *_drawList;
+        list.Reset();
         HRESULT result = BuildScene(*resources, list, sample, static_cast<float>(frame.widthPixels), static_cast<float>(frame.heightPixels), frame.dpi, pulse);
         if (SUCCEEDED(result))
         {
@@ -4083,6 +4133,22 @@ private:
         return S_OK;
     }
 
+    void SaveCacheLocked() const noexcept
+    {
+        if (! _hasSample)
+        {
+            return;
+        }
+        const ViewerSample& active = _samplePending ? _pendingSample : _sample;
+        ProcessViewerCache::SaveClassicWidget(static_cast<uint32_t>(_kind),
+                                              reinterpret_cast<uintptr_t>(_host),
+                                              _instanceHash,
+                                              _configHash,
+                                              &active,
+                                              sizeof(active),
+                                              _overflowPage.load(std::memory_order_relaxed));
+    }
+
     wil::com_ptr_nothrow<IRedXeWidgetProvider> _providerOwner;
     wil::com_ptr_nothrow<IRedXeDataSink> _sinks[2];
     wil::com_ptr_nothrow<IRedXeDataSubscription> _subscriptions[2];
@@ -4091,7 +4157,10 @@ private:
     uint32_t _topN;
     bool _hideIdle;
     ViewerPanelColor _panelColor;
-    IRedXeHost* _host = nullptr;
+    IRedXeHost* _host      = nullptr;
+    uint64_t _instanceHash = 0;
+    uint64_t _configHash   = 0;
+    bool _hasSample        = false;
     std::atomic<bool> _visible{false};
     bool _raised = false;
     std::atomic<bool> _gpuHeld{false};
@@ -4135,6 +4204,7 @@ private:
     float _easeStartSeconds  = 0.0f;
     float _pulseStartSeconds = 0.0f;
     float _pulse             = 0.0f;
+    std::unique_ptr<ViewerDrawList> _drawList;
 };
 #pragma warning(pop)
 
@@ -4155,13 +4225,15 @@ public:
                    uint32_t topN,
                    bool hideIdle,
                    ViewerPanelColor panelColor,
-                   IRedXeHost* host) noexcept
+                   IRedXeHost* host,
+                   uint64_t configHash) noexcept
         : _dataProvider(std::move(dataProvider)),
           _kind(kind),
           _topN(topN),
           _hideIdle(hideIdle),
           _panelColor(panelColor),
-          _host(host)
+          _host(host),
+          _configHash(configHash)
     {
         const ViewerCatalogEntry& entry = Catalog(kind);
         _types[0]                       = RedXeWidgetTypeDescriptor{
@@ -4226,7 +4298,8 @@ public:
         {
             return result;
         }
-        auto* created = new (std::nothrow) ViewerWidget(std::move(providerOwner), _kind, _topN, _hideIdle, _panelColor, _host);
+        auto* created = new (std::nothrow)
+            ViewerWidget(std::move(providerOwner), _kind, _topN, _hideIdle, _panelColor, _host, ProcessViewerCache::HashString(instanceId), _configHash);
         if (! created)
         {
             return E_OUTOFMEMORY;
@@ -4247,7 +4320,8 @@ private:
     uint32_t _topN;
     bool _hideIdle;
     ViewerPanelColor _panelColor;
-    IRedXeHost* _host = nullptr;
+    IRedXeHost* _host    = nullptr;
+    uint64_t _configHash = 0;
     std::array<RedXeWidgetTypeDescriptor, 1> _types{};
 };
 #pragma warning(pop)
@@ -4289,7 +4363,14 @@ HRESULT CreateViewerProviderFor(ViewerKind kind, REFIID interfaceId, const RedXe
     {
         return configurationResult;
     }
-    auto* provider = new (std::nothrow) ViewerProvider(std::move(dataProvider), kind, topN, hideIdle, PanelColorFromOptions(options), host);
+    const struct
+    {
+        ViewerKind kind;
+        uint32_t topN;
+        bool hideIdle;
+    } configData{kind, topN, hideIdle};
+    const uint64_t configHash = ProcessViewerCache::HashBytes(&configData, sizeof(configData));
+    auto* provider = new (std::nothrow) ViewerProvider(std::move(dataProvider), kind, topN, hideIdle, PanelColorFromOptions(options), host, configHash);
     if (! provider)
     {
         return E_OUTOFMEMORY;
@@ -4374,6 +4455,41 @@ constexpr std::array kMetadata{
                         L"RedXe",
                         L"1.0.0",
                         RedXePluginCapabilityWidgetProvider},
+    RedXePluginMetadata{sizeof(RedXePluginMetadata),
+                        kProcessMonitorPluginId,
+                        kProcessMonitorPluginName,
+                        kProcessMonitorPluginDesc,
+                        L"RedXe",
+                        L"1.0.0",
+                        RedXePluginCapabilityWidgetProvider},
+    RedXePluginMetadata{sizeof(RedXePluginMetadata),
+                        kLogGraphCatalog[0].pluginId,
+                        kLogGraphCatalog[0].pluginName,
+                        kLogGraphCatalog[0].pluginDescription,
+                        L"RedXe",
+                        L"1.0.0",
+                        RedXePluginCapabilityWidgetProvider},
+    RedXePluginMetadata{sizeof(RedXePluginMetadata),
+                        kLogGraphCatalog[1].pluginId,
+                        kLogGraphCatalog[1].pluginName,
+                        kLogGraphCatalog[1].pluginDescription,
+                        L"RedXe",
+                        L"1.0.0",
+                        RedXePluginCapabilityWidgetProvider},
+    RedXePluginMetadata{sizeof(RedXePluginMetadata),
+                        kLogGraphCatalog[2].pluginId,
+                        kLogGraphCatalog[2].pluginName,
+                        kLogGraphCatalog[2].pluginDescription,
+                        L"RedXe",
+                        L"1.0.0",
+                        RedXePluginCapabilityWidgetProvider},
+    RedXePluginMetadata{sizeof(RedXePluginMetadata),
+                        kLogGraphCatalog[3].pluginId,
+                        kLogGraphCatalog[3].pluginName,
+                        kLogGraphCatalog[3].pluginDescription,
+                        L"RedXe",
+                        L"1.0.0",
+                        RedXePluginCapabilityWidgetProvider},
 };
 
 constexpr std::array kFactoryEntries{
@@ -4387,6 +4503,11 @@ constexpr std::array kFactoryEntries{
     RedXeFactoryEntry{&kMetadata[7], CreateViewerProvider<ViewerKind::GpuProcesses>},
     RedXeFactoryEntry{&kMetadata[8], CreateViewerProvider<ViewerKind::PowerMeter>},
     RedXeFactoryEntry{&kMetadata[9], CreateViewerProvider<ViewerKind::ThermalMeter>},
+    RedXeFactoryEntry{&kMetadata[10], CreateProcessMonitorProvider},
+    RedXeFactoryEntry{&kMetadata[11], CreateLogGraphProvider<LogGraphKind::CpuGraph>},
+    RedXeFactoryEntry{&kMetadata[12], CreateLogGraphProvider<LogGraphKind::MemoryGraph>},
+    RedXeFactoryEntry{&kMetadata[13], CreateLogGraphProvider<LogGraphKind::CpuPowerGraph>},
+    RedXeFactoryEntry{&kMetadata[14], CreateLogGraphProvider<LogGraphKind::NetworkGraph>},
 };
 
 constexpr std::array kSettingsEntries{
@@ -4400,6 +4521,11 @@ constexpr std::array kSettingsEntries{
     RedXeSettingsContractEntry{kCatalog[7].pluginId, &kTopN16Contract},
     RedXeSettingsContractEntry{kCatalog[8].pluginId, &kEmptyContract},
     RedXeSettingsContractEntry{kCatalog[9].pluginId, &kEmptyContract},
+    RedXeSettingsContractEntry{kProcessMonitorPluginId, &kProcessMonitorSettingsContract},
+    RedXeSettingsContractEntry{kLogGraphCatalog[0].pluginId, &kLogGraphSettingsContract},
+    RedXeSettingsContractEntry{kLogGraphCatalog[1].pluginId, &kLogGraphSettingsContract},
+    RedXeSettingsContractEntry{kLogGraphCatalog[2].pluginId, &kLogGraphSettingsContract},
+    RedXeSettingsContractEntry{kLogGraphCatalog[3].pluginId, &kLogGraphSettingsContract},
 };
 } // namespace
 
@@ -4416,6 +4542,11 @@ extern "C" HRESULT __stdcall RedXeEnumeratePlugins(const RedXePluginMetadata** m
 extern "C" HRESULT __stdcall RedXeGetPluginSettingsContract(const char* pluginId, const RedXePluginSettingsContract** contract) noexcept
 {
     return RedXeGetPluginSettingsContractFromEntries(kSettingsEntries.data(), static_cast<uint32_t>(kSettingsEntries.size()), pluginId, contract);
+}
+
+extern "C" void __stdcall RedXePluginShutdown() noexcept
+{
+    ProcessViewerCache::ResetAll();
 }
 
 extern "C" void __stdcall RedXeProcessViewerFailNextAtlasInitialization() noexcept
@@ -4460,5 +4591,324 @@ extern "C" HRESULT __stdcall RedXeProcessViewerGetTestDiagnostics(ProcessViewerT
     diagnostics->preparations                = g_preparationCount.load(std::memory_order_relaxed);
     diagnostics->livePreparationFonts        = ViewerGpuLivePreparationFonts();
     diagnostics->preparationFailures         = g_preparationFailureCount.load(std::memory_order_relaxed);
+    return S_OK;
+}
+
+extern "C" HRESULT __stdcall RedXeProcessViewerRunTelemetryUnitTests() noexcept
+{
+    // 1. LogTraceGpu continuous log-time X mapping & Fritsch-Carlson monotone Hermite spline
+    {
+        if (std::fabs(LogTraceTimeNormalizedX(0.0, 300.0) - 1.0f) > 1e-5f || std::fabs(LogTraceTimeNormalizedX(300.0, 300.0) - 0.0f) > 1e-5f)
+        {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+        const float firstSecSpan = 1.0f - LogTraceTimeNormalizedX(1.0, 300.0);
+        const float xRecent      = LogTraceTimeNormalizedX(2.0, 300.0);
+        const float xMid         = LogTraceTimeNormalizedX(15.0, 300.0);
+        const float xOld         = LogTraceTimeNormalizedX(150.0, 300.0);
+        if (firstSecSpan > 0.045f || ! (xRecent > xMid && xMid > xOld && xRecent > 0.85f && xOld < 0.25f))
+        {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+
+        // Step jump 0 -> 100 must remain strictly in [0, 100] with zero cubic overshoot
+        const float xs[4]{0.0f, 1.0f, 2.0f, 3.0f};
+        const float ys[4]{0.0f, 0.0f, 100.0f, 100.0f};
+        float tangents[4]{};
+        ComputeMonotoneCubicTangents(xs, ys, tangents, 4);
+        for (int seg = 0; seg < 3; ++seg)
+        {
+            for (int sub = 0; sub <= 10; ++sub)
+            {
+                const float px = xs[seg] + (xs[seg + 1] - xs[seg]) * (static_cast<float>(sub) / 10.0f);
+                const float py = EvaluateMonotoneHermite(xs[seg], ys[seg], tangents[seg], xs[seg + 1], ys[seg + 1], tangents[seg + 1], px);
+                if (! std::isfinite(py) || py < -1e-4f || py > 100.0001f)
+                {
+                    return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+                }
+            }
+        }
+    }
+
+    // 2. ProcessMonitorModel AppTree OS-barrier grouping, cold baseline, green/red fades, child trends, & expand toggle
+    {
+        auto model = std::make_unique<ProcessMonitorModel>();
+        if (! model)
+        {
+            return E_OUTOFMEMORY;
+        }
+        ProcessMonitorOptions opts{};
+        opts.groupingMode        = ProcessGroupingMode::AppTree;
+        opts.highlightDurationMs = 1000;
+        model->SetOptions(opts);
+
+        std::array<ProcessSampleInput, 5> snap1{
+            ProcessSampleInput{10, 4, 1024ULL * 1024ULL, 100, 1.0, L"explorer.exe", 12, true, true},
+            ProcessSampleInput{100, 10, 200ULL * 1024ULL * 1024ULL, 200, 12.0, L"Code.exe", 8, true, true},
+            ProcessSampleInput{101, 100, 300ULL * 1024ULL * 1024ULL, 210, 8.0, L"CodeHelper.exe", 14, true, true},
+            ProcessSampleInput{102, 101, 100ULL * 1024ULL * 1024ULL, 220, 5.0, L"rg.exe", 6, true, true},
+            ProcessSampleInput{0, 0, 8192ULL, 1, 70.0, L"System Idle Process", 19, true, true},
+        };
+        model->IngestSnapshot(snap1.data(), 5, 1000);
+        // Cold baseline: zero appear/exit animations, idle hidden, Code.exe regroups 100+101+102 under AppTree (barrier explorer.exe)
+        if (model->HasActiveAnimations() || model->GroupCount() != 2 || model->RowCount() != 2)
+        {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+        const ProcessDisplayRow& topRow = model->Rows()[0];
+        if (topRow.processId != 100 || topRow.childCount != 2 || ! topRow.expandable || std::fabs(topRow.cpuPercent - 25.0f) > 0.01f ||
+            topRow.workingSetBytes != 600ULL * 1024ULL * 1024ULL || topRow.appearAlpha != 0.0f)
+        {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+
+        // Toggle expand on Code.exe group -> reveals 2 child rows indented
+        const uint64_t codeGroupKey = topRow.groupKey;
+        if (! model->ToggleExpand(codeGroupKey) || model->RowCount() != 4 || model->Rows()[1].indentLevel != 1 || model->Rows()[2].indentLevel != 1)
+        {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+
+        // Snapshot 2 at t=2000: new child (103) spawns under Code.exe, plus brand-new app node (200), while explorer stays (actually explorer PID 10 vanishes
+        // -> red exit row)
+        std::array<ProcessSampleInput, 5> snap2{
+            ProcessSampleInput{100, 10, 200ULL * 1024ULL * 1024ULL, 200, 12.0, L"Code.exe", 8, true, true},
+            ProcessSampleInput{101, 100, 300ULL * 1024ULL * 1024ULL, 210, 8.0, L"CodeHelper.exe", 14, true, true},
+            ProcessSampleInput{102, 101, 100ULL * 1024ULL * 1024ULL, 220, 5.0, L"rg.exe", 6, true, true},
+            ProcessSampleInput{103, 100, 50ULL * 1024ULL * 1024ULL, 300, 4.0, L"tsserver.exe", 12, true, true},
+            ProcessSampleInput{200, 4, 80ULL * 1024ULL * 1024ULL, 400, 3.0, L"wt.exe", 6, true, true},
+        };
+        model->IngestSnapshot(snap2.data(), 5, 2000);
+        if (! model->HasActiveAnimations())
+        {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+        bool foundExitingRed  = false;
+        bool foundAppearGreen = false;
+        bool foundUpTrend     = false;
+        for (uint32_t i = 0; i < model->RowCount(); ++i)
+        {
+            const ProcessDisplayRow& r = model->Rows()[i];
+            if (r.processId == 10 && r.isExiting && r.exitAlpha > 0.9f)
+            {
+                foundExitingRed = true;
+            }
+            if (r.processId == 200 && r.appearAlpha > 0.9f)
+            {
+                foundAppearGreen = true;
+            }
+            if (r.processId == 100 && r.childCount == 3 && r.childTrend == 1 && r.childTrendAlpha > 0.9f)
+            {
+                foundUpTrend = true;
+            }
+        }
+        if (! foundExitingRed || ! foundAppearGreen || ! foundUpTrend)
+        {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+
+        // After 1050ms (> highlightDurationMs=1000), exit row is removed & all fades expire cleanly
+        if (model->Tick(3050) || model->HasActiveAnimations())
+        {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+        for (uint32_t i = 0; i < model->RowCount(); ++i)
+        {
+            if (model->Rows()[i].isExiting || model->Rows()[i].appearAlpha > 0.0f)
+            {
+                return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            }
+        }
+
+        // Snapshot 3: PID 200 disappears, child shrinks (down trend), ByName mode aggregates duplicate names
+        std::array<ProcessSampleInput, 3> snap3{
+            ProcessSampleInput{100, 10, 200ULL * 1024ULL * 1024ULL, 200, 12.0, L"Code.exe", 8, true, true},
+            ProcessSampleInput{301, 4, 60ULL * 1024ULL * 1024ULL, 500, 9.0, L"cl.exe", 6, true, true},
+            ProcessSampleInput{302, 4, 40ULL * 1024ULL * 1024ULL, 510, 7.0, L"cl.exe", 6, true, true},
+        };
+        model->IngestSnapshot(snap3.data(), 3, 4000);
+        bool foundDownTrend = false;
+        for (uint32_t i = 0; i < model->RowCount(); ++i)
+        {
+            if (model->Rows()[i].processId == 100 && model->Rows()[i].childCount == 0 && model->Rows()[i].childTrend == -1 &&
+                model->Rows()[i].childTrendAlpha > 0.9f)
+            {
+                foundDownTrend = true;
+            }
+        }
+        if (! foundDownTrend)
+        {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+
+        opts.groupingMode = ProcessGroupingMode::ByName;
+        model->SetOptions(opts);
+        model->IngestSnapshot(snap3.data(), 3, 5000);
+        bool foundClAggregate = false;
+        for (uint32_t i = 0; i < model->RowCount(); ++i)
+        {
+            if (std::wcscmp(model->Rows()[i].name.data(), L"cl.exe") == 0 && model->Rows()[i].childCount == 2 &&
+                std::fabs(model->Rows()[i].cpuPercent - 16.0f) < 0.01f)
+            {
+                foundClAggregate = true;
+            }
+        }
+        if (! foundClAggregate)
+        {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+    }
+
+    // 3. Base-10 logarithmic time grid ticks & knot-anchored non-dancing spline evaluation
+    {
+        std::array<double, 64> ages{};
+        std::array<bool, 64> major{};
+        const uint32_t tickCount = BuildLogTimeGridTicks(300.0, ages.data(), major.data(), static_cast<uint32_t>(ages.size()));
+        if (tickCount != 20U || std::fabs(ages[0] - 1.0) > 1e-6 || ! major[0] || std::fabs(ages[1] - 2.0) > 1e-6 || major[1] ||
+            std::fabs(ages[9] - 10.0) > 1e-6 || ! major[9] || std::fabs(ages[18] - 100.0) > 1e-6 || ! major[18] || std::fabs(ages[19] - 200.0) > 1e-6 ||
+            major[19])
+        {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+
+        // Advancing timestamps shift rawX smoothly left along the log curve while every peak knot keeps its exact Y.
+        constexpr uint32_t kPts = 20;
+        std::array<float, kPts> vals{};
+        for (uint32_t i = 0; i < kPts; ++i)
+        {
+            vals[i] = (i == 8U) ? 12.0f : 150.0f;
+        }
+        const float plotX         = 10.0f;
+        const float plotW         = 800.0f;
+        const float expectedPeakY = 12.0f;
+        for (uint32_t shiftStep = 0; shiftStep < 5; ++shiftStep)
+        {
+            const double dt = static_cast<double>(shiftStep) * 0.25;
+            std::array<float, kPts> rawX{};
+            std::array<float, kPts> tangents{};
+            std::array<float, 128> evalX{};
+            std::array<float, 128> evalY{};
+            for (uint32_t i = 0; i < kPts; ++i)
+            {
+                const double age = static_cast<double>(kPts - 1U - i) * 1.0 + dt;
+                rawX[i]          = plotX + LogTraceTimeNormalizedX(age, 300.0) * plotW;
+            }
+            const uint32_t n = EvaluateStableLogSpline(
+                rawX.data(), vals.data(), kPts, 4.0f, 200.0f, tangents.data(), evalX.data(), evalY.data(), static_cast<uint32_t>(evalX.size()));
+            if (n < kPts)
+            {
+                return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            }
+            bool matchedPeak = false;
+            for (uint32_t e = 0; e < n; ++e)
+            {
+                if (std::fabs(evalY[e] - expectedPeakY) < 1e-4f)
+                {
+                    matchedPeak = true;
+                    break;
+                }
+            }
+            if (! matchedPeak)
+            {
+                return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            }
+        }
+
+        auto drawList = std::make_unique<TraceDrawList>();
+        if (! drawList)
+        {
+            return E_OUTOFMEMORY;
+        }
+        drawList->AddLevelPointer(100.0f, 50.0f, 10.0f, 6.0f, 0.22f, 0.82f, 0.64f, 0.98f);
+        if (drawList->Count() != 12U || drawList->Data()[0].mode != 2.0f || std::fabs(drawList->Data()[0].x - 100.0f) > 1e-4f)
+        {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+    }
+
+    // 4. ProcessMonitorModel viewport culling for off-view appear/disappear + metric-sorted exiting rows
+    {
+        auto model = std::make_unique<ProcessMonitorModel>();
+        if (! model)
+        {
+            return E_OUTOFMEMORY;
+        }
+        ProcessMonitorOptions opts{};
+        opts.groupingMode        = ProcessGroupingMode::Flat;
+        opts.highlightDurationMs = 1000;
+        model->SetOptions(opts);
+        model->SetViewportWindow(0, 2);
+
+        std::array<ProcessSampleInput, 4> snap1{
+            ProcessSampleInput{101, 4, 400ULL * 1024ULL * 1024ULL, 100, 40.0, L"Top1.exe", 8, true, true},
+            ProcessSampleInput{102, 4, 300ULL * 1024ULL * 1024ULL, 101, 15.0, L"Top2.exe", 8, true, true},
+            ProcessSampleInput{103, 4, 200ULL * 1024ULL * 1024ULL, 102, 5.0, L"Top3.exe", 8, true, true},
+            ProcessSampleInput{104, 4, 10ULL * 1024ULL * 1024ULL, 103, 0.0, L"sleep.exe", 9, true, true},
+        };
+        model->IngestSnapshot(snap1.data(), 4, 1000);
+        if (model->HasActiveAnimations() || model->RowCount() != 4)
+        {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+
+        // Replace off-view sleep.exe (0% CPU at rank 4) with another off-view process -> zero appear/exit animations
+        std::array<ProcessSampleInput, 4> snap2 = snap1;
+        snap2[3]                                = ProcessSampleInput{105, 4, 8ULL * 1024ULL * 1024ULL, 104, 0.0, L"idle_child.exe", 14, true, true};
+        model->IngestSnapshot(snap2.data(), 4, 2000);
+        if (model->HasActiveAnimations())
+        {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+        for (uint32_t i = 0; i < model->RowCount(); ++i)
+        {
+            if (model->Rows()[i].isExiting || model->Rows()[i].appearAlpha > 0.0f)
+            {
+                return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            }
+        }
+
+        // Remove in-view rank-2 process Top2.exe (15% CPU) -> red exiting row appears at rank 2 (after 40% Top1.exe, NOT row 1!)
+        std::array<ProcessSampleInput, 3> snap3{snap2[0], snap2[2], snap2[3]};
+        model->IngestSnapshot(snap3.data(), 3, 3000);
+        if (! model->HasActiveAnimations() || model->RowCount() < 2 || model->Rows()[0].processId != 101 || model->Rows()[0].isExiting ||
+            model->Rows()[1].processId != 102 || ! model->Rows()[1].isExiting)
+        {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+    }
+
+    // 5. Module-level capped history cache round-trip, byte budget, & shutdown cleanup
+    {
+        ProcessViewerCache::ResetAll();
+        const ProcessViewerCache::HistoryCacheMetrics baseline = ProcessViewerCache::QueryMetrics();
+        if (baseline.totalBytes == 0 || baseline.totalBytes > ProcessViewerCache::kTotalCacheCapBytes || baseline.populatedSlots != 0)
+        {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+
+        auto logSnap = std::make_unique<ProcessViewerCache::CachedLogGraphSnapshot>();
+        if (! logSnap)
+        {
+            return E_OUTOFMEMORY;
+        }
+        logSnap->count        = 1;
+        logSnap->primaryCurr  = 42.5;
+        logSnap->primaryValid = true;
+        logSnap->ring[0]      = ProcessViewerCache::CachedTracePoint{12345LL, 42.5f, 12.0f, 0.0f, ProcessViewerCache::CachedTracePoint::kPrimaryValid};
+        ProcessViewerCache::SaveLogGraph(LogGraphKind::CpuGraph, 0x1234ULL, 0xABCDULL, *logSnap);
+
+        auto loadedLog = std::make_unique<ProcessViewerCache::CachedLogGraphSnapshot>();
+        if (! loadedLog || ! ProcessViewerCache::LoadLogGraph(LogGraphKind::CpuGraph, 0x1234ULL, 0xABCDULL, *loadedLog) || loadedLog->count != 1 ||
+            std::fabs(loadedLog->primaryCurr - 42.5) > 1e-6 || ProcessViewerCache::QueryMetrics().populatedSlots != 1)
+        {
+            ProcessViewerCache::ResetAll();
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+        ProcessViewerCache::ResetAll();
+        if (ProcessViewerCache::QueryMetrics().populatedSlots != 0)
+        {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+    }
     return S_OK;
 }

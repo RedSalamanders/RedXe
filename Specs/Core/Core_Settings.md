@@ -52,7 +52,9 @@ schema files beside the selected document remain under the caller's control. The
 the user's settings directory. It MUST NOT create or write the diagnostic `Logs` directory.
 
 Both shipped templates MUST include a representative low-resource startup composition, a denser gallery,
-and a `System` page that places one instance of every Process Viewer family widget. Template coverage is determined
+a `System` page that places one instance of every Process Viewer system widget, and a `Telemetry` page immediately after
+`System` that places the Process Monitor alongside the CPU, Memory, CPU Power, and Network logarithmic graph widgets
+(5 Release pages, 6 Debug pages). Template coverage is determined
 by the host-owned compile-time catalog in `RedXe/BundledPlugins.h`:
 
 - Ordinary settings-visible widgets MUST have an effective instance in both templates; an unused declaration does not count.
@@ -100,12 +102,13 @@ The root members are:
 | `services` | No | Headless service plugins the host starts at launch, keyed by authored names (minor 1). |
 | `dock` | No | Screen-edge dock: RedXe as a bar on one edge of one monitor (minor 2). Omitted or `edge: none` keeps the standard window. |
 | `trayIcon` | No | Boolean (minor 3): the notification-area icon of an interactive run. Omitted is `true` in Release and `false` in Debug. |
+| `isolateXeneonDisplay` | No | Boolean (minor 5): restyle the active XENEON dashboard as a borderless topmost tool window (`WS_EX_TOOLWINDOW \| WS_EX_TOPMOST`) out of the taskbar and `Alt+Tab` switcher while keeping native touch working (no global `WH_MOUSE_LL` hook or full-monitor Shell AppBar). Omitted is `true` in Release and `false` in Debug. Applies live without rebuilding widgets. |
 | `pages` | Yes | One through sixteen ordered pages. |
 
 Version 5 begins at major 5, minor 0. Minor 1 adds the optional additive `services` member, minor 2 the optional
 additive `dock` member, and minor 3 the optional additive `trayIcon` member, the `secondary` monitor selector, and
-`dock.animationMilliseconds`. Minor 4 adds the optional additive `continuousFrameRate` member; this build reads and
-writes minor 4 and accepts minor 0 through 3 documents unchanged. A
+`dock.animationMilliseconds`. Minor 4 adds optional `continuousFrameRate`, and minor 5 adds optional additive
+`isolateXeneonDisplay`; this build reads and writes minor 5 and accepts minor 0 through 4 documents unchanged. A
 new selector value is not an additive member: a build older than minor 3 rejects a document whose `dock.monitor` is
 `secondary`. This build reads major 5 only. Missing, malformed, or different-major versions (including 4) are errors
 (`ERROR_INVALID_DATA`) with a diagnostic on `$.version.major`. RedXe MUST NOT convert a version 4 layout tree. A newer
@@ -131,7 +134,7 @@ file to an `.invalid-<timestamp>.json` backup and install its own template.
 User documents MUST NOT use `layout`, `areas`, `arrangeAlong`, `sizeRatio`, nested `settings`, or `override` as host layout
 or plugin configuration keys. Those keys reject the candidate with a diagnostic on the authored JSON path.
 
-An unusable `wrapPages`, `logRetentionDays`, root `backgroundColor`, `trayIcon` or `continuousFrameRate` takes its
+An unusable `wrapPages`, `logRetentionDays`, root `backgroundColor`, `trayIcon`, `isolateXeneonDisplay` or `continuousFrameRate` takes its
 documented default. Other valid preferences and the authored layout still apply. The authoring schema reports the
 expected values, while runtime fallback keeps the original bytes during a load. Structural checks for version,
 required page/layout shape, duplicate members and closed plugin models remain required.
@@ -305,6 +308,16 @@ Defaults are respectively `420`, `#FF3B43`, `#FFFFFF`, and `#D8D8D8`. Duration i
 colors are exact `#RRGGBB` strings with case-insensitive hexadecimal digits. The host merges omitted members from
 these defaults before static validation and provider creation. Unknown members (including `backgroundColor`),
 non-integer or out-of-range duration, and malformed colors reject the complete candidate.
+
+Process Monitor settings are `{ "groupingMode": <string>, "hideIdle": <boolean>, "highlightDurationMs": <integer>, "sortBy": <string>, "columnMode": <string> }`.
+`groupingMode` is `appTree`, `strictTree`, `flat`, or `byName` (default `appTree`); `hideIdle` defaults to `true`;
+`highlightDurationMs` ranges from 300 through 5000 (default 1400); `sortBy` is `cpu` or `memory` (default `cpu`);
+`columnMode` is `auto`, `1`, or `2` (default `auto`; switches to 2 columns at width >= 560 DIP). Note the key is named
+`columnMode` rather than `columns` because layout validation reserves `columns` for page layout splitting.
+
+The four Telemetry graph widgets (`builtin.cpu-graph`, `builtin.memory-graph`, `builtin.cpu-power-graph`, and
+`builtin.network-graph`) share `{ "timeWindowSeconds": <integer>, "yScale": <string> }`.
+`timeWindowSeconds` ranges from 60 through 1800 (default 300); `yScale` is `auto`, `linear`, or `log` (default `auto`).
 
 Matrix Rain settings are the closed object `seed`, `glyphHeightDips`, `densityPercent`, `speedPercent`,
 `trailLengthGlyphs`, `mutationPerSecond`, `headColor`, `trailColor`, and `glowPercent`; the rain falls over the
@@ -602,6 +615,8 @@ RedXe MUST validate settings before plugin-provider or Direct3D initialization.
   with the diagnostic on `$.trayIcon`. The member changes no other typed setting, and a toggle is a runtime change
   (`RuntimeSettingsEqual`) that keeps the active page (`ActiveDashboardRuntimeEquals`); both templates author it
   (`false` in Debug, `true` in Release); and the schema declares it a boolean without a default.
+- Tests prove the same omission, fallback, duplicate-diagnostic (`$.isolateXeneonDisplay`), template, schema, and
+  live-toggle rules for `isolateXeneonDisplay` (minor 5).
 - Tests prove `RuntimeSettingsEqual` member by member: a candidate that differs from the running settings in any one
   root member alone is a runtime change, and one that differs only in the retained source or the retired `services`
   entries is not.

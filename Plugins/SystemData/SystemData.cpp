@@ -47,6 +47,7 @@ constexpr char kGpuAdapterDataSetId[]               = "gpu.adapter";
 constexpr char kGpuEngineDataSetId[]                = "gpu.engine";
 constexpr char kGpuProcessDataSetId[]               = "gpu.process";
 constexpr char kPowerSummaryDataSetId[]             = "power.summary";
+constexpr char kCpuPowerDataSetId[]                 = "cpu.power";
 constexpr char kBatteryListDataSetId[]              = "battery.list";
 constexpr char kThermalSensorDataSetId[]            = "thermal.sensor";
 constexpr char kFanSensorDataSetId[]                = "fan.sensor";
@@ -83,6 +84,7 @@ constexpr uint32_t kGpuAdapterColumnCount           = 22;
 constexpr uint32_t kGpuEngineColumnCount            = 9;
 constexpr uint32_t kGpuProcessColumnCount           = 6;
 constexpr uint32_t kPowerSummaryColumnCount         = 13;
+constexpr uint32_t kCpuPowerColumnCount             = 5;
 constexpr uint32_t kBatteryColumnCount              = 13;
 constexpr uint32_t kThermalColumnCount              = 6;
 constexpr uint32_t kFanColumnCount                  = 6;
@@ -416,6 +418,15 @@ constexpr std::array kPowerSummaryColumns{
 };
 static_assert(kPowerSummaryColumns.size() == kPowerSummaryColumnCount);
 
+constexpr std::array kCpuPowerColumns{
+    RedXeDataColumnDescriptor{sizeof(RedXeDataColumnDescriptor), "packageWatts", L"CPU package power", L"watts", RedXeDataValueTypeFloat64},
+    RedXeDataColumnDescriptor{sizeof(RedXeDataColumnDescriptor), "coreWatts", L"CPU cores power", L"watts", RedXeDataValueTypeFloat64},
+    RedXeDataColumnDescriptor{sizeof(RedXeDataColumnDescriptor), "channelCount", L"Energy channels", nullptr, RedXeDataValueTypeUInt64},
+    RedXeDataColumnDescriptor{sizeof(RedXeDataColumnDescriptor), "sourceKind", L"Telemetry source", nullptr, RedXeDataValueTypeUInt64},
+    RedXeDataColumnDescriptor{sizeof(RedXeDataColumnDescriptor), "sensorName", L"Sensor", nullptr, RedXeDataValueTypeUtf16},
+};
+static_assert(kCpuPowerColumns.size() == kCpuPowerColumnCount);
+
 constexpr std::array kBatteryColumns{
     RedXeDataColumnDescriptor{sizeof(RedXeDataColumnDescriptor), "deviceId", L"Device", nullptr, RedXeDataValueTypeUtf16},
     RedXeDataColumnDescriptor{sizeof(RedXeDataColumnDescriptor), "deviceName", L"Name", nullptr, RedXeDataValueTypeUtf16},
@@ -693,6 +704,17 @@ constexpr std::array kDataSets{
     },
     RedXeDataSetDescriptor{
         sizeof(RedXeDataSetDescriptor),
+        kCpuPowerDataSetId,
+        L"CPU power",
+        L"CPU package and core energy counter wattage via Windows Energy Meter Interface (EMI) or PDH Energy Meter.",
+        kCpuPowerColumns.data(),
+        kCpuPowerColumnCount,
+        1,
+        kCheapIntervalMilliseconds,
+        RedXeDataSetFlagTable,
+    },
+    RedXeDataSetDescriptor{
+        sizeof(RedXeDataSetDescriptor),
         kBatteryListDataSetId,
         L"Batteries",
         L"Present battery devices from SetupAPI. Serial numbers are not published. Empty on AC-only desktops.",
@@ -798,6 +820,7 @@ constexpr std::array kDatasetBackends{
     DatasetBackendInfo{L"gpu.engine", kBackendWin32, L"d3dkmt-node", L"1"},
     DatasetBackendInfo{L"gpu.process", kBackendCounter, L"pdh-gpu-engine", L"1"},
     DatasetBackendInfo{L"power.summary", kBackendWin32, L"system-power-status", L"1"},
+    DatasetBackendInfo{L"cpu.power", kBackendWin32, L"emi-pdh-energy", L"1"},
     DatasetBackendInfo{L"battery.list", kBackendWin32, L"ioctl-battery", L"1"},
     DatasetBackendInfo{L"thermal.sensor", kBackendWin32, L"gpu-storage-battery-acpi", L"1"},
     DatasetBackendInfo{L"fan.sensor", kBackendWin32, L"d3dkmt-gpu-fan", L"1"},
@@ -1068,6 +1091,7 @@ enum class SourceFamily : uint32_t
     GpuEngine,
     GpuProcess,
     PowerSummary,
+    CpuPower,
     Battery,
     Thermal,
     Fan,
@@ -1209,6 +1233,11 @@ struct SourcePowerSummaryStorage final
     std::array<RedXeDataValue, kPowerSummaryColumnCount> _powerSummaryValues{};
     RedXeDataRow _powerSummaryRow{};
 };
+struct SourceCpuPowerStorage final
+{
+    std::array<RedXeDataValue, kCpuPowerColumnCount> _cpuPowerValues{};
+    RedXeDataRow _cpuPowerRow{};
+};
 struct SourceBatteryStorage final
 {
     std::array<RedXeDataValue, kRedXeMaximumBatteries * kBatteryColumnCount> _batteryValues{};
@@ -1275,6 +1304,7 @@ struct SourceStorageLayout final
     SourceStorageBlock<SourceGpuEngineStorage> GpuEngine;
     SourceStorageBlock<SourceGpuProcessStorage> GpuProcess;
     SourceStorageBlock<SourcePowerSummaryStorage> PowerSummary;
+    SourceStorageBlock<SourceCpuPowerStorage> CpuPower;
     SourceStorageBlock<SourceBatteryStorage> Battery;
     SourceStorageBlock<SourceThermalStorage> Thermal;
     SourceStorageBlock<SourceFanStorage> Fan;
@@ -1379,6 +1409,10 @@ template <> struct SourceStorageType<SourceFamily::PowerSummary>
 {
     using Type = SourcePowerSummaryStorage;
 };
+template <> struct SourceStorageType<SourceFamily::CpuPower>
+{
+    using Type = SourceCpuPowerStorage;
+};
 template <> struct SourceStorageType<SourceFamily::Battery>
 {
     using Type = SourceBatteryStorage;
@@ -1449,6 +1483,7 @@ constexpr std::array kSourceSlots{
     MakeSourceSlot<SourceGpuEngineStorage>(offsetof(SourceStorageLayout, GpuEngine)),
     MakeSourceSlot<SourceGpuProcessStorage>(offsetof(SourceStorageLayout, GpuProcess)),
     MakeSourceSlot<SourcePowerSummaryStorage>(offsetof(SourceStorageLayout, PowerSummary)),
+    MakeSourceSlot<SourceCpuPowerStorage>(offsetof(SourceStorageLayout, CpuPower)),
     MakeSourceSlot<SourceBatteryStorage>(offsetof(SourceStorageLayout, Battery)),
     MakeSourceSlot<SourceThermalStorage>(offsetof(SourceStorageLayout, Thermal)),
     MakeSourceSlot<SourceFanStorage>(offsetof(SourceStorageLayout, Fan)),
@@ -1484,6 +1519,7 @@ constexpr std::array kSourceRequirements{
     SourceStorageRequirement{kGpuEngineDataSetId, SourceFamilyBit(SourceFamily::Gpu) | SourceFamilyBit(SourceFamily::GpuEngine)},
     SourceStorageRequirement{kGpuProcessDataSetId, SourceFamilyBit(SourceFamily::Gpu) | SourceFamilyBit(SourceFamily::GpuProcess)},
     SourceStorageRequirement{kPowerSummaryDataSetId, SourceFamilyBit(SourceFamily::Power) | SourceFamilyBit(SourceFamily::PowerSummary)},
+    SourceStorageRequirement{kCpuPowerDataSetId, SourceFamilyBit(SourceFamily::Power) | SourceFamilyBit(SourceFamily::CpuPower)},
     SourceStorageRequirement{kBatteryListDataSetId, SourceFamilyBit(SourceFamily::Power) | SourceFamilyBit(SourceFamily::Battery)},
     SourceStorageRequirement{kThermalSensorDataSetId,
                              SourceFamilyBit(SourceFamily::Power) | SourceFamilyBit(SourceFamily::Net) | SourceFamilyBit(SourceFamily::Gpu) |
@@ -2008,6 +2044,7 @@ private:
         _disksReady                = false;
         _diskTempsReady            = false;
         _powerReady                = false;
+        _cpuPowerReady             = false;
         _batteriesReady            = false;
         _acpiReady                 = false;
         _fanPresenceReady          = false;
@@ -2020,6 +2057,7 @@ private:
         bool needDisks             = false;
         bool needDiskTemps         = false;
         bool needPower             = false;
+        bool needCpuPower          = false;
         bool needBatteries         = false;
         bool needAcpi              = false;
         bool needFanPresence       = false;
@@ -2067,6 +2105,10 @@ private:
             if (RedXeAsciiEqualsIgnoreCase(id, kPowerSummaryDataSetId))
             {
                 needPower = true;
+            }
+            if (RedXeAsciiEqualsIgnoreCase(id, kCpuPowerDataSetId))
+            {
+                needCpuPower = true;
             }
             if (RedXeAsciiEqualsIgnoreCase(id, kBatteryListDataSetId))
             {
@@ -2125,6 +2167,11 @@ private:
         {
             RedXePowerSampleSummary(Storage<SourceFamily::Power>()._power);
             _powerReady = true;
+        }
+        if (needCpuPower)
+        {
+            RedXePowerSampleCpuPower(Storage<SourceFamily::Power>()._power);
+            _cpuPowerReady = true;
         }
         if (needBatteries)
         {
@@ -2205,6 +2252,10 @@ private:
         if (RedXeAsciiEqualsIgnoreCase(dataSetId, kPowerSummaryDataSetId))
         {
             return CollectPowerSummary(timestamp, sequence, output);
+        }
+        if (RedXeAsciiEqualsIgnoreCase(dataSetId, kCpuPowerDataSetId))
+        {
+            return CollectCpuPower(timestamp, sequence, output);
         }
         if (RedXeAsciiEqualsIgnoreCase(dataSetId, kBatteryListDataSetId))
         {
@@ -3135,6 +3186,39 @@ private:
             kPowerSummaryColumnCount,
         };
         *output = &_powerSummarySnapshot;
+        return S_OK;
+    }
+
+    [[nodiscard]] HRESULT CollectCpuPower(uint64_t timestamp, uint64_t sequence, const RedXeDataSnapshot** output) noexcept
+    {
+        if (! _cpuPowerReady)
+        {
+            RedXePowerSampleCpuPower(Storage<SourceFamily::Power>()._power);
+            _cpuPowerReady = true;
+        }
+        const RedXeCpuPowerRow& row = Storage<SourceFamily::Power>()._power.cpuPower;
+        Storage<SourceFamily::CpuPower>()._cpuPowerValues[0] =
+            Float64Value(row.packageWatts, row.hasPackageWatts ? RedXeDataQualityGood : RedXeDataQualityUnavailable);
+        Storage<SourceFamily::CpuPower>()._cpuPowerValues[1] =
+            Float64Value(row.coreWatts, row.hasCoreWatts ? RedXeDataQualityGood : RedXeDataQualityUnavailable);
+        Storage<SourceFamily::CpuPower>()._cpuPowerValues[2] =
+            UInt64Value(row.channelCount, row.channelCount > 0 ? RedXeDataQualityGood : RedXeDataQualityUnavailable);
+        Storage<SourceFamily::CpuPower>()._cpuPowerValues[3] = UInt64Value(row.sourceKind, RedXeDataQualityGood);
+        Storage<SourceFamily::CpuPower>()._cpuPowerValues[4] =
+            Utf16Value(row.sensorName, Utf16Length(row.sensorName), row.sensorName[0] != L'\0' ? RedXeDataQualityGood : RedXeDataQualityUnavailable);
+        Storage<SourceFamily::CpuPower>()._cpuPowerRow =
+            RedXeDataRow{sizeof(RedXeDataRow), Storage<SourceFamily::CpuPower>()._cpuPowerValues.data(), kCpuPowerColumnCount};
+        _cpuPowerSnapshot = RedXeDataSnapshot{
+            sizeof(RedXeDataSnapshot),
+            RedXeDataSnapshotFlagNone,
+            kCpuPowerDataSetId,
+            sequence,
+            timestamp,
+            &Storage<SourceFamily::CpuPower>()._cpuPowerRow,
+            1,
+            kCpuPowerColumnCount,
+        };
+        *output = &_cpuPowerSnapshot;
         return S_OK;
     }
 
@@ -4186,6 +4270,7 @@ private:
     bool _disksReady                    = false;
     bool _diskTempsReady                = false;
     bool _powerReady                    = false;
+    bool _cpuPowerReady                 = false;
     bool _batteriesReady                = false;
     bool _acpiReady                     = false;
     bool _fanPresenceReady              = false;
@@ -4241,6 +4326,7 @@ private:
     RedXeDataSnapshot _gpuEngineSnapshot{};
     RedXeDataSnapshot _gpuProcessSnapshot{};
     RedXeDataSnapshot _powerSummarySnapshot{};
+    RedXeDataSnapshot _cpuPowerSnapshot{};
     RedXeDataSnapshot _batterySnapshot{};
     RedXeDataSnapshot _thermalSnapshot{};
     RedXeDataSnapshot _fanSnapshot{};
@@ -4327,4 +4413,17 @@ extern "C" __declspec(dllexport) BOOL WINAPI RedXeSystemDataTestDecodeWalk(const
     if (! buffer || ! sample)
         return FALSE;
     return RedXeNativeDecodeWalk({static_cast<const std::byte*>(buffer), bytes}, bytes, *sample) ? TRUE : FALSE;
+}
+
+extern "C" __declspec(dllexport) BOOL WINAPI RedXeSystemDataTestComputeEmiWatts(
+    uint64_t previousEnergyPWh, uint64_t currentEnergyPWh, uint64_t previousTime100ns, uint64_t currentTime100ns, double* watts) noexcept
+{
+    if (! watts)
+        return FALSE;
+    return RedXeComputeEmiWatts(previousEnergyPWh, currentEnergyPWh, previousTime100ns, currentTime100ns, *watts) ? TRUE : FALSE;
+}
+
+extern "C" __declspec(dllexport) uint32_t WINAPI RedXeSystemDataTestClassifyCpuPowerChannel(const wchar_t* channelName) noexcept
+{
+    return static_cast<uint32_t>(RedXeClassifyCpuPowerChannel(channelName));
 }

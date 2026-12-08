@@ -70,3 +70,4 @@ plan instead.
 - [Weather layout and location corrections](WeatherLayoutAndLocation_2026-09-05.md)
 - [Weather location fallbacks](WeatherLocationFallbacks_2026-09-05.md)
 - [Done: raised widget overlay](WidgetRaiseOverlay_2026-09-02.md)
+- [Zoom no-app boundary, keyboard sequences, Process Monitor, and logarithmic telemetry widgets](ZoomBoundaryProcessMonitorAndLogGraphs_2026-12-07.md)

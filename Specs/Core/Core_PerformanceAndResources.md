@@ -950,9 +950,22 @@ remain with the AV owner.
   (`SystemDataTests --domains`) and fail only on collect failure or a hang exceeding five seconds per collection.
   Collecting every dataset MUST NOT load `wbemprox.dll`, `fastprox.dll`, or `wbemcomn.dll`. The host integration test
   must leave Process Viewer and the System page hidden for longer than the dataset interval and observe no additional
-  delivered sample. `HostPluginTests` must also prove the ten System Data viewers are GPU scheduled widgets, render on
-  hidden WARP at 2560×720, rebuild after device loss, and stay non-continuous when settled. The
-  host subscription cap remains 32; a 128-subscription source cap was not adopted.
+  delivered sample. `HostPluginTests` must also prove the ten classic System Data viewers are GPU scheduled widgets,
+  stay non-continuous when settled, render on hidden WARP at 2560×720, and rebuild after device loss, alongside
+  `ProcessMonitor` (batched up to 4,096 quads per frame via 1,024-quad `ViewerGpu` upload slices, viewport-culled
+  appear/exit highlights so off-view churn starts zero 33 ms fade wakes, metric-sorted exits, dynamic 1–6 column
+  `auto` layout, interactive `CPU`/`MEM` sort pills positioned immediately after the `"Process Monitor"` title, and
+  36 DIP raised `×` close-button clearance) and the four logarithmic `LogGraph` telemetry widgets
+  (`LogTraceGpu` ribbon pipeline capped at 24,576 vertices per frame, base-10 logarithmic decade gridlines with `k = 6.0 s`
+  knee + `60 s` accent and subtle bottom time axis, knot-anchored Fritsch-Carlson spline evaluation without peak-averaging drift,
+  colored right-gutter notched dart level pointers (`AddLevelPointer`) and compact header legend swatches/labels for every plotted
+  series line including separate `NetworkGraph` `RX`/`TX` lines, raised `×` close-button KPI clearance, and 1,024-sample ring
+  scrolling only while visible). `ProcessViewer.dll` maintains a fixed-size,
+  `SRWLOCK`-guarded module page-switch display cache (`ProcessViewerHistoryCache`) hard-capped at **288 KiB**
+  compile-time (`<= 112 KiB` for 4 × 1,024-sample `LogGraph` rings, `<= 128 KiB` for 10 classic System Data widget
+  slots, and `<= 40 KiB` for `ProcessMonitor` 128 cached rows + 1,024 baseline keys + active sort), cleared cleanly in
+  `RedXePluginShutdown()` with zero background polling and zero steady render allocations. The host subscription cap
+  remains 32; a 128-subscription source cap was not adopted.
 - Low-cadence scheduling changes must test second/minute boundary aggregation, continuous-animation supersession,
   unrelated-message behavior, inactive visibility/power states, and a scheduled production-host soak. Studio Clock
   validation additionally proves two draws, the 402-instance bound, 60 ordinary second positions, 12 outward
