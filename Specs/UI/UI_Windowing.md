@@ -101,6 +101,17 @@ Debug and Release display discovery MUST inspect active display paths through
 ordinally without case, qualifies. The matching source device MUST be resolved to its `HMONITOR` bounds. Discovery
 failure uses normal shell placement in Debug and follows the missing-display fallback policy in Release.
 
+## XENEON display isolation (`isolateXeneonDisplay`)
+
+When `isolateXeneonDisplay` (`true` by default in Release, `false` in Debug; `XeneonIsolation.h`) is active on a
+visible interactive standard window (`!dockActive`, XENEON detected, never in `--self-test` or `--capture`), RedXe
+restyles the XENEON window as a borderless topmost tool window (`WS_POPUP | WS_CLIPCHILDREN`,
+`WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP`) without activating it (`SW_SHOWNOACTIVATE`), keeping it
+out of the taskbar and `Alt+Tab` switcher while remaining topmost over `_xeneonBounds` without registering a global
+`WH_MOUSE_LL` hook or full-monitor Shell AppBar reservation (preventing Explorer work-area storms and system input stalls).
+`XeneonIsolation.h` retains the pure activation predicate (`XeneonIsolationActive`) and monitor-geometry helpers
+(`XeneonFencePoint`, `XeneonIsTouchOrPenExtraInfo`).
+
 ## Dock window kind
 
 The dock is RedXe as a bar along one edge of one monitor. The **effective dock** is the settings document's `dock`

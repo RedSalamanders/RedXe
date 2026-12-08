@@ -21,7 +21,7 @@ constexpr float kGlyphEmSize            = 40.0f;
 constexpr uint32_t kStaticGlyphFirst    = 32;
 constexpr uint32_t kStaticGlyphLast     = 126;
 constexpr uint32_t kStaticGlyphCount    = kStaticGlyphLast - kStaticGlyphFirst + 1;
-constexpr wchar_t kStaticExtraGlyphs[]  = {0x00B0};
+constexpr wchar_t kStaticExtraGlyphs[]  = {0x00B0, 0x00B7, 0x25B2, 0x25B8, 0x25BC, 0x25BE};
 constexpr uint32_t kStaticExtraCount    = static_cast<uint32_t>(sizeof(kStaticExtraGlyphs) / sizeof(kStaticExtraGlyphs[0]));
 constexpr uint32_t kStaticReservedCount = kStaticGlyphCount + kStaticExtraCount;
 constexpr uint32_t kMissingGlyph        = 0xFFFFFFFFu;
@@ -120,9 +120,71 @@ struct DirectWriteSession final
     return result;
 }
 
+[[nodiscard]] bool RasterizeTriangleGlyph(wchar_t character, uint32_t atlasX, uint32_t atlasY, uint8_t* atlasPixels, float& advance) noexcept
+{
+    int direction = -1;
+    switch (character)
+    {
+        case 0x25B2: direction = 0; break; // ▲ up
+        case 0x25BC: direction = 1; break; // ▼ down
+        case 0x25B8: direction = 2; break; // ▸ right
+        case 0x25BE: direction = 3; break; // ▾ small down
+        default: return false;
+    }
+    const float halfCell = static_cast<float>(kViewerGlyphCell) * 0.5f;
+    const float size     = (direction == 3) ? 8.5f : 10.5f;
+    for (uint32_t y = 0; y < kViewerGlyphCell; ++y)
+    {
+        for (uint32_t x = 0; x < kViewerGlyphCell; ++x)
+        {
+            const float px = static_cast<float>(x) + 0.5f - halfCell;
+            const float py = static_cast<float>(y) + 0.5f - (halfCell + 2.0f);
+            float dist     = 1.0f;
+            if (direction == 0) // up
+            {
+                const float ty = (py + size * 0.7f) / (size * 1.4f);
+                if (ty >= 0.0f && ty <= 1.0f)
+                {
+                    const float halfW = size * 0.85f * ty;
+                    dist              = std::max(std::abs(px) - halfW, std::max(-py - size * 0.7f, py - size * 0.7f));
+                }
+            }
+            else if (direction == 1 || direction == 3) // down
+            {
+                const float ty = (size * 0.7f - py) / (size * 1.4f);
+                if (ty >= 0.0f && ty <= 1.0f)
+                {
+                    const float halfW = size * 0.85f * ty;
+                    dist              = std::max(std::abs(px) - halfW, std::max(-py - size * 0.7f, py - size * 0.7f));
+                }
+            }
+            else // right
+            {
+                const float tx = (size * 0.65f - px) / (size * 1.3f);
+                if (tx >= 0.0f && tx <= 1.0f)
+                {
+                    const float halfH = size * 0.75f * tx;
+                    dist              = std::max(std::abs(py) - halfH, std::max(-px - size * 0.65f, px - size * 0.65f));
+                }
+            }
+            if (dist < 0.75f)
+            {
+                const float cov                                                              = std::clamp(0.5f - dist, 0.0f, 1.0f);
+                atlasPixels[static_cast<size_t>(atlasY + y) * kViewerAtlasSize + atlasX + x] = static_cast<uint8_t>(cov * 255.0f + 0.5f);
+            }
+        }
+    }
+    advance = 0.56f;
+    return true;
+}
+
 [[nodiscard]] HRESULT RasterizeIntoAtlas(
     IDWriteFactory& factory, IDWriteFontFace& face, wchar_t character, uint32_t atlasX, uint32_t atlasY, uint8_t* atlasPixels, float& advance) noexcept
 {
+    if (RasterizeTriangleGlyph(character, atlasX, atlasY, atlasPixels, advance))
+    {
+        return S_OK;
+    }
     const UINT32 codePoint = static_cast<UINT32>(character);
     UINT16 glyphIndex      = 0;
     HRESULT result         = face.GetGlyphIndices(&codePoint, 1, &glyphIndex);
@@ -270,7 +332,7 @@ HRESULT ViewerGpuResources::Initialize(ID3D11Device* device) noexcept
     }
 
     D3D11_BUFFER_DESC instanceDescription{};
-    instanceDescription.ByteWidth      = sizeof(ViewerQuadInstance) * kViewerMaximumQuads;
+    instanceDescription.ByteWidth      = sizeof(ViewerQuadInstance) * kViewerGpuBatchQuads;
     instanceDescription.Usage          = D3D11_USAGE_DYNAMIC;
     instanceDescription.BindFlags      = D3D11_BIND_VERTEX_BUFFER;
     instanceDescription.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -678,15 +740,6 @@ HRESULT ViewerGpuResources::Render(ID3D11DeviceContext* context, float width, fl
     constants->targetSize[3] = 0.0f;
     context->Unmap(_constantBuffer.get(), 0);
 
-    result = context->Map(_instanceBuffer.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
-    if (FAILED(result))
-    {
-        return result;
-    }
-    std::memcpy(mapped.pData, list.Data(), sizeof(ViewerQuadInstance) * list.Count());
-    context->Unmap(_instanceBuffer.get(), 0);
-    g_mapCount.fetch_add(1, std::memory_order_relaxed);
-
     const UINT stride                   = sizeof(ViewerQuadInstance);
     const UINT offset                   = 0;
     ID3D11Buffer* instanceBuffer        = _instanceBuffer.get();
@@ -705,8 +758,22 @@ HRESULT ViewerGpuResources::Render(ID3D11DeviceContext* context, float width, fl
     context->RSSetState(_rasterizer.get());
     context->OMSetDepthStencilState(_depthState.get(), 0);
     context->OMSetBlendState(_blendState.get(), blendFactor, 0xffffffff);
-    context->DrawInstanced(6, list.Count(), 0, 0);
-    g_drawCount.fetch_add(1, std::memory_order_relaxed);
+
+    const uint32_t totalQuads = list.Count();
+    for (uint32_t quadOffset = 0; quadOffset < totalQuads; quadOffset += kViewerGpuBatchQuads)
+    {
+        const uint32_t batchCount = std::min(kViewerGpuBatchQuads, totalQuads - quadOffset);
+        result                    = context->Map(_instanceBuffer.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+        if (FAILED(result))
+        {
+            return result;
+        }
+        std::memcpy(mapped.pData, list.Data() + quadOffset, sizeof(ViewerQuadInstance) * batchCount);
+        context->Unmap(_instanceBuffer.get(), 0);
+        g_mapCount.fetch_add(1, std::memory_order_relaxed);
+        context->DrawInstanced(6, batchCount, 0, 0);
+        g_drawCount.fetch_add(1, std::memory_order_relaxed);
+    }
     return S_OK;
 }
 

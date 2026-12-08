@@ -238,14 +238,19 @@ constexpr std::string_view kUtf8ByteOrderMark = "\xEF\xBB\xBF";
     }
 }
 
-constexpr char kMatrixPluginId[]        = "builtin.matrix-rain";
-constexpr char kProcessViewerPluginId[] = "builtin.process-viewer";
-constexpr char kStudioClockPluginId[]   = "builtin.studio-clock";
-constexpr char kDeskClockPluginId[]     = "builtin.desk-clock";
-constexpr char kShadersPluginId[]       = "builtin.5h4d3r5";
-constexpr char kWeatherPluginId[]       = "builtin.weather";
-constexpr char kLauncherPluginId[]      = "builtin.launcher";
-constexpr char kAvControlPluginId[]     = "builtin.av-control";
+constexpr char kMatrixPluginId[]         = "builtin.matrix-rain";
+constexpr char kProcessViewerPluginId[]  = "builtin.process-viewer";
+constexpr char kProcessMonitorPluginId[] = "builtin.process-monitor";
+constexpr char kCpuGraphPluginId[]       = "builtin.cpu-graph";
+constexpr char kMemoryGraphPluginId[]    = "builtin.memory-graph";
+constexpr char kCpuPowerGraphPluginId[]  = "builtin.cpu-power-graph";
+constexpr char kNetworkGraphPluginId[]   = "builtin.network-graph";
+constexpr char kStudioClockPluginId[]    = "builtin.studio-clock";
+constexpr char kDeskClockPluginId[]      = "builtin.desk-clock";
+constexpr char kShadersPluginId[]        = "builtin.5h4d3r5";
+constexpr char kWeatherPluginId[]        = "builtin.weather";
+constexpr char kLauncherPluginId[]       = "builtin.launcher";
+constexpr char kAvControlPluginId[]      = "builtin.av-control";
 
 #if defined(_DEBUG)
 constexpr const wchar_t* kSelectedSettingsFileName = kRedXeDebugSettingsFileName;
@@ -467,6 +472,38 @@ template <size_t Count> [[nodiscard]] bool HasExactKeys(yyjson_val* object, cons
     constexpr std::array keys{"topN", "hideIdle"};
     uint32_t topN = 0;
     return root && HasExactKeys(root, keys) && ReadUnsigned(root, "topN", 1, 32, topN) && yyjson_is_bool(yyjson_obj_get(root, "hideIdle"));
+}
+
+[[nodiscard]] bool IsProcessMonitorPrivate(const JsonObjectSettings& settings) noexcept
+{
+    unique_yyjson_doc document = ParseStoredObject(settings);
+    yyjson_val* root           = document ? yyjson_doc_get_root(document.get()) : nullptr;
+    constexpr std::array keys{"groupingMode", "hideIdle", "highlightDurationMs", "sortBy", "columnMode"};
+    uint32_t duration   = 0;
+    yyjson_val* grpVal  = yyjson_obj_get(root, "groupingMode");
+    yyjson_val* sortVal = yyjson_obj_get(root, "sortBy");
+    yyjson_val* colVal  = yyjson_obj_get(root, "columnMode");
+    const char* grp     = yyjson_is_str(grpVal) ? yyjson_get_str(grpVal) : nullptr;
+    const char* sortBy  = yyjson_is_str(sortVal) ? yyjson_get_str(sortVal) : nullptr;
+    const char* cols    = yyjson_is_str(colVal) ? yyjson_get_str(colVal) : nullptr;
+    const bool validGrp =
+        grp && (std::strcmp(grp, "appTree") == 0 || std::strcmp(grp, "strictTree") == 0 || std::strcmp(grp, "flat") == 0 || std::strcmp(grp, "byName") == 0);
+    const bool validSort = sortBy && (std::strcmp(sortBy, "cpu") == 0 || std::strcmp(sortBy, "memory") == 0);
+    const bool validCols = cols && (std::strcmp(cols, "auto") == 0 || std::strcmp(cols, "1") == 0 || std::strcmp(cols, "2") == 0);
+    return root && HasExactKeys(root, keys) && validGrp && validSort && validCols && yyjson_is_bool(yyjson_obj_get(root, "hideIdle")) &&
+           ReadUnsigned(root, "highlightDurationMs", 300, 5000, duration);
+}
+
+[[nodiscard]] bool IsLogGraphPrivate(const JsonObjectSettings& settings) noexcept
+{
+    unique_yyjson_doc document = ParseStoredObject(settings);
+    yyjson_val* root           = document ? yyjson_doc_get_root(document.get()) : nullptr;
+    constexpr std::array keys{"timeWindowSeconds", "yScale"};
+    uint32_t window       = 0;
+    yyjson_val* scaleVal  = yyjson_obj_get(root, "yScale");
+    const char* scale     = yyjson_is_str(scaleVal) ? yyjson_get_str(scaleVal) : nullptr;
+    const bool validScale = scale && (std::strcmp(scale, "auto") == 0 || std::strcmp(scale, "linear") == 0 || std::strcmp(scale, "log") == 0);
+    return root && HasExactKeys(root, keys) && ReadUnsigned(root, "timeWindowSeconds", 60, 1800, window) && validScale;
 }
 
 [[nodiscard]] bool IsRankedViewerPrivate(const JsonObjectSettings& settings) noexcept
@@ -1679,6 +1716,7 @@ bool RuntimeSettingsEqual(const AppSettings& left, const AppSettings& right) noe
                      backgroundRgb,
                      dock,
                      trayIcon,
+                     isolateXeneonDisplay,
                      continuousFrameRate,
                      sourceDocument,
                      plugins,
@@ -1695,6 +1733,7 @@ bool RuntimeSettingsEqual(const AppSettings& left, const AppSettings& right) noe
                         backgroundRgb,
                         dock,
                         trayIcon,
+                        isolateXeneonDisplay,
                         continuousFrameRate,
                         plugins,
                         pluginCount,
@@ -1885,6 +1924,21 @@ HRESULT ValidateAppSettings(const AppSettings& settings) noexcept
             else if (SettingsIdEquals(widget.pluginId.View(), kProcessViewerPluginId))
             {
                 if (! IsProcessViewerPrivate(widget.privateConfiguration))
+                {
+                    return E_INVALIDARG;
+                }
+            }
+            else if (SettingsIdEquals(widget.pluginId.View(), kProcessMonitorPluginId))
+            {
+                if (! IsProcessMonitorPrivate(widget.privateConfiguration))
+                {
+                    return E_INVALIDARG;
+                }
+            }
+            else if (SettingsIdEquals(widget.pluginId.View(), kCpuGraphPluginId) || SettingsIdEquals(widget.pluginId.View(), kMemoryGraphPluginId) ||
+                     SettingsIdEquals(widget.pluginId.View(), kCpuPowerGraphPluginId) || SettingsIdEquals(widget.pluginId.View(), kNetworkGraphPluginId))
+            {
+                if (! IsLogGraphPrivate(widget.privateConfiguration))
                 {
                     return E_INVALIDARG;
                 }

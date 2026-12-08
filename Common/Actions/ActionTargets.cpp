@@ -212,6 +212,17 @@ constexpr NamedKey kNamedKeys[] = {
     {
         return false;
     }
+    if (text.size() >= 5 && EqualsIgnoreCase(text.substr(0, 5), "wait:"))
+    {
+        uint64_t waitMs = 0;
+        if (! ParseUnsigned(text.substr(5), kMaximumSequenceWaitMilliseconds, waitMs) || waitMs < kMinimumSequenceWaitMilliseconds)
+        {
+            return false;
+        }
+        chord.isWait           = true;
+        chord.waitMilliseconds = static_cast<uint32_t>(waitMs);
+        return true;
+    }
     while (true)
     {
         const size_t plus = text.find('+');
@@ -491,6 +502,8 @@ bool ParseChords(std::string_view value, ChordSequence& parsed) noexcept
     {
         return false;
     }
+    bool hasKeyChord     = false;
+    uint32_t totalWaitMs = 0;
     while (true)
     {
         const size_t comma          = value.find(',');
@@ -500,9 +513,28 @@ bool ParseChords(std::string_view value, ChordSequence& parsed) noexcept
             parsed = ChordSequence{};
             return false;
         }
+        const KeyChord& step = parsed.chords[parsed.count];
+        if (step.isWait)
+        {
+            totalWaitMs += step.waitMilliseconds;
+            if (totalWaitMs > kMaximumSequenceTotalWaitMilliseconds)
+            {
+                parsed = ChordSequence{};
+                return false;
+            }
+        }
+        else
+        {
+            hasKeyChord = true;
+        }
         ++parsed.count;
         if (comma == std::string_view::npos)
         {
+            if (! hasKeyChord)
+            {
+                parsed = ChordSequence{};
+                return false;
+            }
             return true;
         }
         value = value.substr(comma + 1);

@@ -78,6 +78,7 @@ struct MonitorSearch final
 // An `up` matching a hold the deadline already released injects nothing and returns S_FALSE.
 void ReleaseHeld() noexcept;
 void OnHeldTimer() noexcept;
+void OnSequenceTimer() noexcept;
 // UI thread: true when `action` is keys.up or mouse.up and `target` names the chord or button of the hold keys.down or
 // mouse.down made, still held or already released by its deadline (that up then injects nothing). Executing it lifts
 // only what RedXe pressed. Any other up is a stand-alone release of whatever is down, and false.
@@ -89,6 +90,7 @@ inline constexpr uint32_t kHeldReleaseMilliseconds = 2000;
 inline constexpr uint32_t kHeldReleaseRetryMilliseconds = 250;
 inline constexpr uint32_t kMaximumHeldReleaseAttempts   = 40;
 inline constexpr UINT_PTR kHeldInputTimerId             = 0x5C7;
+inline constexpr UINT_PTR kSequenceTimerId              = 0x5C8;
 inline constexpr uint32_t kMaximumInputBatch            = 32;
 
 // Counters for automated hosts and tests; every field counts since the last reset.

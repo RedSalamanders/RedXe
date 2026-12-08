@@ -45,6 +45,16 @@ Hold g_chord{};
 uint32_t g_heldMouseFlags = 0;
 DWORD g_heldMouseData     = 0;
 Hold g_mouse{};
+struct PendingSequence final
+{
+    ChordSequence sequence{};
+    uint32_t nextIndex = 0;
+    bool active        = false;
+    bool deviceAccess  = false;
+};
+
+PendingSequence g_sequence{};
+
 #if defined(REDXE_HOST_PLUGIN_TESTS)
 HRESULT g_injectionFailure = S_OK;
 InjectionLog g_injectionLog{};
@@ -298,17 +308,106 @@ void ExpireHeld() noexcept
     return left.modifiers == right.modifiers && left.virtualKey == right.virtualKey && left.extended == right.extended;
 }
 
-[[nodiscard]] HRESULT PressChords(const ChordSequence& sequence, bool deviceAccess) noexcept
+void CancelPendingSequence() noexcept
 {
-    // At most 8 chords × (4 modifiers + 1 key) × down/up = 80 records.
-    std::array<INPUT, kMaximumChords * 10> inputs{};
-    uint32_t count = 0;
-    for (uint32_t index = 0; index < sequence.count; ++index)
+    g_sequence = PendingSequence{};
+    if (g_hostWindow)
     {
-        count += FillChord(sequence.chords[index], false, inputs.data() + count);
-        count += FillChord(sequence.chords[index], true, inputs.data() + count);
+        (void)KillTimer(g_hostWindow, kSequenceTimerId);
     }
-    return Inject(inputs.data(), count, deviceAccess);
+}
+
+[[nodiscard]] HRESULT DrainSequenceSegment() noexcept
+{
+    if (! g_sequence.active)
+    {
+        return S_OK;
+    }
+    while (g_sequence.nextIndex < g_sequence.sequence.count)
+    {
+        const KeyChord& current = g_sequence.sequence.chords[g_sequence.nextIndex];
+        if (current.isWait)
+        {
+            const uint32_t delay = current.waitMilliseconds;
+            ++g_sequence.nextIndex;
+            if (g_hostWindow)
+            {
+                if (SetTimer(g_hostWindow, kSequenceTimerId, delay, nullptr) != 0)
+                {
+                    return S_FALSE;
+                }
+            }
+            continue;
+        }
+        std::array<INPUT, kMaximumChords * 10> inputs{};
+        uint32_t inputCount = 0;
+        while (g_sequence.nextIndex < g_sequence.sequence.count && ! g_sequence.sequence.chords[g_sequence.nextIndex].isWait)
+        {
+            const KeyChord& chord = g_sequence.sequence.chords[g_sequence.nextIndex];
+            inputCount += FillChord(chord, false, inputs.data() + inputCount);
+            inputCount += FillChord(chord, true, inputs.data() + inputCount);
+            ++g_sequence.nextIndex;
+        }
+        const HRESULT injected = Inject(inputs.data(), inputCount, g_sequence.deviceAccess);
+        if (FAILED(injected))
+        {
+            CancelPendingSequence();
+            return injected;
+        }
+    }
+    CancelPendingSequence();
+    return S_OK;
+}
+
+[[nodiscard]] HRESULT FocusWindow(const WindowSelector& selector, bool deviceAccess) noexcept
+{
+    if (! deviceAccess || selector.kind == WindowSelector::Kind::Foreground)
+    {
+        return S_OK;
+    }
+    SelectedWindows selected{};
+    if (! SelectWindows(selector, false, selected) || selected.count == 0)
+    {
+        return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+    }
+    const HWND targetWindow = selected.windows[0];
+    if (IsIconic(targetWindow) != FALSE)
+    {
+        (void)ShowWindow(targetWindow, SW_RESTORE);
+    }
+    (void)SetForegroundWindow(targetWindow);
+    return S_OK;
+}
+
+[[nodiscard]] HRESULT PressSequence(std::string_view target, bool deviceAccess) noexcept
+{
+    std::string_view suffix;
+    const std::string_view bare = SplitSuffix(target, suffix);
+    const bool hasAt            = target.find('@') != std::string_view::npos;
+    WindowSelector windowSelector{};
+    if (hasAt && ! ParseWindowSelector(suffix, windowSelector))
+    {
+        return E_INVALIDARG;
+    }
+    ChordSequence sequence{};
+    if (! ParseChords(hasAt ? bare : target, sequence))
+    {
+        return E_INVALIDARG;
+    }
+    if (hasAt)
+    {
+        const HRESULT focused = FocusWindow(windowSelector, deviceAccess);
+        if (FAILED(focused))
+        {
+            return focused;
+        }
+    }
+    CancelPendingSequence();
+    g_sequence.sequence     = sequence;
+    g_sequence.nextIndex    = 0;
+    g_sequence.active       = true;
+    g_sequence.deviceAccess = deviceAccess;
+    return DrainSequenceSegment();
 }
 
 [[nodiscard]] HRESULT TypeText(std::string_view text, bool deviceAccess) noexcept
@@ -342,6 +441,30 @@ void ExpireHeld() noexcept
         result = Inject(inputs.data(), count, deviceAccess);
     }
     return result;
+}
+
+[[nodiscard]] HRESULT TypeTextWithWindow(std::string_view target, bool deviceAccess) noexcept
+{
+    std::string_view suffix;
+    const std::string_view bare = SplitSuffix(target, suffix);
+    if (target.find('@') != std::string_view::npos)
+    {
+        WindowSelector windowSelector{};
+        if (ParseWindowSelector(suffix, windowSelector))
+        {
+            if (bare.empty())
+            {
+                return E_INVALIDARG;
+            }
+            const HRESULT focused = FocusWindow(windowSelector, deviceAccess);
+            if (FAILED(focused))
+            {
+                return focused;
+            }
+            return TypeText(bare, deviceAccess);
+        }
+    }
+    return TypeText(target, deviceAccess);
 }
 
 [[nodiscard]] HRESULT TapKey(uint16_t virtualKey, bool extended, bool deviceAccess) noexcept
@@ -866,7 +989,7 @@ BOOL CALLBACK EnumerateMonitors(HMONITOR monitor, HDC, LPRECT, LPARAM parameter)
 [[nodiscard]] HRESULT HoldChord(std::string_view target, bool release, bool deviceAccess) noexcept
 {
     ChordSequence sequence{};
-    if (! ParseChords(target, sequence) || sequence.count != 1)
+    if (! ParseChords(target, sequence) || sequence.count != 1 || sequence.chords[0].isWait)
     {
         return E_INVALIDARG;
     }
@@ -957,6 +1080,15 @@ BOOL CALLBACK EnumerateMonitors(HMONITOR monitor, HDC, LPRECT, LPARAM parameter)
     {
         return CloseProcessWindows(target, deviceAccess);
     }
+    if (verb == "window.focus")
+    {
+        WindowSelector selector{};
+        if (! ParseWindowSelector(target, selector))
+        {
+            return E_INVALIDARG;
+        }
+        return FocusWindow(selector, deviceAccess);
+    }
     if (verb == "power.plan")
     {
         return SetPowerPlan(target, deviceAccess);
@@ -976,12 +1108,7 @@ BOOL CALLBACK EnumerateMonitors(HMONITOR monitor, HDC, LPRECT, LPARAM parameter)
 {
     if (verb == "press")
     {
-        ChordSequence sequence{};
-        if (! ParseChords(target, sequence))
-        {
-            return E_INVALIDARG;
-        }
-        return PressChords(sequence, deviceAccess);
+        return PressSequence(target, deviceAccess);
     }
     if (verb == "down" || verb == "up")
     {
@@ -989,7 +1116,7 @@ BOOL CALLBACK EnumerateMonitors(HMONITOR monitor, HDC, LPRECT, LPARAM parameter)
     }
     if (verb == "type")
     {
-        return TypeText(target, deviceAccess);
+        return TypeTextWithWindow(target, deviceAccess);
     }
     if (verb == "media")
     {
@@ -1069,12 +1196,14 @@ void SetHostWindow(HWND window, IRedXeHost* log) noexcept
     {
         // The main window is closing: no timer releases a hold any more, so this is the last attempt, made while the
         // outgoing log still records a refusal (held-release-abandoned). Runtime shutdown then finds nothing held.
+        CancelPendingSequence();
         (void)ReleaseChord(false, false);
         (void)ReleaseMouse(false, false);
     }
     if (g_hostWindow)
     {
         (void)KillTimer(g_hostWindow, kHeldInputTimerId);
+        (void)KillTimer(g_hostWindow, kSequenceTimerId);
     }
     g_hostWindow = window;
     g_log        = log;
@@ -1145,7 +1274,7 @@ HRESULT ValidateExtra(const RedXeActionDescriptor& descriptor, std::string_view 
     if (name == "keys.down" || name == "keys.up")
     {
         ChordSequence sequence{};
-        return ParseChords(target, sequence) && sequence.count == 1 ? S_OK : E_INVALIDARG;
+        return ParseChords(target, sequence) && sequence.count == 1 && ! sequence.chords[0].isWait ? S_OK : E_INVALIDARG;
     }
     if (name == "mouse.scroll" || name == "mouse.scroll.horizontal")
     {
@@ -1157,6 +1286,7 @@ HRESULT ValidateExtra(const RedXeActionDescriptor& descriptor, std::string_view 
 
 void ReleaseHeld() noexcept
 {
+    CancelPendingSequence();
     // The last attempt: nothing is left to retry a refused release after this.
     (void)ReleaseChord(false, false);
     (void)ReleaseMouse(false, false);
@@ -1170,12 +1300,22 @@ void OnHeldTimer() noexcept
     ExpireHeld();
 }
 
+void OnSequenceTimer() noexcept
+{
+    if (g_hostWindow)
+    {
+        (void)KillTimer(g_hostWindow, kSequenceTimerId);
+    }
+    (void)DrainSequenceSegment();
+}
+
 bool ReleasesTrackedHold(std::string_view action, std::string_view target) noexcept
 {
     if (action == "keys.up")
     {
         ChordSequence sequence{};
-        return (g_chord.held || g_chord.expired) && ParseChords(target, sequence) && sequence.count == 1 && SameChord(sequence.chords[0], g_heldChord);
+        return (g_chord.held || g_chord.expired) && ParseChords(target, sequence) && sequence.count == 1 && ! sequence.chords[0].isWait &&
+               SameChord(sequence.chords[0], g_heldChord);
     }
     if (action == "mouse.up")
     {

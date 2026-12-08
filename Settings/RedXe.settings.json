@@ -1,6 +1,6 @@
 {
   "$schema": "SettingsStore.schema.json",
-  "version": { "major": 5, "minor": 4 },
+  "version": { "major": 5, "minor": 5 },
   "wrapPages": false,
   "logRetentionDays": 15,
   "backgroundColor": "#000000",
@@ -8,6 +8,8 @@
   "continuousFrameRate": "display",
   // Notification-area icon (minor 3): double-click it to edit this file; right-click it for Edit settings and Exit.
   "trayIcon": true,
+  // Run the active XENEON dashboard as a borderless topmost tool window out of taskbar and Alt+Tab while touch works natively (minor 5).
+  "isolateXeneonDisplay": true,
   // Screen-edge dock (minor 2): run RedXe as a bar along one edge of a monitor instead of the XENEON window.
   // Uncomment and edit; every member is optional. --dock <edge>[@<monitor>] and the other --dock* switches override
   // these for one run. See docs/usage.md "Dock".
@@ -62,7 +64,12 @@
     "Gpu": { "plugin": "builtin.gpu-meter" },
     "GpuProcesses": { "plugin": "builtin.gpu-processes", "topN": 8 },
     "Power": { "plugin": "builtin.power-meter" },
-    "Thermal": { "plugin": "builtin.thermal-meter" }
+    "Thermal": { "plugin": "builtin.thermal-meter" },
+    "ProcessMonitor": { "plugin": "builtin.process-monitor" },
+    "CpuGraph": { "plugin": "builtin.cpu-graph" },
+    "MemoryGraph": { "plugin": "builtin.memory-graph" },
+    "CpuPowerGraph": { "plugin": "builtin.cpu-power-graph" },
+    "NetworkGraph": { "plugin": "builtin.network-graph" }
   },
   "pages": [
     { "name": "Matrix Focus", "widgets": ["Matrix"] },
@@ -101,6 +108,13 @@
             { "weight": 1, "widget": "Power" }
           ]
         }
+      ]
+    },
+    {
+      "name": "Telemetry",
+      "columns": [
+        { "weight": 5, "rows": ["CpuGraph", "MemoryGraph", "CpuPowerGraph", "NetworkGraph"] },
+        { "weight": 4, "widget": "ProcessMonitor" }
       ]
     },
     { "name": "Shaders", "widgets": ["Shaders"] }

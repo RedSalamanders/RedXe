@@ -35,6 +35,10 @@
       "type": "boolean",
       "description": "Notification-area (system tray) icon (settings minor 3): double-click it to open this file in its default editor; right-click it for Edit settings and Exit. Omitted: true in Release, false in Debug."
     },
+    "isolateXeneonDisplay": {
+      "type": "boolean",
+      "description": "Keep the physical mouse cursor and desktop app windows off the active XENEON display while leaving touch input functional (settings minor 5). Omitted: true in Release, false in Debug."
+    },
     "services": {
       "type": "object",
       "maxProperties": 8,
@@ -122,6 +126,59 @@
           "type": "boolean",
           "default": true,
           "description": "Leave PID 0 (System Idle Process) out of the ranking; its CPU share is the machine doing nothing."
+        }
+      }
+    },
+    "processMonitorSettings": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "groupingMode": {
+          "type": "string",
+          "enum": ["appTree", "strictTree", "flat", "byName"],
+          "default": "appTree",
+          "description": "Group processes by application subtree, full parent tree, flat list, or executable name."
+        },
+        "hideIdle": {
+          "type": "boolean",
+          "default": true,
+          "description": "Leave PID 0 (System Idle Process) out of the process monitor list."
+        },
+        "highlightDurationMs": {
+          "type": "integer",
+          "minimum": 300,
+          "maximum": 5000,
+          "default": 1400,
+          "description": "Blend duration for newly appeared green rows, exiting red rows, and child-count trend indicators."
+        },
+        "sortBy": {
+          "type": "string",
+          "enum": ["cpu", "memory"],
+          "default": "cpu"
+        },
+        "columnMode": {
+          "type": "string",
+          "enum": ["auto", "1", "2"],
+          "default": "auto"
+        }
+      }
+    },
+    "logGraphSettings": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "timeWindowSeconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 1800,
+          "default": 300,
+          "description": "Logarithmic time span shown across the horizontal axis, in seconds."
+        },
+        "yScale": {
+          "type": "string",
+          "enum": ["auto", "linear", "log"],
+          "default": "auto",
+          "description": "Vertical scale mode; auto uses logarithmic scaling for network throughput and linear scaling for CPU, memory, and CPU power."
         }
       }
     },
@@ -459,6 +516,11 @@
         "builtin.gpu-processes",
         "builtin.power-meter",
         "builtin.thermal-meter",
+        "builtin.process-monitor",
+        "builtin.cpu-graph",
+        "builtin.memory-graph",
+        "builtin.cpu-power-graph",
+        "builtin.network-graph",
         "builtin.logicon-monitor"
       ]
     },
@@ -514,6 +576,31 @@
             "backgroundColor": { "$ref": "#/$defs/widgetBackground" },
             "topN": { "$ref": "#/$defs/processViewerSettings/properties/topN" },
             "hideIdle": { "$ref": "#/$defs/processViewerSettings/properties/hideIdle" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["plugin"],
+          "properties": {
+            "plugin": { "const": "builtin.process-monitor" },
+            "backgroundColor": { "$ref": "#/$defs/widgetBackground" },
+            "groupingMode": { "$ref": "#/$defs/processMonitorSettings/properties/groupingMode" },
+            "hideIdle": { "$ref": "#/$defs/processMonitorSettings/properties/hideIdle" },
+            "highlightDurationMs": { "$ref": "#/$defs/processMonitorSettings/properties/highlightDurationMs" },
+            "sortBy": { "$ref": "#/$defs/processMonitorSettings/properties/sortBy" },
+            "columnMode": { "$ref": "#/$defs/processMonitorSettings/properties/columnMode" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["plugin"],
+          "properties": {
+            "plugin": { "enum": ["builtin.cpu-graph", "builtin.memory-graph", "builtin.cpu-power-graph", "builtin.network-graph"] },
+            "backgroundColor": { "$ref": "#/$defs/widgetBackground" },
+            "timeWindowSeconds": { "$ref": "#/$defs/logGraphSettings/properties/timeWindowSeconds" },
+            "yScale": { "$ref": "#/$defs/logGraphSettings/properties/yScale" }
           }
         },
         {
@@ -616,6 +703,12 @@
         "renderScalePercent": { "$ref": "#/$defs/shadersSettings/properties/renderScalePercent" },
         "topN": { "type": "integer", "minimum": 1, "maximum": 32 },
         "hideIdle": { "type": "boolean" },
+        "groupingMode": { "$ref": "#/$defs/processMonitorSettings/properties/groupingMode" },
+        "highlightDurationMs": { "$ref": "#/$defs/processMonitorSettings/properties/highlightDurationMs" },
+        "sortBy": { "$ref": "#/$defs/processMonitorSettings/properties/sortBy" },
+        "columnMode": { "$ref": "#/$defs/processMonitorSettings/properties/columnMode" },
+        "timeWindowSeconds": { "$ref": "#/$defs/logGraphSettings/properties/timeWindowSeconds" },
+        "yScale": { "$ref": "#/$defs/logGraphSettings/properties/yScale" },
         "showSecondProgress": { "$ref": "#/$defs/studioClockSettings/properties/showSecondProgress" },
         "externalDotsAlwaysOn": { "$ref": "#/$defs/studioClockSettings/properties/externalDotsAlwaysOn" },
         "showSeconds": { "$ref": "#/$defs/studioClockSettings/properties/showSeconds" },

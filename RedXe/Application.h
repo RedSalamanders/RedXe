@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DashboardHost.h"
+#include "DisplayEnumeration.h"
 #include "DockOptions.h"
 #include "DockPlacement.h"
 #include "FramePacing.h"
@@ -12,6 +13,7 @@
 #include "TrayIcon.h"
 #include "WheelNavigation.h"
 #include "WidgetRaise.h"
+#include "XeneonIsolation.h"
 
 #include <array>
 #include <cstddef>
@@ -198,6 +200,9 @@ private:
     void StopDockInteraction() noexcept;
     // Forgets the bar's placement and reveal state so the next PlaceDock starts from a revealed, unplaced bar.
     void ResetDockPlacementState() noexcept;
+    // Evaluates `isolateXeneonDisplay`, updating borderless topmost tool-window chrome without blocking the shell.
+    void ApplyXeneonIsolationSettings() noexcept;
+    void ApplyXeneonWindowChrome(bool isolated) noexcept;
     // The reveal state asks for the peek strip: the bar is hidden or sliding out. Input on it asks for a reveal.
     [[nodiscard]] bool DockHiddenOrHiding() const noexcept
     {
@@ -628,4 +633,7 @@ private:
     bool _oleInitialized        = false;
     bool _dropRegistered        = false;
     std::unique_ptr<ApplicationDropTarget> _dropTarget;
+    bool _xeneonIsolationAllowed = false;
+    bool _xeneonIsolated         = false;
+    bool _xeneonChromeTransition = false;
 };

@@ -13,7 +13,10 @@
 
 namespace RedXeActions
 {
-inline constexpr uint32_t kMaximumChords = 8;
+inline constexpr uint32_t kMaximumChords                        = 16;
+inline constexpr uint32_t kMinimumSequenceWaitMilliseconds      = 10;
+inline constexpr uint32_t kMaximumSequenceWaitMilliseconds      = 2000;
+inline constexpr uint32_t kMaximumSequenceTotalWaitMilliseconds = 5000;
 
 // Checks target against descriptor.targetKind, its bounds and options, and the descriptor flags (an optional target
 // may be empty; a destructive action needs its confirming target; suffixes are allowed only when flagged). Returns
@@ -77,7 +80,9 @@ struct KeyChord final
     uint32_t modifiers  = ChordModifierNone;
     uint16_t virtualKey = 0;
     // The key sits in the extended block (navigation cluster, right-side modifiers, numeric divide/enter).
-    bool extended = false;
+    bool extended             = false;
+    bool isWait               = false;
+    uint32_t waitMilliseconds = 0;
 };
 
 struct ChordSequence final
@@ -86,8 +91,8 @@ struct ChordSequence final
     uint32_t count = 0;
 };
 
-// "chord(,chord)*" with chord = "(Mod+)*Key"; modifiers Ctrl, Shift, Alt, Win; key names per Plugins_Actions.md
-// (letters, digits, F1-F24, named keys, Num*, punctuation, VK:<hex>). Names are case-insensitive.
+// "step(,step)*" with step = "(Mod+)*Key" or "wait:<ms>"; modifiers Ctrl, Shift, Alt, Win; key names per
+// Plugins_Actions.md (letters, digits, F1-F24, named keys, Num*, punctuation, VK:<hex>). Names are case-insensitive.
 [[nodiscard]] bool ParseChords(std::string_view value, ChordSequence& parsed) noexcept;
 
 struct MonitorSelector final

@@ -12,7 +12,8 @@
 #include <wil/resource.h>
 #pragma warning(pop)
 
-inline constexpr uint32_t kViewerMaximumQuads  = 1024;
+inline constexpr uint32_t kViewerMaximumQuads  = 4096;
+inline constexpr uint32_t kViewerGpuBatchQuads = 1024;
 inline constexpr uint32_t kViewerAtlasSize     = 1024;
 inline constexpr uint32_t kViewerGlyphCell     = 48;
 inline constexpr uint32_t kViewerGlyphColumns  = kViewerAtlasSize / kViewerGlyphCell;

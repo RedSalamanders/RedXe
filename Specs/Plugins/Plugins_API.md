@@ -420,7 +420,11 @@ requested plugin ID. The record and its UTF-8 strings remain valid while the mod
   Memory Meter, Storage Meter, GPU Meter,
   Power Meter, and Thermal Meter publish closed empty-object schemas and `{}` defaults. Studio Clock publishes its
   complete closed boolean, color, date-format, and glow schema and defaults. Desk Clock publishes its complete closed
-  duration and color schema and defaults. 5H4D3R5 publishes its closed mode/shader enum, interval, shuffle, and
+  duration and color schema and defaults. Process Monitor publishes `groupingMode` (`appTree`, `strictTree`, `flat`,
+  `byName`, default `appTree`), `hideIdle` (boolean, default `true`), `highlightDurationMs` (300–5000, default 1400),
+  `sortBy` (`cpu`/`memory`, default `cpu`), and `columnMode` (`auto`, `1`, `2`, default `auto`). CPU Graph, Memory
+  Graph, CPU Power Graph, and Network Graph share `timeWindowSeconds` (60–1800, default 300) and `yScale` (`auto`,
+  `linear`, `log`, default `auto`). 5H4D3R5 publishes its closed mode/shader enum, interval, shuffle, and
   render-scale schema and defaults. Weather publishes its closed location and unit schema and defaults. Launcher
   publishes a closed `shortcuts` array of 0 through 32 objects with optional `action` (the action-name pattern),
   `target`, and `icon`, plus optional
@@ -841,7 +845,9 @@ already fills the client MUST NOT raise.
   time, create a second `IRedXeDataSource` for a provider ID, or start a second acquisition thread.
   Unleased sources are reclaimed as described above; mapped images and facade identities remain process scoped.
 - Optional `RedXePluginShutdown` runs exactly once per module, at process teardown, after every widget, provider,
-  source, and subscription has been released. It never runs after a fatal exception
+  source, and subscription has been released. `ProcessViewer.dll` exports `RedXePluginShutdown` to clear its bounded
+  module-scoped page-switch telemetry history cache (`288 KiB` compile-time cap across classic System Data widgets,
+  `ProcessMonitor`, and the four `LogGraph` traces) after widget destruction. It never runs after a fatal exception
   (`Specs/Core/Core_CrashHandling.md`), and a session end can end the process before it, once `WM_ENDSESSION`
   returns; `IRedXeService::Stop` is the call a service can rely on there. It MUST NOT run while another dashboard
   page still uses that module. The widget projection MUST remain within the settings limit of 64 plugin declarations.
@@ -893,9 +899,12 @@ protocol, faces, and validation are owned by [`Plugins_Logicon.md`](Plugins_Logi
 construct the monitor widget when it is placed in the Debug template.
 `Plugins/Actions/Zoom` builds `zoom.action.dll`, the first dedicated action DLL: plugin ID `builtin.zoom`
 (`RedXePluginCapabilityActions` only, one `IRedXeActionPack` created on first execution, no settings contract)
-publishing only `zoom.open` and `zoom.join`. It opens the Zoom web join page or a meeting link through
-`system.launch` and requires no Zoom installation, SDK, registration, token, or `services` entry. Behavior and
-validation are owned by [`Plugins_Zoom.md`](Plugins_Zoom.md). The DLL imports `yyjson.dll` (copied beside it).
+publishing `zoom.open` and `zoom.join` (browser join links) plus `zoom.focus`, `zoom.mute`, `zoom.video`, `zoom.share`,
+`zoom.share.pause`, `zoom.record`, `zoom.raiseHand`, `zoom.chat`, `zoom.participants`, `zoom.view`, and `zoom.leave`
+(forwarded over `IRedXeHost::RequestAction` to `system.window.focus` / `keys.press`, with `@exe:Zoom.exe` defaults and
+optional user override targets). It requires no Zoom installation, SDK, registration, token, or `services` entry.
+Behavior and validation are owned by [`Plugins_Zoom.md`](Plugins_Zoom.md). The DLL imports `yyjson.dll` (copied
+beside it).
 
 `Plugins/RotatingTriangle` exposes settings-visible plugin ID `builtin.rotating-triangle`, internally maps it to type
 ID `rotating-triangle`, publishes closed `{}` settings and defaults, and exposes sibling `IRedXeGpuWidget` and
@@ -1047,7 +1056,9 @@ flip V. The image entry clamps to the displayable range before the fade; a feedb
 local-sensitive), `gpu.adapter` (32 rows, 1 s), `gpu.engine` (512 rows, 1 s), `gpu.process` (2,048 rows, 2 s,
 local-sensitive), `power.summary` (1 row, 5 s), `battery.list` (32 rows, 5 s, local-sensitive), `thermal.sensor`
 (128 rows, 10 s, local-sensitive), `fan.sensor` (128 rows, 10 s, local-sensitive), `npu.adapter` (16 rows, 1 s),
-`npu.engine` (128 rows, 1 s), `npu.process` (512 rows, 2 s, local-sensitive), and `security.posture` (1 row, 60 s).
+`npu.engine` (128 rows, 1 s), `npu.process` (512 rows, 2 s, local-sensitive), `security.posture` (1 row, 60 s), and
+`cpu.power` (1 row, 1 s; `packageWatts`, `coreWatts`, `channelCount`, `sourceKind`, `sensorName` backed by EMI
+`GUID_DEVICE_ENERGY_METER` primary + PDH `\Energy Meter(*)\Power` fallback).
 It reads local counters with the
 caller's token, does not elevate or collect command lines, full executable paths, MAC or IP addresses, serial numbers,
 user names, or wireless identities, and degrades inaccessible per-process values to `Unavailable`. Network rows identify
@@ -1145,23 +1156,32 @@ rejection, and 2,048-row Release resource measurement are validated by `SystemDa
 These private test methods are serialized on the test caller's collection lane; diagnostics are read only while
 collection is quiescent. They do not promise concurrent observation of mutable counters.
 
-`Plugins/ProcessViewer` remains `ProcessViewer.dll` and publishes ten settings-visible plugin IDs, each mapped to one
-widget type. Every widget exposes sibling `IRedXeGpuWidget` and `IRedXeScheduledWidget` interfaces on one controlling
-`IUnknown` and does not set `RedXeWidgetFlagContinuousAnimation`. None of these widgets expose `IRedXeWindowWidget`;
-`GdiOrbit` remains the bundled native-window example, opt-in and absent from every shipped page. Every viewer also exposes `IRedXeRaisedWidget` so the host can
-ask for 1/4, 1/3, 1/2, or 1/1 before raising a tile that is not already full-client.
+`Plugins/ProcessViewer` remains `ProcessViewer.dll` and publishes fifteen settings-visible plugin IDs, each mapped to one
+widget type (10 meter/table viewers plus Process Monitor and 4 continuous-animation logarithmic trace graph widgets).
+All ten original viewers expose sibling `IRedXeGpuWidget` and `IRedXeScheduledWidget` interfaces on one controlling
+`IUnknown` and do not set `RedXeWidgetFlagContinuousAnimation`; Process Monitor sets `RedXeWidgetFlagContinuousAnimation`
+while fade highlights or exit rows are active, and the 4 graph widgets (`builtin.cpu-graph`, `builtin.memory-graph`,
+`builtin.cpu-power-graph`, `builtin.network-graph`) keep `RedXeWidgetFlagContinuousAnimation` set while visible for
+fluid sub-pixel time scrolling. Process Monitor also implements `IRedXeInteractiveWidget` for click-to-expand and wheel
+pagination. None of these widgets expose `IRedXeWindowWidget`;
+`GdiOrbit` remains the bundled native-window example, opt-in and absent from every shipped page. Every viewer also exposes `IRedXeRaisedWidget` (`1/4`, `1/3`, `1/2`, or `1/1` extent; Process Monitor asks for full `1/1`, and the 4 graph widgets ask for half `1/2`).
 
 | Plugin ID | Type ID | Settings | Datasets |
 | --- | --- | --- | --- |
 | `builtin.process-viewer` | `process-viewer` | `topN` 1–32, default 10; `hideIdle`, default `true` | `process.activity` (2 s) |
+| `builtin.process-monitor` | `process-monitor` | `groupingMode`, `hideIdle`, `highlightDurationMs`, `sortBy`, `columnMode` | `process.activity` (1 s) |
 | `builtin.system-pulse` | `system-pulse` | `{}` | `system.summary` (1 s) |
 | `builtin.cpu-meter` | `cpu-meter` | `{}` | `cpu.summary` + `cpu.logical` (1 s) |
+| `builtin.cpu-graph` | `cpu-graph` | `timeWindowSeconds` 60–1800, default 300; `yScale`, default `auto` | `cpu.summary` + `thermal.sensor` (1 s / 10 s) |
 | `builtin.memory-meter` | `memory-meter` | `{}` | `memory.summary` (1 s) |
+| `builtin.memory-graph` | `memory-graph` | `timeWindowSeconds` 60–1800, default 300; `yScale`, default `auto` | `memory.summary` (1 s) |
 | `builtin.network-meter` | `network-meter` | `topN` 1–16, default 8 | `network.interface` + `network.protocol` (1 s) |
+| `builtin.network-graph` | `network-graph` | `timeWindowSeconds` 60–1800, default 300; `yScale`, default `auto` | `network.interface` + `network.protocol` (1 s) |
 | `builtin.storage-meter` | `storage-meter` | `{}` | `storage.volume` (5 s) + `storage.disk` (1 s) |
 | `builtin.gpu-meter` | `gpu-meter` | `{}` | `gpu.adapter` (1 s) |
 | `builtin.gpu-processes` | `gpu-processes` | `topN` 1–16, default 8 | `gpu.process` + `process.activity` (2 s) |
 | `builtin.power-meter` | `power-meter` | `{}` | `power.summary` + `battery.list` (5 s) |
+| `builtin.cpu-power-graph` | `cpu-power-graph` | `timeWindowSeconds` 60–1800, default 300; `yScale`, default `auto` | `cpu.power` (1 s) |
 | `builtin.thermal-meter` | `thermal-meter` | `{}` | `thermal.sensor` + `fan.sensor` (10 s) |
 
 Do not ship dashboard viewers for `source.status`, `thread.list`, or `gpu.engine`. Each widget asks the host for

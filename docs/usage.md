@@ -86,6 +86,14 @@ Without `trayIcon`, Release shows the icon and Debug does not. The shipped files
 
 If Windows is still busy when RedXe starts (right after you sign in), the icon can take a few seconds to appear. It also comes back by itself when Windows Explorer restarts.
 
+## Isolate XENEON window chrome
+
+The Release build sets `"isolateXeneonDisplay": true` by default (Debug defaults to `false`) so the XENEON dashboard stays dedicated and unobtrusive without installing a system-wide mouse hook or fighting the Windows Shell taskbar:
+
+- **Topmost tool window, out of Alt+Tab**: RedXe runs as a borderless topmost tool window (`WS_EX_TOOLWINDOW | WS_EX_TOPMOST`) positioned over the XENEON display without stealing focus, omitting itself from the taskbar and `Alt+Tab` switcher (use the tray icon or settings file to configure or exit).
+- **Touch stays native**: Touch and pen gestures on the XENEON work natively via Windows `WM_POINTER`.
+- **No global mouse hook or AppBar reservation**: System mouse input and Explorer desktop work areas remain untouched. Toggle `"isolateXeneonDisplay": false` in your settings file at any time to revert live to normal window chrome without restarting.
+
 ## Dock
 
 Instead of the window above, RedXe can run as a **bar along one edge of a monitor** — any monitor, not only the XENEON — like a second taskbar. Put a `dock` object in the settings file, or try it for one run from the command line:
@@ -237,9 +245,10 @@ Host fields you typically edit:
 | `services` | `Logicon` | Background services that run with the dashboard, such as the [Logicon](plugins/logicon.md) keypad service |
 | `dock` | off | Run RedXe as a bar on a screen edge instead of a window; see [Dock](#dock) |
 | `trayIcon` | `true` in Release, `false` in Debug | Show RedXe's icon in the notification area; see [Notification-area icon](#notification-area-icon) |
+| `isolateXeneonDisplay` | `true` in Release, `false` in Debug | Run the active XENEON dashboard as a borderless topmost tool window out of taskbar and `Alt+Tab` (minor 5); applies live |
 | `pages` | 1–16 | Ordered pages. Optional `name` is the label; omitted names display as `Page N` |
 
-This build reads `"version": { "major": 5 }` only (minor `1` adds `services`, minor `2` adds `dock`, minor `3` adds `trayIcon`, the `secondary` monitor, and `dock.animationMilliseconds`, and minor `4` adds `continuousFrameRate`; older minors still load). A leftover version 4 file is invalid: the default path is backed up and replaced with the shipped template; `--settings` leaves the portable file alone.
+This build reads `"version": { "major": 5 }` only (minor `1` adds `services`, minor `2` adds `dock`, minor `3` adds `trayIcon`, the `secondary` monitor, and `dock.animationMilliseconds`, minor `4` adds `continuousFrameRate`, and minor `5` adds `isolateXeneonDisplay`; older minors still load). A leftover version 4 file is invalid: the default path is backed up and replaced with the shipped template; `--settings` leaves the portable file alone.
 
 To reduce CPU and GPU work while continuous animation is settled, set `"continuousFrameRate": 30`. The image size,
 glyphs and effects stay the same; page swipes, raised-view motion and input updates keep their immediate response.

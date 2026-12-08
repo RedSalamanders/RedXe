@@ -263,11 +263,13 @@ bool TestPlugin() noexcept
                      L"one Zoom metadata row that only publishes actions");
     const RedXeActionContract* actions = nullptr;
     success &= Check(
-        SUCCEEDED(actionContract(Zoom::kPluginId, &actions)) && actions && actions->namespaceCount == 1 && actions->namespaces[0].actionCount == 2 &&
+        SUCCEEDED(actionContract(Zoom::kPluginId, &actions)) && actions && actions->namespaceCount == 1 && actions->namespaces[0].actionCount == 13 &&
             std::strcmp(actions->namespaces[0].actions[0].name, "zoom.open") == 0 && actions->namespaces[0].actions[0].targetKind == RedXeActionTargetNone &&
             actions->namespaces[0].actions[0].flags == RedXeActionFlagDeferred && std::strcmp(actions->namespaces[0].actions[1].name, "zoom.join") == 0 &&
-            actions->namespaces[0].actions[1].targetKind == RedXeActionTargetMeeting && actions->namespaces[0].actions[1].flags == RedXeActionFlagDeferred,
-        L"only the deferred browser actions are published, zoom.join with the meeting grammar");
+            actions->namespaces[0].actions[1].targetKind == RedXeActionTargetMeeting && actions->namespaces[0].actions[1].flags == RedXeActionFlagDeferred &&
+            std::strcmp(actions->namespaces[0].actions[2].name, "zoom.focus") == 0 && actions->namespaces[0].actions[2].targetKind == RedXeActionTargetWindow &&
+            std::strcmp(actions->namespaces[0].actions[3].name, "zoom.mute") == 0 && actions->namespaces[0].actions[3].targetKind == RedXeActionTargetChords,
+        L"browser and keystroke-linked Zoom actions are published with expected target grammars");
 
     TestHost host;
     constexpr char envelope[] = R"({"plugin":{},"instance":{}})";
@@ -298,7 +300,7 @@ bool TestPlugin() noexcept
     success &= Check(FAILED(create(__uuidof(IRedXeActionPack), &settingsOptions, &host, Zoom::kPluginId, withSettings.put_void())) && ! withSettings,
                      L"the action pack takes no settings");
 
-    // Both actions are deferred: a queued or coalesced launch is S_FALSE, never completion.
+    // All actions are deferred: a queued or coalesced forward is S_FALSE, never completion.
     RedXeActionRequest request{};
     request.sizeBytes  = sizeof(request);
     request.actionUtf8 = "zoom.open";
@@ -315,20 +317,42 @@ bool TestPlugin() noexcept
     constexpr char browserJoin[] = "https://app.zoom.us/wc/12345678901/join?fromPWA=1&pwd=opaque";
     request.targetUtf8           = browserJoin;
     success &= Check(pack->Execute(&request) == S_FALSE && std::strcmp(host.target.data(), browserJoin) == 0, L"zoom.join preserves a browser-join link");
+    request.actionUtf8 = "zoom.focus";
+    request.targetUtf8 = nullptr;
+    success &= Check(pack->Execute(&request) == S_FALSE && std::strcmp(host.action.data(), "system.window.focus") == 0 &&
+                         std::strcmp(host.target.data(), "exe:Zoom.exe") == 0,
+                     L"zoom.focus forwards exe:Zoom.exe to system.window.focus");
+    request.targetUtf8 = "title:Zoom Meeting";
+    success &= Check(pack->Execute(&request) == S_FALSE && std::strcmp(host.action.data(), "system.window.focus") == 0 &&
+                         std::strcmp(host.target.data(), "title:Zoom Meeting") == 0,
+                     L"zoom.focus honors custom window selector targets");
+    request.actionUtf8 = "zoom.mute";
+    request.targetUtf8 = nullptr;
+    success &= Check(pack->Execute(&request) == S_FALSE && std::strcmp(host.action.data(), "keys.press") == 0 &&
+                         std::strcmp(host.target.data(), "Alt+A@exe:Zoom.exe") == 0,
+                     L"zoom.mute defaults to Alt+A@exe:Zoom.exe via keys.press");
+    request.targetUtf8 = "Ctrl+Shift+A@title:Zoom";
+    success &= Check(pack->Execute(&request) == S_FALSE && std::strcmp(host.action.data(), "keys.press") == 0 &&
+                         std::strcmp(host.target.data(), "Ctrl+Shift+A@title:Zoom") == 0,
+                     L"zoom.mute honors custom keystroke and window overrides");
     host.requestResult = S_FALSE;
     success &= Check(pack->Execute(&request) == S_FALSE, L"a coalesced launch is still deferred");
     host.requestResult = HRESULT_FROM_WIN32(ERROR_BUSY);
     success &= Check(pack->Execute(&request) == HRESULT_FROM_WIN32(ERROR_BUSY), L"a full host ring is reported");
     host.requestResult    = S_OK;
     const uint32_t before = host.requests;
+    request.actionUtf8    = "zoom.join";
     for (const char* invalid : {"https://evil.example/j/1234567890", "https://evil.example#.zoom.us/j/1234567890", static_cast<const char*>(nullptr)})
     {
         request.targetUtf8 = invalid;
         success &= Check(pack->Execute(&request) == E_INVALIDARG && host.requests == before, L"a bad or missing meeting link cannot launch");
     }
     request.actionUtf8 = "zoom.mute";
+    request.targetUtf8 = "Hyper+Q";
+    success &= Check(pack->Execute(&request) == E_INVALIDARG && host.requests == before, L"an invalid Zoom shortcut override is refused");
+    request.actionUtf8 = "zoom.signIn";
     request.targetUtf8 = nullptr;
-    success &= Check(pack->Execute(&request) == E_INVALIDARG && host.requests == before, L"an unpublished verb cannot launch");
+    success &= Check(pack->Execute(&request) == E_INVALIDARG && host.requests == before, L"an unpublished SDK verb cannot execute");
     return success;
 }
 } // namespace

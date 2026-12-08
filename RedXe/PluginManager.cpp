@@ -638,8 +638,22 @@ private:
 [[nodiscard]] bool WalkSettingsEvidence(const AppSettings& settings, SettingsEvidenceStream& stream)
 {
     // Structured bindings deliberately make additions to these records require a witness-policy decision.
-    const auto& [major, minor, retention, background, dock, tray, rate, source, plugins, pluginCount, services, serviceCount, retired, dashboard] = settings;
-    const auto& [columns, rows, activeId, pages, pageCount, activeIndex, wrap]                                                                    = dashboard;
+    const auto& [major,
+                 minor,
+                 retention,
+                 background,
+                 dock,
+                 tray,
+                 isolateXeneon,
+                 rate,
+                 source,
+                 plugins,
+                 pluginCount,
+                 services,
+                 serviceCount,
+                 retired,
+                 dashboard]                                                    = settings;
+    const auto& [columns, rows, activeId, pages, pageCount, activeIndex, wrap] = dashboard;
     (void)source;
     (void)activeIndex;
     if (pluginCount > kMaximumSettingsPlugins || plugins.size() != pluginCount || serviceCount > kMaximumSettingsServices || services.size() != serviceCount ||
@@ -650,8 +664,8 @@ private:
     const auto& [edge, monitor, thickness, mode, reserve, peek, revealDelay, hideDelay, animation] = dock;
     if (! (stream.Scalar(major) && stream.Scalar(minor) && stream.Scalar(retention) && stream.Scalar(background) && stream.Scalar(edge) &&
            stream.Text(monitor) && stream.Scalar(thickness) && stream.Scalar(mode) && stream.Scalar(reserve) && stream.Scalar(peek) &&
-           stream.Scalar(revealDelay) && stream.Scalar(hideDelay) && stream.Scalar(animation) && stream.Scalar(tray) && stream.Scalar(rate) &&
-           stream.Scalar(pluginCount)))
+           stream.Scalar(revealDelay) && stream.Scalar(hideDelay) && stream.Scalar(animation) && stream.Scalar(tray) && stream.Scalar(isolateXeneon) &&
+           stream.Scalar(rate) && stream.Scalar(pluginCount)))
         return false;
     for (const auto& plugin : plugins)
     {

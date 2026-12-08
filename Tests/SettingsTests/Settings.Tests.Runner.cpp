@@ -399,7 +399,7 @@ constexpr std::string_view kRepresentative = R"json(
     // Development page: Launcher, Triangle, Matrix. The Debug template adds a Logicon page for the developer-only
     // monitor tile. Both templates end with a full-canvas 5H4D3R5 page. No shipped page places a native-window
     // widget.
-    if (debug.dashboard.pageCount != 5 || debug.dashboard.pages[0].widgetCount != 3)
+    if (debug.dashboard.pageCount != 6 || debug.dashboard.pages[0].widgetCount != 3)
     {
         std::wprintf(
             L"Debug template page count contract failed (%u pages, first widgets %u).\n", debug.dashboard.pageCount, debug.dashboard.pages[0].widgetCount);
@@ -412,18 +412,19 @@ constexpr std::string_view kRepresentative = R"json(
     }
     if (debug.dashboard.pages[1].widgetCount != 2 || debug.dashboard.pages[1].id.View() != "logicon" ||
         debug.dashboard.pages[1].widgets[0].pluginId.View() != "builtin.logicon-monitor" || debug.dashboard.pages[2].widgetCount != 7 ||
-        debug.dashboard.pages[3].widgetCount != 10 || debug.dashboard.pages[4].widgetCount != 1 ||
-        debug.dashboard.pages[4].widgets[0].pluginId.View() != "builtin.5h4d3r5" || release.dashboard.pageCount != 4 ||
-        release.dashboard.pages[0].widgetCount != 1 || release.dashboard.pages[1].widgetCount != 7 || release.dashboard.pages[2].widgetCount != 10 ||
-        release.dashboard.pages[3].widgetCount != 1 || release.dashboard.pages[3].widgets[0].pluginId.View() != "builtin.5h4d3r5" ||
+        debug.dashboard.pages[3].widgetCount != 10 || debug.dashboard.pages[4].widgetCount != 5 || debug.dashboard.pages[4].name.View() != "Telemetry" ||
+        debug.dashboard.pages[5].widgetCount != 1 || debug.dashboard.pages[5].widgets[0].pluginId.View() != "builtin.5h4d3r5" ||
+        release.dashboard.pageCount != 5 || release.dashboard.pages[0].widgetCount != 1 || release.dashboard.pages[1].widgetCount != 7 ||
+        release.dashboard.pages[2].widgetCount != 10 || release.dashboard.pages[3].widgetCount != 5 || release.dashboard.pages[3].name.View() != "Telemetry" ||
+        release.dashboard.pages[4].widgetCount != 1 || release.dashboard.pages[4].widgets[0].pluginId.View() != "builtin.5h4d3r5" ||
         debug.logRetentionDays != 15 || release.logRetentionDays != 15)
     {
         std::wprintf(L"Deployed template page inventory contract failed.\n");
         return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     }
     // The 5H4D3R5 pages author only the keys they change; the rest merge from the plugin defaults.
-    const std::string_view debugShaders   = debug.dashboard.pages[4].widgets[0].privateConfiguration.View();
-    const std::string_view releaseShaders = release.dashboard.pages[3].widgets[0].privateConfiguration.View();
+    const std::string_view debugShaders   = debug.dashboard.pages[5].widgets[0].privateConfiguration.View();
+    const std::string_view releaseShaders = release.dashboard.pages[4].widgets[0].privateConfiguration.View();
     if (debugShaders.find("\"shuffle\":true") == std::string_view::npos || debugShaders.find("\"intervalSeconds\":60") == std::string_view::npos ||
         debugShaders.find("\"mode\":\"slideshow\"") == std::string_view::npos || releaseShaders.find("\"intervalSeconds\":120") == std::string_view::npos ||
         releaseShaders.find("\"shader\":\"seascape\"") == std::string_view::npos || releaseShaders.find("\"renderScalePercent\":50") == std::string_view::npos)
@@ -461,6 +462,12 @@ constexpr std::string_view kRepresentative = R"json(
         release.sourceDocument.find("\"trayIcon\": true") == std::string::npos)
     {
         std::wprintf(L"Deployed templates must author trayIcon: false in Debug and true in Release.\n");
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+    if (debug.isolateXeneonDisplay || ! release.isolateXeneonDisplay || debug.sourceDocument.find("\"isolateXeneonDisplay\": false") == std::string::npos ||
+        release.sourceDocument.find("\"isolateXeneonDisplay\": true") == std::string::npos)
+    {
+        std::wprintf(L"Deployed templates must author isolateXeneonDisplay: false in Debug and true in Release.\n");
         return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     }
     if (debug.continuousFrameRate != ContinuousFrameRate::Display || release.continuousFrameRate != ContinuousFrameRate::Display ||
@@ -510,12 +517,19 @@ constexpr std::string_view kRepresentative = R"json(
     if (! yyjson_is_obj(rootBackground) || ! yyjson_is_str(yyjson_obj_get(rootBackground, "default")) ||
         std::string_view(yyjson_get_str(yyjson_obj_get(rootBackground, "default"))) != "#000000")
         return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-    // trayIcon is a boolean without a schema default: the omitted value depends on the build.
+    // trayIcon and isolateXeneonDisplay are booleans without a schema default: omitted values depend on the build.
     yyjson_val* rootTrayIcon = yyjson_is_obj(properties) ? yyjson_obj_get(properties, "trayIcon") : nullptr;
     if (! yyjson_is_obj(rootTrayIcon) || ! yyjson_is_str(yyjson_obj_get(rootTrayIcon, "type")) ||
         std::string_view(yyjson_get_str(yyjson_obj_get(rootTrayIcon, "type"))) != "boolean" || yyjson_obj_get(rootTrayIcon, "default"))
     {
         std::wprintf(L"The schema must declare trayIcon as a boolean without a default.\n");
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+    yyjson_val* rootIsolate = yyjson_is_obj(properties) ? yyjson_obj_get(properties, "isolateXeneonDisplay") : nullptr;
+    if (! yyjson_is_obj(rootIsolate) || ! yyjson_is_str(yyjson_obj_get(rootIsolate, "type")) ||
+        std::string_view(yyjson_get_str(yyjson_obj_get(rootIsolate, "type"))) != "boolean" || yyjson_obj_get(rootIsolate, "default"))
+    {
+        std::wprintf(L"The schema must declare isolateXeneonDisplay as a boolean without a default.\n");
         return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     }
     yyjson_val* defs        = yyjson_obj_get(root, "$defs");
@@ -579,7 +593,8 @@ constexpr std::string_view kRepresentative = R"json(
             }
         }
     }
-    for (const char* pluginDefinition : {"matrixSettings", "studioClockSettings", "deskClockSettings", "shadersSettings"})
+    for (const char* pluginDefinition :
+         {"matrixSettings", "processMonitorSettings", "logGraphSettings", "studioClockSettings", "deskClockSettings", "shadersSettings"})
     {
         yyjson_val* definition           = yyjson_is_obj(defs) ? yyjson_obj_get(defs, pluginDefinition) : nullptr;
         yyjson_val* definitionProperties = yyjson_is_obj(definition) ? yyjson_obj_get(definition, "properties") : nullptr;
@@ -859,6 +874,23 @@ constexpr std::string_view kRepresentative = R"json(
         return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     }
 
+    constexpr std::string_view telemetryWidgetsSettings =
+        R"json({"version":{"major":5},"pages":[{"widgets":[{"plugin":"builtin.process-monitor"},{"plugin":"builtin.process-monitor","groupingMode":"byName","sortBy":"memory","columnMode":"2","highlightDurationMs":900,"hideIdle":false},{"plugin":"builtin.cpu-graph","timeWindowSeconds":600,"yScale":"linear"},{"plugin":"builtin.network-graph"}]}]})json";
+    AppSettings telemetryWidgets{};
+    if (FAILED(ParseAppSettingsJson(telemetryWidgetsSettings, telemetryWidgets)) ||
+        telemetryWidgets.dashboard.pages[0].widgets[0].privateConfiguration.View() !=
+            R"json({"groupingMode":"appTree","hideIdle":true,"highlightDurationMs":1400,"sortBy":"cpu","columnMode":"auto"})json" ||
+        telemetryWidgets.dashboard.pages[0].widgets[1].privateConfiguration.View().find("\"groupingMode\":\"byName\"") == std::string_view::npos ||
+        telemetryWidgets.dashboard.pages[0].widgets[1].privateConfiguration.View().find("\"hideIdle\":false") == std::string_view::npos ||
+        telemetryWidgets.dashboard.pages[0].widgets[1].privateConfiguration.View().find("\"highlightDurationMs\":900") == std::string_view::npos ||
+        telemetryWidgets.dashboard.pages[0].widgets[1].privateConfiguration.View().find("\"sortBy\":\"memory\"") == std::string_view::npos ||
+        telemetryWidgets.dashboard.pages[0].widgets[1].privateConfiguration.View().find("\"columnMode\":\"2\"") == std::string_view::npos ||
+        telemetryWidgets.dashboard.pages[0].widgets[2].privateConfiguration.View() != R"json({"timeWindowSeconds":600,"yScale":"linear"})json" ||
+        telemetryWidgets.dashboard.pages[0].widgets[3].privateConfiguration.View() != R"json({"timeWindowSeconds":300,"yScale":"auto"})json")
+    {
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+
     // backgroundColor is a host-reserved widget key: it lifts onto the typed instance and never enters the plugin
     // settings object, so the plugin defaults merge and validators stay unaware of it.
     constexpr std::string_view studioClockSettings =
@@ -1092,6 +1124,10 @@ constexpr std::string_view kRepresentative = R"json(
         std::string_view{R"json({"version":{"major":5},"pages":[{"widgets":[{"plugin":"builtin.process-viewer","topN":33}]}]})json"},
         std::string_view{R"json({"version":{"major":5},"pages":[{"widgets":[{"plugin":"builtin.process-viewer","topN":10,"bad":1}]}]})json"},
         std::string_view{R"json({"version":{"major":5},"pages":[{"widgets":[{"plugin":"builtin.process-viewer","hideIdle":1}]}]})json"},
+        std::string_view{R"json({"version":{"major":5},"pages":[{"widgets":[{"plugin":"builtin.process-monitor","groupingMode":"invalid"}]}]})json"},
+        std::string_view{R"json({"version":{"major":5},"pages":[{"widgets":[{"plugin":"builtin.process-monitor","highlightDurationMs":299}]}]})json"},
+        std::string_view{R"json({"version":{"major":5},"pages":[{"widgets":[{"plugin":"builtin.cpu-graph","timeWindowSeconds":59}]}]})json"},
+        std::string_view{R"json({"version":{"major":5},"pages":[{"widgets":[{"plugin":"builtin.network-graph","yScale":"exponential"}]}]})json"},
         std::string_view{R"json({"version":{"major":5},"pages":[{"widgets":[{"plugin":"builtin.network-meter","topN":0}]}]})json"},
         std::string_view{R"json({"version":{"major":5},"pages":[{"widgets":[{"plugin":"builtin.gpu-processes","topN":17}]}]})json"},
         std::string_view{R"json({"version":{"major":5},"pages":[{"widgets":[{"plugin":"builtin.studio-clock","showSeconds":1}]}]})json"},
@@ -1828,6 +1864,68 @@ constexpr std::string_view kRepresentative = R"json(
     return S_OK;
 }
 
+[[nodiscard]] HRESULT ValidateIsolateXeneonDisplaySettings() noexcept
+{
+#if defined(_DEBUG)
+    constexpr bool buildDefault = false;
+#else
+    constexpr bool buildDefault = true;
+#endif
+    AppSettings omitted{};
+    AppSettings olderMinor{};
+    AppSettings enabled{};
+    AppSettings disabled{};
+    if (kRedXeDefaultIsolateXeneonDisplay != buildDefault || AppSettings{}.isolateXeneonDisplay != buildDefault ||
+        FAILED(ParseAppSettingsJson(R"json({"version":{"major":5,"minor":5},"pages":[{}]})json", omitted)) || omitted.isolateXeneonDisplay != buildDefault ||
+        FAILED(ParseAppSettingsJson(R"json({"version":{"major":5,"minor":4},"pages":[{}]})json", olderMinor)) ||
+        olderMinor.isolateXeneonDisplay != buildDefault ||
+        FAILED(ParseAppSettingsJson(R"json({"version":{"major":5,"minor":5},"isolateXeneonDisplay":true,"pages":[{}]})json", enabled)) ||
+        ! enabled.isolateXeneonDisplay ||
+        FAILED(ParseAppSettingsJson(R"json({"version":{"major":5,"minor":5},"isolateXeneonDisplay":false,"pages":[{}]})json", disabled)) ||
+        disabled.isolateXeneonDisplay)
+    {
+        std::wprintf(L"isolateXeneonDisplay did not parse to the build default or the authored boolean.\n");
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+    AppSettings toggled          = disabled;
+    toggled.sourceDocument       = enabled.sourceDocument;
+    toggled.isolateXeneonDisplay = true;
+    if (toggled != enabled)
+    {
+        std::wprintf(L"isolateXeneonDisplay changed typed settings other than itself.\n");
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+    if (RuntimeSettingsEqual(disabled, enabled) || RuntimeSettingsEqual(enabled, disabled) || ! ActiveDashboardRuntimeEquals(disabled, enabled))
+    {
+        std::wprintf(L"An isolateXeneonDisplay toggle is not a runtime change that keeps the active page.\n");
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+    const std::string_view defaults[]{
+        R"json({"version":{"major":5,"minor":5},"isolateXeneonDisplay":"true","pages":[{}]})json",
+        R"json({"version":{"major":5,"minor":5},"isolateXeneonDisplay":1,"pages":[{}]})json",
+        R"json({"version":{"major":5,"minor":5},"isolateXeneonDisplay":null,"pages":[{}]})json",
+        R"json({"version":{"major":5,"minor":5},"isolateXeneonDisplay":{},"pages":[{}]})json",
+    };
+    for (const std::string_view document : defaults)
+    {
+        if (FAILED(ParseAppSettingsJson(document, omitted)) || omitted.isolateXeneonDisplay != buildDefault || omitted.sourceDocument != document)
+        {
+            std::wprintf(L"A malformed isolateXeneonDisplay did not use the build default.\n");
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+    }
+    AppSettings diagnosed{};
+    SettingsParseDiagnostic diagnostic{};
+    if (SUCCEEDED(ParseAppSettingsJsonDetailed(
+            R"json({"version":{"major":5,"minor":5},"isolateXeneonDisplay":true,"isolateXeneonDisplay":false,"pages":[{}]})json", diagnosed, diagnostic)) ||
+        diagnostic.path != "$.isolateXeneonDisplay")
+    {
+        std::wprintf(L"The isolateXeneonDisplay diagnostic path is %hs, not $.isolateXeneonDisplay.\n", diagnostic.path.c_str());
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+    return S_OK;
+}
+
 // RuntimeSettingsEqual, the check a live reload makes before it applies anything (Application::ApplySettings): a
 // candidate that differs from the running settings in any one root member is a runtime change, and one that differs
 // only in the retained source text or the retired services entries, which nothing runs, only becomes the source.
@@ -1860,6 +1958,7 @@ constexpr std::string_view kRepresentative = R"json(
             {L"backgroundRgb", [](AppSettings& settings) noexcept { settings.backgroundRgb ^= 0x010203U; }, true},
             {L"dock", [](AppSettings& settings) noexcept { ++settings.dock.animationMilliseconds; }, true},
             {L"trayIcon", [](AppSettings& settings) noexcept { settings.trayIcon = ! settings.trayIcon; }, true},
+            {L"isolateXeneonDisplay", [](AppSettings& settings) noexcept { settings.isolateXeneonDisplay = ! settings.isolateXeneonDisplay; }, true},
             {L"continuousFrameRate", [](AppSettings& settings) noexcept { settings.continuousFrameRate = ContinuousFrameRate::Thirty; }, true},
             {L"plugins", [](AppSettings& settings) noexcept { settings.plugins[0].enabled = ! settings.plugins[0].enabled; }, true},
             {L"pluginCount", [](AppSettings& settings) noexcept { ++settings.pluginCount; }, true},
@@ -4251,6 +4350,7 @@ int wmain()
                        {L"dock", ValidateDockSettings},
                        {L"dock thickness layout", ValidateDockThicknessLayout},
                        {L"tray icon", ValidateTrayIconSettings},
+                       {L"isolate xeneon display", ValidateIsolateXeneonDisplaySettings},
                        {L"continuous frame rate", TestContinuousFrameRateSettings},
                        {L"immutable JSON storage", TestJsonObjectSettingsStorage},
                        {L"runtime settings", ValidateRuntimeSettingsEqual},

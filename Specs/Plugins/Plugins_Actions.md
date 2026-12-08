@@ -152,6 +152,7 @@ the full bar, never on the strip (`Specs/UI/UI_Windowing.md` "Autohide"). It pin
 | `system.shutdown`, `system.restart` | NowOrSeconds 0–3600, **X** | `InitiateSystemShutdownExW` under `SE_SHUTDOWN_NAME` with the countdown; `now` is 0 s. |
 | `system.shutdown.cancel` | None | `AbortSystemShutdownW`. |
 | `system.process.close` | Window selector | `WM_CLOSE` to the selected window, or to every window an `exe:` selector matches (at most 16); never terminates a process. |
+| `system.window.focus` | Window selector | Restores a matching window if iconic and brings it to the foreground; non-elevated UIPI bounds apply. |
 | `system.power.plan` | Text: `balanced`, `highPerformance`, `powerSaver`, or a GUID | `PowerSetActiveScheme`. |
 | `system.theme` | Enum `light` / `dark` / `toggle` | `AppsUseLightTheme` and `SystemUsesLightTheme` under `HKCU\...\Themes\Personalize`, then `WM_SETTINGCHANGE` `ImmersiveColorSet`. |
 | `system.taskManager` | None, **D** | Launches `Taskmgr.exe` on the launch worker. |
@@ -160,9 +161,9 @@ the full bar, never on the strip (`Specs/UI/UI_Windowing.md` "Autohide"). It pin
 
 | Action | Target | Behavior |
 | --- | --- | --- |
-| `keys.press` | Chords (1–8) | Each chord's modifiers down, key down, key up, modifiers up, in order. |
+| `keys.press` | Chords (`1–16` steps of chords or `wait:<ms>`) optionally `@<window>` | If `@<window>` is present, focus that window first (fails `ERROR_NOT_FOUND` without injecting if absent), then inject each chord (`modifiers` down, `key` down/up, `modifiers` up) and `Sleep` any `wait:<ms>` delay (`10–2000` ms per wait, `5000` ms total wait budget) in order. |
 | `keys.down`, `keys.up` | One chord | Hold / release; the host tracks one held chord. |
-| `keys.type` | Text | `KEYEVENTF_UNICODE` per UTF-16 unit. |
+| `keys.type` | Text optionally `@<window>` | If `@<window>` is present, focus that window first, then `KEYEVENTF_UNICODE` per UTF-16 unit. |
 | `keys.media` | Enum `play-pause`, `stop`, `next-track`, `previous-track`, `volume-up`, `volume-down`, `mute` | The matching `VK_MEDIA_*` / `VK_VOLUME_*` tap. |
 | `keys.lock` | Enum `caps`, `num`, `scroll` | Tap of the lock key. |
 | `keys.layout` | Text: a language tag or an 8-digit KLID (not **I**) | `LoadKeyboardLayoutW` and `WM_INPUTLANGCHANGEREQUEST` to the foreground window. |
@@ -217,7 +218,7 @@ caller-owned bounded storage.
 | **Integer** | Decimal within `[targetMinimum, targetMaximum]`. |
 | **Delta** | `n`, `+n`, `-n`; relative forms are clamped to the bounds at execution (`ParseDelta`). |
 | **Enum** | One of the descriptor's `\|`-separated `targetOptions`, case-sensitive. |
-| **Chords** | `chord(,chord)*`, at most `kMaximumChords` (8); `chord` = `(Mod+)*Key`; `Mod` ∈ `Ctrl`, `Shift`, `Alt`, `Win`; `Key` is a letter, digit, `F1`–`F24`, one of the named keys in `docs/actions.md`, or `VK:<hex>`; names are case-insensitive (`ParseChords` → `ChordSequence` of `KeyChord`). |
+| **Chords** | `step(,step)*`, at most `kMaximumChords` (16); `step` is `(Mod+)*Key` or `wait:<ms>` (`10`–`2000` ms per step, total wait budget `kMaximumSequenceTotalWaitMilliseconds` = 5000 ms; sequence cannot consist solely of waits unless paired cleanly per parser rules); `Mod` ∈ `Ctrl`, `Shift`, `Alt`, `Win`; `Key` is a letter, digit, `F1`–`F24`, one of the named keys in `docs/actions.md`, or `VK:<hex>`; names are case-insensitive (`ParseChords` → `ChordSequence` of `KeyChord`). Note `keys.down`/`keys.up` carry `WindowSuffix` absent and exactly one non-wait chord. |
 | **Point** | `<x>,<y>` (physical virtual-screen pixels), `+<dx>,+<dy>`, or `center`, each optionally `@<monitor>` (`ParsePoint`). |
 | **Monitor** | `primary`, `secondary` (the first display in `EnumDisplayMonitors` order that is neither the primary nor the display XENEON discovery found, and that XENEON only when it is the only display that is not the primary: `SecondaryMonitorRank`, the dock's rule too; the host repeats discovery on every `WM_DISPLAYCHANGE`), `xeneon` (the monitor hosting RedXe's window), `<n>` (1-based `EnumDisplayMonitors` order, counting a display whose information cannot be read), `name:<substring>` (`ParseMonitorSelector`; an action matches the GDI device name, `\\.\DISPLAYn`, without case). `all` is accepted only in the trailing `@<monitor>` of an action flagged `MonitorSuffix`; a **Monitor** target and a **Point**'s `@<monitor>` reject it. An action whose selector names no display MUST fail with `ERROR_NOT_FOUND`: unlike the dock it never falls back to the primary, so `secondary` on a single display is not found. `HostActions::VisitMonitor` is the per-display step of that search. |
 | **Window** | `foreground`, `exe:<image.exe>`, `class:<class>`, `title:<substring>` (`ParseWindowSelector`; `WindowSelector.cpp` walks the visible, ownerless, non-tool top-level windows in Z order without allocating and selects the first match, except that `system.process.close` takes every match of an `exe:` selector, at most 16; `foreground` is the foreground window itself). |

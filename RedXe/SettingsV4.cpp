@@ -39,23 +39,31 @@ using unique_doc     = wil::unique_any<yyjson_doc*, decltype(&yyjson_doc_free), 
 using unique_mut_doc = wil::unique_any<yyjson_mut_doc*, decltype(&yyjson_mut_doc_free), yyjson_mut_doc_free>;
 using unique_json    = wil::unique_any<char*, decltype(&free), free>;
 
-constexpr char kMatrixPlugin[]        = "builtin.matrix-rain";
-constexpr char kProcessViewerPlugin[] = "builtin.process-viewer";
-constexpr char kNetworkMeterPlugin[]  = "builtin.network-meter";
-constexpr char kGpuProcessesPlugin[]  = "builtin.gpu-processes";
-constexpr char kStudioClockPlugin[]   = "builtin.studio-clock";
-constexpr char kDeskClockPlugin[]     = "builtin.desk-clock";
-constexpr char kShadersPlugin[]       = "builtin.5h4d3r5";
-constexpr char kWeatherPlugin[]       = "builtin.weather";
-constexpr char kLauncherPlugin[]      = "builtin.launcher";
-constexpr char kAvControlPlugin[]     = "builtin.av-control";
+constexpr char kMatrixPlugin[]         = "builtin.matrix-rain";
+constexpr char kProcessViewerPlugin[]  = "builtin.process-viewer";
+constexpr char kProcessMonitorPlugin[] = "builtin.process-monitor";
+constexpr char kCpuGraphPlugin[]       = "builtin.cpu-graph";
+constexpr char kMemoryGraphPlugin[]    = "builtin.memory-graph";
+constexpr char kCpuPowerGraphPlugin[]  = "builtin.cpu-power-graph";
+constexpr char kNetworkGraphPlugin[]   = "builtin.network-graph";
+constexpr char kNetworkMeterPlugin[]   = "builtin.network-meter";
+constexpr char kGpuProcessesPlugin[]   = "builtin.gpu-processes";
+constexpr char kStudioClockPlugin[]    = "builtin.studio-clock";
+constexpr char kDeskClockPlugin[]      = "builtin.desk-clock";
+constexpr char kShadersPlugin[]        = "builtin.5h4d3r5";
+constexpr char kWeatherPlugin[]        = "builtin.weather";
+constexpr char kLauncherPlugin[]       = "builtin.launcher";
+constexpr char kAvControlPlugin[]      = "builtin.av-control";
 constexpr char kMatrixDefaults[] =
     R"json({"seed":1999,"glyphHeightDips":18,"densityPercent":70,"speedPercent":100,"trailLengthGlyphs":18,"mutationPerSecond":8,"headColor":"#F6FFF6","trailColor":"#33FF33","glowPercent":35})json";
 constexpr char kProcessViewerDefaults[] = R"json({"topN":10,"hideIdle":true})json";
-constexpr char kRankedViewerDefaults[]  = R"json({"topN":8})json";
-constexpr char kDeskClockDefaults[]     = R"json({"flipDurationMilliseconds":420,"cardColor":"#FF3B43","digitColor":"#FFFFFF","dateColor":"#D8D8D8"})json";
-constexpr char kWeatherDefaults[]       = R"json({"locationMode":"automatic","location":"","temperatureUnit":"celsius","windUnit":"kmh"})json";
-constexpr char kLauncherDefaults[]      = R"json({"shortcuts":[],"iconSize":"automatic"})json";
+constexpr char kProcessMonitorDefaults[] =
+    R"json({"groupingMode":"appTree","hideIdle":true,"highlightDurationMs":1400,"sortBy":"cpu","columnMode":"auto"})json";
+constexpr char kLogGraphDefaults[]     = R"json({"timeWindowSeconds":300,"yScale":"auto"})json";
+constexpr char kRankedViewerDefaults[] = R"json({"topN":8})json";
+constexpr char kDeskClockDefaults[]    = R"json({"flipDurationMilliseconds":420,"cardColor":"#FF3B43","digitColor":"#FFFFFF","dateColor":"#D8D8D8"})json";
+constexpr char kWeatherDefaults[]      = R"json({"locationMode":"automatic","location":"","temperatureUnit":"celsius","windUnit":"kmh"})json";
+constexpr char kLauncherDefaults[]     = R"json({"shortcuts":[],"iconSize":"automatic"})json";
 
 struct Declaration final
 {
@@ -734,6 +742,65 @@ struct DiagnosticSink final
     return RejectRange(sink, path, settings, "topN", 1, 32, "topN must be an integer from 1 through 32.") && RejectBool(sink, path, settings, "hideIdle");
 }
 
+[[nodiscard]] bool IsLogGraphPlugin(std::string_view plugin) noexcept
+{
+    return plugin == kCpuGraphPlugin || plugin == kMemoryGraphPlugin || plugin == kCpuPowerGraphPlugin || plugin == kNetworkGraphPlugin;
+}
+
+[[nodiscard]] bool ValidateProcessMonitorSettings(yyjson_val* settings, DiagnosticSink& sink, JsonPathBuffer& path) noexcept
+{
+    if (! AcceptObjectMembers(sink, path, settings, {"groupingMode", "hideIdle", "highlightDurationMs", "sortBy", "columnMode"}, false) ||
+        yyjson_obj_size(settings) != 5)
+    {
+        return yyjson_is_obj(settings) && yyjson_obj_size(settings) != 5 &&
+                       UnknownObjectMember(settings, {"groupingMode", "hideIdle", "highlightDurationMs", "sortBy", "columnMode"}) == nullptr
+                   ? sink.Fail(path.View(), "Process Monitor settings must include every required member.")
+                   : false;
+    }
+    yyjson_val* groupingValue = yyjson_obj_get(settings, "groupingMode");
+    const std::string_view grouping =
+        yyjson_is_str(groupingValue) ? std::string_view(yyjson_get_str(groupingValue), yyjson_get_len(groupingValue)) : std::string_view{};
+    if (grouping != "appTree" && grouping != "strictTree" && grouping != "flat" && grouping != "byName")
+    {
+        const auto scope = path.PushName("groupingMode");
+        return sink.Fail(path.View(), "groupingMode must be appTree, strictTree, flat, or byName.");
+    }
+    yyjson_val* sortValue         = yyjson_obj_get(settings, "sortBy");
+    const std::string_view sortBy = yyjson_is_str(sortValue) ? std::string_view(yyjson_get_str(sortValue), yyjson_get_len(sortValue)) : std::string_view{};
+    if (sortBy != "cpu" && sortBy != "memory")
+    {
+        const auto scope = path.PushName("sortBy");
+        return sink.Fail(path.View(), "sortBy must be cpu or memory.");
+    }
+    yyjson_val* colValue        = yyjson_obj_get(settings, "columnMode");
+    const std::string_view cols = yyjson_is_str(colValue) ? std::string_view(yyjson_get_str(colValue), yyjson_get_len(colValue)) : std::string_view{};
+    if (cols != "auto" && cols != "1" && cols != "2")
+    {
+        const auto scope = path.PushName("columnMode");
+        return sink.Fail(path.View(), "columnMode must be auto, 1, or 2.");
+    }
+    return RejectBool(sink, path, settings, "hideIdle") &&
+           RejectRange(sink, path, settings, "highlightDurationMs", 300, 5000, "highlightDurationMs must be an integer from 300 through 5000.");
+}
+
+[[nodiscard]] bool ValidateLogGraphSettings(yyjson_val* settings, DiagnosticSink& sink, JsonPathBuffer& path) noexcept
+{
+    if (! AcceptObjectMembers(sink, path, settings, {"timeWindowSeconds", "yScale"}, false) || yyjson_obj_size(settings) != 2)
+    {
+        return yyjson_is_obj(settings) && yyjson_obj_size(settings) != 2 && UnknownObjectMember(settings, {"timeWindowSeconds", "yScale"}) == nullptr
+                   ? sink.Fail(path.View(), "Log graph settings must include every required member.")
+                   : false;
+    }
+    yyjson_val* scaleValue       = yyjson_obj_get(settings, "yScale");
+    const std::string_view scale = yyjson_is_str(scaleValue) ? std::string_view(yyjson_get_str(scaleValue), yyjson_get_len(scaleValue)) : std::string_view{};
+    if (scale != "auto" && scale != "linear" && scale != "log")
+    {
+        const auto scope = path.PushName("yScale");
+        return sink.Fail(path.View(), "yScale must be auto, linear, or log.");
+    }
+    return RejectRange(sink, path, settings, "timeWindowSeconds", 60, 1800, "timeWindowSeconds must be an integer from 60 through 1800.");
+}
+
 [[nodiscard]] bool ValidateStudioClockSettings(yyjson_val* settings, DiagnosticSink& sink, JsonPathBuffer& path) noexcept
 {
     if (! AcceptObjectMembers(sink, path, settings, StudioClock::kSettingsKeys, false) || yyjson_obj_size(settings) != StudioClock::kSettingsKeys.size())
@@ -1097,6 +1164,8 @@ struct DiagnosticSink final
     unique_doc effectiveImmutable;
     const char* defaultsText = plugin == kMatrixPlugin                                          ? kMatrixDefaults
                                : plugin == kProcessViewerPlugin                                 ? kProcessViewerDefaults
+                               : plugin == kProcessMonitorPlugin                                ? kProcessMonitorDefaults
+                               : IsLogGraphPlugin(plugin)                                       ? kLogGraphDefaults
                                : plugin == kNetworkMeterPlugin || plugin == kGpuProcessesPlugin ? kRankedViewerDefaults
                                : plugin == kStudioClockPlugin                                   ? StudioClock::kDefaultsJson
                                : plugin == kDeskClockPlugin                                     ? kDeskClockDefaults
@@ -1111,9 +1180,9 @@ struct DiagnosticSink final
     {
         settingsValue = defaults ? yyjson_doc_get_root(defaults.get()) : nullptr;
     }
-    else if (plugin == kMatrixPlugin || plugin == kProcessViewerPlugin || plugin == kNetworkMeterPlugin || plugin == kGpuProcessesPlugin ||
-             plugin == kStudioClockPlugin || plugin == kDeskClockPlugin || plugin == kShadersPlugin || plugin == kWeatherPlugin || plugin == kLauncherPlugin ||
-             plugin == kAvControlPlugin)
+    else if (plugin == kMatrixPlugin || plugin == kProcessViewerPlugin || plugin == kProcessMonitorPlugin || IsLogGraphPlugin(plugin) ||
+             plugin == kNetworkMeterPlugin || plugin == kGpuProcessesPlugin || plugin == kStudioClockPlugin || plugin == kDeskClockPlugin ||
+             plugin == kShadersPlugin || plugin == kWeatherPlugin || plugin == kLauncherPlugin || plugin == kAvControlPlugin)
     {
         effectiveDocument.reset(yyjson_mut_doc_new(nullptr));
         yyjson_mut_val* merged = effectiveDocument ? MergeValue(effectiveDocument.get(), yyjson_doc_get_root(defaults.get()), settingsValue) : nullptr;
@@ -1129,6 +1198,8 @@ struct DiagnosticSink final
         return sink.Fail(path.View(), "Plugin settings must be a JSON object.");
     const bool validSettings = plugin == kMatrixPlugin                                          ? ValidateMatrixSettings(settingsValue, sink, path)
                                : plugin == kProcessViewerPlugin                                 ? ValidateProcessViewerSettings(settingsValue, sink, path)
+                               : plugin == kProcessMonitorPlugin                                ? ValidateProcessMonitorSettings(settingsValue, sink, path)
+                               : IsLogGraphPlugin(plugin)                                       ? ValidateLogGraphSettings(settingsValue, sink, path)
                                : plugin == kNetworkMeterPlugin || plugin == kGpuProcessesPlugin ? ValidateTopNSettings(settingsValue, 1, 16, sink, path)
                                : plugin == kStudioClockPlugin                                   ? ValidateStudioClockSettings(settingsValue, sink, path)
                                : plugin == kDeskClockPlugin                                     ? ValidateDeskClockSettings(settingsValue, sink, path)
@@ -1712,6 +1783,8 @@ HRESULT ParseAppSettingsJsonV5(std::string_view json,
         parsed->dock = ReadDockPreferences(yyjson_obj_get(root, "dock"));
         if (yyjson_val* trayIcon = yyjson_obj_get(root, "trayIcon"); yyjson_is_bool(trayIcon))
             parsed->trayIcon = yyjson_get_bool(trayIcon);
+        if (yyjson_val* isolateXeneon = yyjson_obj_get(root, "isolateXeneonDisplay"); yyjson_is_bool(isolateXeneon))
+            parsed->isolateXeneonDisplay = yyjson_get_bool(isolateXeneon);
         if (yyjson_val* rate = yyjson_obj_get(root, "continuousFrameRate"); yyjson_is_uint(rate) && yyjson_get_uint(rate) == 30)
             parsed->continuousFrameRate = ContinuousFrameRate::Thirty;
 

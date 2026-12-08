@@ -52,10 +52,39 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="LogGraphWidget.cpp" />
+    <ClCompile Include="LogTraceGpu.cpp" />
+    <ClCompile Include="ProcessMonitorModel.cpp" />
+    <ClCompile Include="ProcessMonitorWidget.cpp" />
     <ClCompile Include="ProcessViewer.cpp" />
+    <ClCompile Include="ProcessViewerHistoryCache.cpp" />
     <ClCompile Include="ViewerGpu.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <FxCompile Include="TracePixel.hlsl">
+      <ShaderType>Pixel</ShaderType>
+      <ShaderModel>5.0</ShaderModel>
+      <EntryPointName>PixelMain</EntryPointName>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <DisableOptimizations>false</DisableOptimizations>
+      <EnableDebuggingInformation>false</EnableDebuggingInformation>
+      <HeaderFileOutput>$(IntDir)TracePixelShader.h</HeaderFileOutput>
+      <ObjectFileOutput>$(IntDir)TracePixelShader.cso</ObjectFileOutput>
+      <VariableName>g_TracePixelShader</VariableName>
+      <AdditionalOptions>/Ges /O3 /Qstrip_debug /Qstrip_reflect /Qstrip_priv %(AdditionalOptions)</AdditionalOptions>
+    </FxCompile>
+    <FxCompile Include="TraceVertex.hlsl">
+      <ShaderType>Vertex</ShaderType>
+      <ShaderModel>5.0</ShaderModel>
+      <EntryPointName>VertexMain</EntryPointName>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <DisableOptimizations>false</DisableOptimizations>
+      <EnableDebuggingInformation>false</EnableDebuggingInformation>
+      <HeaderFileOutput>$(IntDir)TraceVertexShader.h</HeaderFileOutput>
+      <ObjectFileOutput>$(IntDir)TraceVertexShader.cso</ObjectFileOutput>
+      <VariableName>g_TraceVertexShader</VariableName>
+      <AdditionalOptions>/Ges /O3 /Qstrip_debug /Qstrip_reflect /Qstrip_priv %(AdditionalOptions)</AdditionalOptions>
+    </FxCompile>
     <FxCompile Include="ViewerPixel.hlsl">
       <ShaderType>Pixel</ShaderType>
       <ShaderModel>5.0</ShaderModel>
@@ -82,7 +111,12 @@
     </FxCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="LogGraphWidget.h" />
+    <ClInclude Include="LogTraceGpu.h" />
+    <ClInclude Include="ProcessMonitorModel.h" />
+    <ClInclude Include="ProcessMonitorWidget.h" />
     <ClInclude Include="ProcessViewer.Tests.Contract.h" />
+    <ClInclude Include="ProcessViewerHistoryCache.h" />
     <ClInclude Include="ViewerGpu.h" />
     <ClInclude Include="..\..\Common\PageIndicator.h" />
     <ClInclude Include="..\..\Common\PlugInterfaces\Data.h" />

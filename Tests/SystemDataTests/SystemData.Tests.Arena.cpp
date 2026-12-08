@@ -203,6 +203,7 @@ constexpr std::array kDefaultDataSets{
     "system.summary",
     "gpu.process",
     "power.summary",
+    "cpu.power",
     "battery.list",
     "thermal.sensor",
     "fan.sensor",
@@ -246,6 +247,7 @@ void TestFamilyLifetimes(RedXeCreateFn create, SystemDataTestArenaOwnershipFn ge
         Case{"gpu.adapter", 2U * 1024U * 1024U, 1, 0, 0},
         Case{"network.protocol", 1024U * 1024U, 0, 1, 0},
         Case{"power.summary", 128U * 1024U, 0, 0, 1},
+        Case{"cpu.power", 128U * 1024U, 0, 0, 1},
     };
     for (const auto& test : cases)
     {

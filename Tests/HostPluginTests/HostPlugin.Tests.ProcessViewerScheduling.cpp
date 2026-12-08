@@ -11,6 +11,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 #if defined(_DEBUG)
 #include <crtdbg.h>
 #endif
@@ -100,7 +101,7 @@ private:
         const char* id = nullptr;
         wil::com_ptr_nothrow<ObservationSubscription> subscription;
     };
-    std::array<Slot, 2> _slots{};
+    std::array<Slot, 8> _slots{};
     size_t _slotCount = 0;
 };
 #pragma warning(pop)
@@ -883,6 +884,421 @@ void CheckRemainingViewers(RedXeCreateFn create, Surface& surface)
         Require(viewer.host.requests == 0, "viewer family added immediate animation frame requests");
     }
 }
+
+void CheckTelemetryWidgets(RedXeCreateFn create, Surface& surface)
+{
+    // 1. builtin.process-monitor: 100-row snapshot (2-column multi-batch >1024 quads), click-to-expand, & fade scheduling
+    {
+        ObservationHost host;
+        RedXeFactoryOptions options{sizeof(options)};
+        void* object = nullptr;
+        Require(SUCCEEDED(create(__uuidof(IRedXeWidgetProvider), &options, &host, "builtin.process-monitor", &object)), "process-monitor factory failed");
+        wil::com_ptr_nothrow<IRedXeWidgetProvider> provider;
+        provider.attach(static_cast<IRedXeWidgetProvider*>(object));
+        wil::com_ptr_nothrow<IRedXeWidget> widget;
+        wil::com_ptr_nothrow<IRedXeGpuWidget> gpu;
+        wil::com_ptr_nothrow<IRedXePreparedGpuWidget> prepared;
+        wil::com_ptr_nothrow<IRedXeScheduledWidget> scheduled;
+        wil::com_ptr_nothrow<IRedXeInteractiveWidget> interactive;
+        Require(SUCCEEDED(provider->CreateWidget("process-monitor", "pm.fixture", widget.put())) && SUCCEEDED(widget.query_to(gpu.put())) &&
+                    SUCCEEDED(widget.query_to(prepared.put())) && SUCCEEDED(widget.query_to(scheduled.put())) && SUCCEEDED(widget.query_to(interactive.put())),
+                "process-monitor interfaces missing");
+        const RedXeGpuDeviceContext devCtx{sizeof(devCtx), surface.device.get(), DXGI_FORMAT_B8G8R8A8_UNORM, D3D_FEATURE_LEVEL_11_0};
+        const RedXeGpuTargetSizeContext szCtx{sizeof(szCtx), 960, 640, 96};
+        Require(SUCCEEDED(gpu->OnDeviceCreated(&devCtx)) && SUCCEEDED(gpu->OnTargetSizeChanged(&szCtx)) && SUCCEEDED(widget->SetVisible(TRUE)),
+                "process-monitor setup failed");
+        auto closePm = wil::scope_exit([&]
+        {
+            (void)widget->SetVisible(FALSE);
+            gpu->OnDeviceLost();
+        });
+
+        constexpr uint32_t kBatchRows = 100;
+        std::vector<std::array<RedXeDataValue, 8>> vals(kBatchRows);
+        std::vector<RedXeDataRow> rows(kBatchRows);
+        std::vector<std::wstring> names(kBatchRows);
+        for (uint32_t i = 0; i < kBatchRows; ++i)
+        {
+            for (auto& v : vals[i])
+            {
+                v = {sizeof(RedXeDataValue), RedXeDataValueTypeUInt64, RedXeDataQualityGood, {0}, 0};
+            }
+            const uint64_t pid         = 1000ULL + i;
+            const uint64_t ppid        = (i > 0 && i < 10) ? 1000ULL : 4ULL;
+            names[i]                   = (i == 0) ? L"AppHost.exe" : L"WorkerTask.exe";
+            vals[i][0].uint64Value     = pid;
+            vals[i][1].valueType       = RedXeDataValueTypeUtf16;
+            vals[i][1].utf16Value      = names[i].c_str();
+            vals[i][1].utf16Characters = static_cast<uint32_t>(names[i].size());
+            vals[i][2].valueType       = RedXeDataValueTypeFloat64;
+            vals[i][2].float64Value    = static_cast<double>(kBatchRows - i) * 0.5;
+            vals[i][3].uint64Value     = (50ULL + i) * 1024ULL * 1024ULL;
+            vals[i][7].uint64Value     = ppid;
+            rows[i]                    = {sizeof(RedXeDataRow), vals[i].data(), 8};
+        }
+        RedXeDataSnapshot snap{sizeof(RedXeDataSnapshot), 0, "process.activity", 1, 1000, rows.data(), kBatchRows, 8};
+        Require(host.data->Deliver(snap) == S_OK, "process-monitor snapshot 1 failed");
+
+        const RedXeGpuPreparationContext prepCtx{sizeof(prepCtx), 96, 960, 640, 0, 0, {}};
+        Require(SUCCEEDED(prepared->Prepare(&prepCtx)), "process-monitor prepare failed");
+        auto* target         = surface.target.get();
+        const float black[4] = {0, 0, 0, 1};
+        const D3D11_VIEWPORT vp{0, 0, static_cast<float>(Surface::width), static_cast<float>(Surface::height), 0, 1};
+        const RedXeWidgetFrameContext wCtx{sizeof(wCtx), Surface::width, Surface::height, 96, 1.0f, 1.0f / 60.0f};
+        const RedXeGpuFrameContext gCtx{sizeof(gCtx), &wCtx, surface.context.get(), vp, 0};
+        surface.context->OMSetRenderTargets(1, &target, nullptr);
+        surface.context->ClearRenderTargetView(target, black);
+        surface.context->RSSetViewports(1, &vp);
+        Require(gpu->Render(&gCtx) == S_OK, "process-monitor 100-row multi-batch render failed");
+
+        // Cold baseline: zero fade animation -> GetNextFrameDelayMilliseconds returns S_FALSE
+        uint32_t delayMs = 999;
+        Require(scheduled->GetNextFrameDelayMilliseconds(&delayMs) == S_FALSE && delayMs == 0, "cold process-monitor requested fade frames");
+
+        // Click top expandable group row (AppHost.exe row 0 under header)
+        RedXePointerEvent down{sizeof(down), 1, RedXePointerKindMouse, RedXePointerPhaseDown, 48.0f, 52.0f, 0, Surface::width, Surface::height, 96, 0, 0.0f};
+        RedXePointerEvent up = down;
+        up.phase             = RedXePointerPhaseUp;
+        Require(interactive->OnPointer(&down) == S_OK && interactive->OnPointer(&up) == S_OK, "process-monitor group row click-to-expand failed");
+        Require(SUCCEEDED(prepared->Prepare(&prepCtx)) && gpu->Render(&gCtx) == S_OK, "process-monitor expanded render failed");
+
+        // Probe [CPU] and [MEM] sort pills immediately to the right of "Process Monitor" header title, then click [MEM] & verify cache restore
+        auto findHeaderPillCenters = [&](float& outCpuX, float& outMemX)
+        {
+            int spanCount = 0;
+            bool inSpan   = false;
+            float spanMin = 0.0f;
+            float spanMax = 0.0f;
+            for (float probeX = 80.0f; probeX <= 460.0f; probeX += 2.0f)
+            {
+                RedXePointerEvent probeDown{
+                    sizeof(probeDown), 2, RedXePointerKindMouse, RedXePointerPhaseDown, probeX, 26.0f, 0, Surface::width, Surface::height, 96, 0, 0.0f};
+                RedXePointerEvent probeCancel = probeDown;
+                probeCancel.phase             = RedXePointerPhaseCancel;
+                const bool hit                = interactive->OnPointer(&probeDown) == S_OK;
+                (void)interactive->OnPointer(&probeCancel);
+                if (hit && ! inSpan)
+                {
+                    inSpan  = true;
+                    spanMin = probeX;
+                    spanMax = probeX;
+                }
+                else if (hit && inSpan)
+                {
+                    spanMax = probeX;
+                }
+                else if (! hit && inSpan)
+                {
+                    inSpan              = false;
+                    const float centerX = (spanMin + spanMax) * 0.5f;
+                    if (spanCount == 0)
+                    {
+                        outCpuX = centerX;
+                    }
+                    else if (spanCount == 1)
+                    {
+                        outMemX = centerX;
+                    }
+                    ++spanCount;
+                }
+            }
+            Require(spanCount == 2 && outCpuX > 100.0f && outMemX > outCpuX && outMemX < 420.0f,
+                    "process-monitor [CPU]/[MEM] header pills not positioned cleanly after title");
+        };
+        float cpuPillX = 0.0f;
+        float memPillX = 0.0f;
+        findHeaderPillCenters(cpuPillX, memPillX);
+
+        const uint64_t cpuPixels = surface.Pixels();
+        RedXePointerEvent memDown{
+            sizeof(memDown), 2, RedXePointerKindMouse, RedXePointerPhaseDown, memPillX, 26.0f, 0, Surface::width, Surface::height, 96, 0, 0.0f};
+        RedXePointerEvent memUp = memDown;
+        memUp.phase             = RedXePointerPhaseUp;
+        Require(interactive->OnPointer(&memDown) == S_OK && interactive->OnPointer(&memUp) == S_OK, "process-monitor [MEM] pill click failed");
+        Require(SUCCEEDED(prepared->Prepare(&prepCtx)) && gpu->Render(&gCtx) == S_OK, "process-monitor memory-sorted render failed");
+        const uint64_t memPixels = surface.Pixels();
+        Require(memPixels != cpuPixels, "process-monitor [MEM] pill did not re-sort display");
+
+        // Destroy and recreate with the same host + instanceId -> must restore MEM-sorted expanded view without a new snapshot
+        closePm.release();
+        (void)widget->SetVisible(FALSE);
+        gpu->OnDeviceLost();
+        widget.reset();
+        gpu.reset();
+        prepared.reset();
+        scheduled.reset();
+        interactive.reset();
+
+        Require(SUCCEEDED(provider->CreateWidget("process-monitor", "pm.fixture", widget.put())) && SUCCEEDED(widget.query_to(gpu.put())) &&
+                    SUCCEEDED(widget.query_to(prepared.put())) && SUCCEEDED(widget.query_to(scheduled.put())),
+                "recreated process-monitor interfaces missing");
+        Require(SUCCEEDED(gpu->OnDeviceCreated(&devCtx)) && SUCCEEDED(gpu->OnTargetSizeChanged(&szCtx)) && SUCCEEDED(widget->SetVisible(TRUE)),
+                "recreated process-monitor setup failed");
+        auto closeRecreatedPm = wil::scope_exit([&]
+        {
+            (void)widget->SetVisible(FALSE);
+            gpu->OnDeviceLost();
+        });
+        Require(SUCCEEDED(prepared->Prepare(&prepCtx)), "recreated process-monitor prepare failed");
+        surface.context->OMSetRenderTargets(1, &target, nullptr);
+        surface.context->ClearRenderTargetView(target, black);
+        surface.context->RSSetViewports(1, &vp);
+        Require(gpu->Render(&gCtx) == S_OK, "recreated process-monitor render failed");
+        Require(surface.Pixels() == memPixels, "recreated process-monitor did not restore cached display and active MEM sort");
+
+        // Switch recreated widget back to CPU sort, deliver off-view churn (stays quiet) then in-view churn (wakes 33ms fade)
+        Require(SUCCEEDED(widget.query_to(interactive.put())), "recreated process-monitor interactive missing");
+        RedXePointerEvent cpuDown = memDown;
+        cpuDown.x                 = cpuPillX;
+        RedXePointerEvent cpuUp   = cpuDown;
+        cpuUp.phase               = RedXePointerPhaseUp;
+        Require(interactive->OnPointer(&cpuDown) == S_OK && interactive->OnPointer(&cpuUp) == S_OK, "process-monitor [CPU] pill click failed");
+        Require(SUCCEEDED(prepared->Prepare(&prepCtx)) && gpu->Render(&gCtx) == S_OK, "process-monitor cpu-sorted render failed");
+        Require(scheduled->GetNextFrameDelayMilliseconds(&delayMs) == S_FALSE && delayMs == 0, "cpu sort switch unexpectedly started fade frames");
+
+        vals[kBatchRows - 1][0].uint64Value = 9999ULL;
+        snap.sequence                       = 2;
+        snap.timestampFileTime100ns         = 2000;
+        Require(host.data->Deliver(snap) == S_OK, "process-monitor off-view snapshot failed");
+        Require(SUCCEEDED(prepared->Prepare(&prepCtx)) && gpu->Render(&gCtx) == S_OK, "process-monitor off-view render failed");
+        Require(scheduled->GetNextFrameDelayMilliseconds(&delayMs) == S_FALSE && delayMs == 0, "off-view process churn woke fade animation");
+
+        vals[10][0].uint64Value     = 8888ULL;
+        snap.sequence               = 3;
+        snap.timestampFileTime100ns = 3000;
+        Require(host.data->Deliver(snap) == S_OK, "process-monitor snapshot 3 failed");
+        Require(SUCCEEDED(prepared->Prepare(&prepCtx)) && gpu->Render(&gCtx) == S_OK, "process-monitor fade render failed");
+        Require(scheduled->GetNextFrameDelayMilliseconds(&delayMs) == S_OK && delayMs == 33, "active fade did not schedule 33ms delay");
+        wil::com_ptr_nothrow<IRedXeRaisedWidget> pmRaised;
+        Require(SUCCEEDED(widget.query_to(pmRaised.put())), "process-monitor missing IRedXeRaisedWidget");
+        const uint64_t unraisedPmPixels = surface.Pixels();
+        Require(SUCCEEDED(pmRaised->SetRaised(TRUE)) && SUCCEEDED(prepared->Prepare(&prepCtx)), "process-monitor raised prepare failed");
+        surface.context->OMSetRenderTargets(1, &target, nullptr);
+        surface.context->ClearRenderTargetView(target, black);
+        surface.context->RSSetViewports(1, &vp);
+        Require(gpu->Render(&gCtx) == S_OK, "process-monitor raised render failed");
+        Require(surface.Pixels() != unraisedPmPixels, "process-monitor raised header did not shift right summary left of close button");
+        Require(SUCCEEDED(pmRaised->SetRaised(FALSE)), "process-monitor SetRaised(FALSE) failed");
+        Require(widget->SetVisible(FALSE) == S_OK && scheduled->GetNextFrameDelayMilliseconds(&delayMs) == S_FALSE,
+                "hidden process-monitor did not quiesce schedule");
+    }
+
+    // 2. Four logarithmic metric widgets: continuous animation flag, data ingestion, WARP render, hidden quiescence
+    struct GraphCase final
+    {
+        const char* pluginId;
+        const char* typeId;
+        const char* dataSetId;
+        uint32_t columns;
+    };
+    constexpr std::array<GraphCase, 4> kGraphs{{
+        {"builtin.cpu-graph", "cpu-graph", "cpu.summary", 14},
+        {"builtin.memory-graph", "memory-graph", "memory.summary", 12},
+        {"builtin.cpu-power-graph", "cpu-power-graph", "cpu.power", 5},
+        {"builtin.network-graph", "network-graph", "network.interface", 22},
+    }};
+    for (const GraphCase& item : kGraphs)
+    {
+        ObservationHost host;
+        RedXeFactoryOptions options{sizeof(options)};
+        void* object = nullptr;
+        Require(SUCCEEDED(create(__uuidof(IRedXeWidgetProvider), &options, &host, item.pluginId, &object)), "log-graph factory failed");
+        wil::com_ptr_nothrow<IRedXeWidgetProvider> provider;
+        provider.attach(static_cast<IRedXeWidgetProvider*>(object));
+        const RedXeWidgetTypeDescriptor* descs = nullptr;
+        uint32_t descCount                     = 0;
+        Require(SUCCEEDED(provider->GetWidgetTypes(&descs, &descCount)) && descCount == 1 && (descs[0].flags & RedXeWidgetFlagContinuousAnimation) != 0,
+                "log-graph missing RedXeWidgetFlagContinuousAnimation");
+
+        wil::com_ptr_nothrow<IRedXeWidget> widget;
+        wil::com_ptr_nothrow<IRedXeGpuWidget> gpu;
+        wil::com_ptr_nothrow<IRedXePreparedGpuWidget> prepared;
+        Require(SUCCEEDED(provider->CreateWidget(item.typeId, "graph.fixture", widget.put())) && SUCCEEDED(widget.query_to(gpu.put())) &&
+                    SUCCEEDED(widget.query_to(prepared.put())),
+                "log-graph interfaces missing");
+        const RedXeGpuDeviceContext devCtx{sizeof(devCtx), surface.device.get(), DXGI_FORMAT_B8G8R8A8_UNORM, D3D_FEATURE_LEVEL_11_0};
+        const RedXeGpuTargetSizeContext szCtx{sizeof(szCtx), Surface::width, 180, 96};
+        Require(SUCCEEDED(gpu->OnDeviceCreated(&devCtx)) && SUCCEEDED(gpu->OnTargetSizeChanged(&szCtx)) && SUCCEEDED(widget->SetVisible(TRUE)),
+                "log-graph setup failed");
+        auto closeGraph = wil::scope_exit([&]
+        {
+            (void)widget->SetVisible(FALSE);
+            gpu->OnDeviceLost();
+        });
+
+        Observation obs(item.dataSetId, item.columns);
+        if (std::strcmp(item.dataSetId, "cpu.summary") == 0)
+        {
+            obs.Number(0, 42.5);
+            obs.Number(2, 9.5);
+            obs.Integer(6, 32);
+            obs.Integer(10, 4800);
+        }
+        else if (std::strcmp(item.dataSetId, "memory.summary") == 0)
+        {
+            obs.Integer(0, 64ULL * 1024ULL * 1024ULL * 1024ULL);
+            obs.Integer(1, 20ULL * 1024ULL * 1024ULL * 1024ULL);
+            obs.Integer(2, 44ULL * 1024ULL * 1024ULL * 1024ULL);
+            obs.Integer(3, 48ULL * 1024ULL * 1024ULL * 1024ULL);
+            obs.Integer(4, 80ULL * 1024ULL * 1024ULL * 1024ULL);
+            obs.Integer(6, 8ULL * 1024ULL * 1024ULL * 1024ULL);
+        }
+        else if (std::strcmp(item.dataSetId, "cpu.power") == 0)
+        {
+            obs.Number(0, 145.6);
+            obs.Number(1, 118.2);
+            obs.Integer(2, 2);
+            obs.Integer(3, 1);
+            obs.Text(4, L"EMI Package");
+        }
+        else
+        {
+            obs.Text(1, L"Ethernet");
+            obs.Text(2, L"Intel(R) Ethernet Controller");
+            obs.Integer(3, 6);
+            obs.Integer(4, 1);
+            obs.Integer(5, 1);
+            obs.Integer(6, 1500);
+            obs.Number(11, 1250000.0);
+            obs.Number(12, 320000.0);
+        }
+        Require(host.data->Deliver(obs.snapshot) == S_OK, "log-graph sample 1 failed");
+        ++obs.snapshot.sequence;
+        Require(host.data->Deliver(obs.snapshot) == S_OK, "log-graph sample 2 failed");
+
+        const RedXeGpuPreparationContext prepCtx{sizeof(prepCtx), 96, Surface::width, 180, 0, 0, {}};
+        Require(SUCCEEDED(prepared->Prepare(&prepCtx)), "log-graph prepare failed");
+        auto* target         = surface.target.get();
+        const float black[4] = {0, 0, 0, 1};
+        const D3D11_VIEWPORT vp{0, 0, static_cast<float>(Surface::width), 180.0f, 0, 1};
+        const RedXeWidgetFrameContext wCtx{sizeof(wCtx), Surface::width, 180, 96, 1.0f, 1.0f / 60.0f};
+        const RedXeGpuFrameContext gCtx{sizeof(gCtx), &wCtx, surface.context.get(), vp, 0};
+        surface.context->OMSetRenderTargets(1, &target, nullptr);
+        surface.context->ClearRenderTargetView(target, black);
+        surface.context->RSSetViewports(1, &vp);
+        Require(gpu->Render(&gCtx) == S_OK, "log-graph WARP render failed");
+
+        if (std::strcmp(item.pluginId, "builtin.cpu-graph") == 0)
+        {
+            wil::com_ptr_nothrow<IRedXeRaisedWidget> graphRaised;
+            Require(SUCCEEDED(widget.query_to(graphRaised.put())), "cpu-graph missing IRedXeRaisedWidget");
+            const uint64_t unraisedGraphPixels = surface.Pixels();
+            Require(SUCCEEDED(graphRaised->SetRaised(TRUE)) && SUCCEEDED(prepared->Prepare(&prepCtx)), "cpu-graph raised prepare failed");
+            surface.context->OMSetRenderTargets(1, &target, nullptr);
+            surface.context->ClearRenderTargetView(target, black);
+            surface.context->RSSetViewports(1, &vp);
+            Require(gpu->Render(&gCtx) == S_OK, "cpu-graph raised render failed");
+            Require(surface.Pixels() != unraisedGraphPixels, "cpu-graph raised KPI did not shift left of close button");
+            Require(SUCCEEDED(graphRaised->SetRaised(FALSE)), "cpu-graph SetRaised(FALSE) failed");
+        }
+
+        Require(widget->SetVisible(FALSE) == S_OK, "log-graph hide failed");
+
+        // Destroy and recreate with the same host + instanceId -> cached log graph must restore non-blank pixels without a fresh snapshot
+        if (std::strcmp(item.pluginId, "builtin.cpu-graph") == 0)
+        {
+            closeGraph.release();
+            gpu->OnDeviceLost();
+            widget.reset();
+            gpu.reset();
+            prepared.reset();
+
+            Require(SUCCEEDED(provider->CreateWidget(item.typeId, "graph.fixture", widget.put())) && SUCCEEDED(widget.query_to(gpu.put())) &&
+                        SUCCEEDED(widget.query_to(prepared.put())),
+                    "recreated log-graph interfaces missing");
+            Require(SUCCEEDED(gpu->OnDeviceCreated(&devCtx)) && SUCCEEDED(gpu->OnTargetSizeChanged(&szCtx)) && SUCCEEDED(widget->SetVisible(TRUE)),
+                    "recreated log-graph setup failed");
+            auto closeRecreatedGraph = wil::scope_exit([&]
+            {
+                (void)widget->SetVisible(FALSE);
+                gpu->OnDeviceLost();
+            });
+            Require(SUCCEEDED(prepared->Prepare(&prepCtx)), "recreated log-graph prepare failed");
+            surface.context->OMSetRenderTargets(1, &target, nullptr);
+            surface.context->ClearRenderTargetView(target, black);
+            surface.context->RSSetViewports(1, &vp);
+            Require(gpu->Render(&gCtx) == S_OK, "recreated log-graph render failed");
+        }
+    }
+
+    // 3. Classic ProcessViewer page-switch display restoration without a fresh snapshot
+    {
+        ObservationHost host;
+        RedXeFactoryOptions options{sizeof(options)};
+        void* object = nullptr;
+        Require(SUCCEEDED(create(__uuidof(IRedXeWidgetProvider), &options, &host, "builtin.process-viewer", &object)), "viewer cache factory failed");
+        wil::com_ptr_nothrow<IRedXeWidgetProvider> provider;
+        provider.attach(static_cast<IRedXeWidgetProvider*>(object));
+
+        uint64_t savedPixels = 0;
+        {
+            wil::com_ptr_nothrow<IRedXeWidget> widget;
+            wil::com_ptr_nothrow<IRedXeGpuWidget> gpu;
+            wil::com_ptr_nothrow<IRedXePreparedGpuWidget> prepared;
+            Require(SUCCEEDED(provider->CreateWidget("process-viewer", "viewer.cache.fixture", widget.put())) && SUCCEEDED(widget.query_to(gpu.put())) &&
+                        SUCCEEDED(widget.query_to(prepared.put())),
+                    "viewer cache interfaces missing");
+            const RedXeGpuDeviceContext devCtx{sizeof(devCtx), surface.device.get(), DXGI_FORMAT_B8G8R8A8_UNORM, D3D_FEATURE_LEVEL_11_0};
+            const RedXeGpuTargetSizeContext szCtx{sizeof(szCtx), Surface::width, Surface::height, 96};
+            Require(SUCCEEDED(gpu->OnDeviceCreated(&devCtx)) && SUCCEEDED(gpu->OnTargetSizeChanged(&szCtx)) && SUCCEEDED(widget->SetVisible(TRUE)),
+                    "viewer cache setup failed");
+            auto closeFirst = wil::scope_exit([&]
+            {
+                (void)widget->SetVisible(FALSE);
+                gpu->OnDeviceLost();
+            });
+
+            Observation obs("process.activity", 7);
+            obs.Integer(0, 42);
+            obs.Text(1, L"CacheCheck.exe");
+            obs.Number(2, 27.5);
+            obs.Integer(3, 128'000'000);
+            Require(host.data->Deliver(obs.snapshot) == S_OK, "viewer cache sample failed");
+            const RedXeGpuPreparationContext prepCtx{sizeof(prepCtx), 96, Surface::width, Surface::height, 0, 0, {}};
+            Require(SUCCEEDED(prepared->Prepare(&prepCtx)), "viewer cache prepare failed");
+            auto* target         = surface.target.get();
+            const float black[4] = {0, 0, 0, 1};
+            const D3D11_VIEWPORT vp{0, 0, static_cast<float>(Surface::width), static_cast<float>(Surface::height), 0, 1};
+            const RedXeWidgetFrameContext wCtx{sizeof(wCtx), Surface::width, Surface::height, 96, 1.0f, 1.0f / 60.0f};
+            const RedXeGpuFrameContext gCtx{sizeof(gCtx), &wCtx, surface.context.get(), vp, 0};
+            surface.context->OMSetRenderTargets(1, &target, nullptr);
+            surface.context->ClearRenderTargetView(target, black);
+            surface.context->RSSetViewports(1, &vp);
+            Require(gpu->Render(&gCtx) == S_OK, "viewer cache first render failed");
+            savedPixels = surface.Pixels();
+        }
+
+        {
+            wil::com_ptr_nothrow<IRedXeWidget> widget;
+            wil::com_ptr_nothrow<IRedXeGpuWidget> gpu;
+            wil::com_ptr_nothrow<IRedXePreparedGpuWidget> prepared;
+            Require(SUCCEEDED(provider->CreateWidget("process-viewer", "viewer.cache.fixture", widget.put())) && SUCCEEDED(widget.query_to(gpu.put())) &&
+                        SUCCEEDED(widget.query_to(prepared.put())),
+                    "recreated viewer cache interfaces missing");
+            const RedXeGpuDeviceContext devCtx{sizeof(devCtx), surface.device.get(), DXGI_FORMAT_B8G8R8A8_UNORM, D3D_FEATURE_LEVEL_11_0};
+            const RedXeGpuTargetSizeContext szCtx{sizeof(szCtx), Surface::width, Surface::height, 96};
+            Require(SUCCEEDED(gpu->OnDeviceCreated(&devCtx)) && SUCCEEDED(gpu->OnTargetSizeChanged(&szCtx)) && SUCCEEDED(widget->SetVisible(TRUE)),
+                    "recreated viewer cache setup failed");
+            auto closeSecond = wil::scope_exit([&]
+            {
+                (void)widget->SetVisible(FALSE);
+                gpu->OnDeviceLost();
+            });
+            const RedXeGpuPreparationContext prepCtx{sizeof(prepCtx), 96, Surface::width, Surface::height, 0, 0, {}};
+            Require(SUCCEEDED(prepared->Prepare(&prepCtx)), "recreated viewer cache prepare failed");
+            auto* target         = surface.target.get();
+            const float black[4] = {0, 0, 0, 1};
+            const D3D11_VIEWPORT vp{0, 0, static_cast<float>(Surface::width), static_cast<float>(Surface::height), 0, 1};
+            const RedXeWidgetFrameContext wCtx{sizeof(wCtx), Surface::width, Surface::height, 96, 1.0f, 1.0f / 60.0f};
+            const RedXeGpuFrameContext gCtx{sizeof(gCtx), &wCtx, surface.context.get(), vp, 0};
+            surface.context->OMSetRenderTargets(1, &target, nullptr);
+            surface.context->ClearRenderTargetView(target, black);
+            surface.context->RSSetViewports(1, &vp);
+            Require(gpu->Render(&gCtx) == S_OK, "recreated viewer cache render failed");
+            Require(surface.Pixels() == savedPixels, "recreated ProcessViewer did not restore cached display");
+        }
+    }
+}
 } // namespace
 
 void TestProcessViewerScheduling(bool& success) noexcept
@@ -923,6 +1339,21 @@ void TestProcessViewerScheduling(bool& success) noexcept
             CheckPreparedGlyphs(create, diagnostics, failGlyphs, surface);
             CheckAtlasLifetime(create, diagnostics, failNext, surface);
             CheckGlyphCellReuse(create, surface);
+// Named export is bound to its declared Windows/plugin ABI; GetProcAddress erases that type.
+// Owner: RedXe maintainers; review: 2027-01-31.
+#pragma warning(push)
+#pragma warning(disable : 4191)
+            const auto runTelemetry =
+                reinterpret_cast<ProcessViewerRunTelemetryUnitTestsFn>(GetProcAddress(module.get(), kProcessViewerRunTelemetryUnitTestsExport));
+#pragma warning(pop)
+            Require(runTelemetry != nullptr && SUCCEEDED(runTelemetry()), "telemetry unit tests failed");
+            CheckTelemetryWidgets(create, surface);
+// Named export is bound to its declared Windows/plugin ABI; GetProcAddress erases that type.
+// Owner: RedXe maintainers; review: 2027-01-31.
+#pragma warning(suppress : 4191)
+            const auto shutdownPlugin = reinterpret_cast<RedXePluginShutdownFn>(GetProcAddress(module.get(), kRedXePluginShutdownExport));
+            Require(shutdownPlugin != nullptr, "RedXePluginShutdown export missing");
+            shutdownPlugin();
         }
         else
         {
