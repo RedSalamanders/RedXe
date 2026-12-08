@@ -962,7 +962,10 @@ remain with the AV owner.
   series line including separate `NetworkGraph` `RX`/`TX` lines, raised `×` close-button KPI clearance, and 1,024-sample ring
   scrolling only while visible). `ProcessViewer.dll` maintains a fixed-size,
   `SRWLOCK`-guarded module page-switch display cache (`ProcessViewerHistoryCache`) hard-capped at **288 KiB**
-  compile-time (`<= 112 KiB` for 4 × 1,024-sample `LogGraph` rings, `<= 128 KiB` for 10 classic System Data widget
+  compile-time (`<= 112 KiB` for 4 × 1,024-sample host-scoped shared per-metric rings across `LogGraph` widgets and classic
+  `SystemData` meters — `CPU Meter`, `Memory Meter`, `Network Meter`, `Thermal Meter`, and `System Pulse` — updated in `O(1)`
+  with sequence deduplication and summary-vs-direct priority coalescing and seeded back into classic meters/sparklines when
+  newer samples exist, `<= 128 KiB` for 10 classic System Data widget
   slots, and `<= 40 KiB` for `ProcessMonitor` 128 cached rows + 1,024 baseline keys + active sort), cleared cleanly in
   `RedXePluginShutdown()` with zero background polling and zero steady render allocations. The host subscription cap
   remains 32; a 128-subscription source cap was not adopted.

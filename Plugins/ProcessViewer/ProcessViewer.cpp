@@ -465,6 +465,12 @@ std::atomic<float> g_lastPageDotGap{0.0f};
     return sawTopN ? S_OK : invalid;
 }
 
+[[nodiscard]] int64_t QueryViewerQpcNow() noexcept
+{
+    LARGE_INTEGER now{};
+    return QueryPerformanceCounter(&now) ? now.QuadPart : 0;
+}
+
 struct ViewerPanelColor final
 {
     float r = 0.0f;
@@ -1360,14 +1366,16 @@ public:
     [[nodiscard]] HRESULT InitializeSubscriptions(IRedXeDataProvider& provider) noexcept
     {
         AcquireSRWLockExclusive(&_lock);
-        uint32_t restoredPage = 0;
-        if (ProcessViewerCache::LoadClassicWidget(static_cast<uint32_t>(_kind),
-                                                  reinterpret_cast<uintptr_t>(_host),
-                                                  _instanceHash,
-                                                  _configHash,
-                                                  &_pendingSample,
-                                                  sizeof(_pendingSample),
-                                                  restoredPage))
+        uint32_t restoredPage      = 0;
+        const bool restoredClassic = ProcessViewerCache::LoadClassicWidget(static_cast<uint32_t>(_kind),
+                                                                           reinterpret_cast<uintptr_t>(_host),
+                                                                           _instanceHash,
+                                                                           _configHash,
+                                                                           &_pendingSample,
+                                                                           sizeof(_pendingSample),
+                                                                           restoredPage,
+                                                                           &_lastSampleQpc);
+        if (restoredClassic)
         {
             _sample = _pendingSample;
             SnapDisplayed();
@@ -1377,6 +1385,7 @@ public:
             _overflowPage.store(restoredPage, std::memory_order_relaxed);
             ++_sampleRevision;
         }
+        MergeSharedHistoryLocked(restoredClassic);
         ReleaseSRWLockExclusive(&_lock);
         const ViewerCatalogEntry& entry = Catalog(_kind);
         const char* dataSets[2]         = {entry.dataSet0, entry.dataSet1};
@@ -1412,14 +1421,16 @@ public:
 
     HRESULT Publish(uint32_t dataSetIndex, const RedXeDataSnapshot* snapshot) noexcept
     {
+        const int64_t nowQpc = QueryViewerQpcNow();
         AcquireSRWLockExclusive(&_lock);
         if (! _samplePending)
             _pendingSample = _sample;
-        const HRESULT result = Ingest(dataSetIndex, snapshot);
+        const HRESULT result = Ingest(dataSetIndex, snapshot, nowQpc);
         if (SUCCEEDED(result))
         {
             _samplePending = true;
             _hasSample     = true;
+            _lastSampleQpc = nowQpc;
             _pendingPulse  = HighBandActive(_pendingSample);
             ++_sampleRevision;
             SaveCacheLocked();
@@ -1451,7 +1462,13 @@ public:
                 }
             }
         }
-        if (! show)
+        if (show)
+        {
+            AcquireSRWLockExclusive(&_lock);
+            MergeSharedHistoryLocked(true);
+            ReleaseSRWLockExclusive(&_lock);
+        }
+        else
         {
             AcquireSRWLockExclusive(&_lock);
             _easing       = false;
@@ -2067,15 +2084,170 @@ private:
         _sample.heatDisplay = _sample.heat;
     }
 
-    [[nodiscard]] HRESULT Ingest(uint32_t dataSetIndex, const RedXeDataSnapshot* snapshot) noexcept
+    void MergeSharedHistoryLocked(bool restoredClassic) noexcept
+    {
+        const uintptr_t hostKey = reinterpret_cast<uintptr_t>(_host);
+        if (hostKey == 0)
+        {
+            return;
+        }
+        const int64_t afterQpc = restoredClassic ? _lastSampleQpc : 0;
+        std::array<float, kSparkCapacity> recent{};
+
+        auto applyUpdatedSample = [&](int64_t latestQpc) noexcept
+        {
+            _lastSampleQpc = std::max(_lastSampleQpc, latestQpc);
+            _sample        = _pendingSample;
+            SnapDisplayed();
+            _samplePending = true;
+            _snapNextFrame = true;
+            _hasSample     = true;
+            _pendingPulse  = HighBandActive(_pendingSample);
+            ++_sampleRevision;
+        };
+
+        switch (_kind)
+        {
+            case ViewerKind::CpuMeter:
+            {
+                ProcessViewerCache::SharedMetricTail tail{};
+                if (ProcessViewerCache::ReadRecentSharedMetricSamples(LogGraphKind::CpuGraph, hostKey, afterQpc, false, recent.data(), kSparkCapacity, tail) &&
+                    tail.sampleCount > 0)
+                {
+                    if (! _samplePending)
+                    {
+                        _pendingSample = _sample;
+                    }
+                    for (uint32_t i = 0; i < tail.sampleCount; ++i)
+                    {
+                        PushSpark(recent[i]);
+                    }
+                    if (tail.primaryValid)
+                    {
+                        const float total           = std::clamp(static_cast<float>(tail.primaryCurr), 0.0f, 100.0f);
+                        const float kernel          = tail.secondaryValid ? std::clamp(static_cast<float>(tail.secondaryCurr), 0.0f, 100.0f) : 0.0f;
+                        const float user            = std::clamp(total - kernel, 0.0f, 100.0f);
+                        const float idle            = std::clamp(100.0f - total, 0.0f, 100.0f);
+                        _pendingSample.values[0]    = total;
+                        _pendingSample.available[0] = true;
+                        _pendingSample.values[1]    = user;
+                        _pendingSample.available[1] = true;
+                        _pendingSample.values[2]    = kernel;
+                        _pendingSample.available[2] = tail.secondaryValid;
+                        _pendingSample.values[3]    = idle;
+                        _pendingSample.available[3] = true;
+                    }
+                    applyUpdatedSample(tail.latestQpcTicks);
+                }
+                break;
+            }
+            case ViewerKind::SystemPulse:
+            {
+                ProcessViewerCache::SharedMetricTail cpuTail{};
+                ProcessViewerCache::SharedMetricTail memTail{};
+                const bool hasCpu = ProcessViewerCache::ReadRecentSharedMetricSamples(
+                                        LogGraphKind::CpuGraph, hostKey, afterQpc, false, recent.data(), kSparkCapacity, cpuTail) &&
+                                    cpuTail.sampleCount > 0;
+                const bool hasMem =
+                    ProcessViewerCache::ReadRecentSharedMetricSamples(LogGraphKind::MemoryGraph, hostKey, afterQpc, false, nullptr, 0, memTail) &&
+                    memTail.latestQpcTicks > afterQpc && memTail.memTotalBytes > 0;
+                if (hasCpu || hasMem)
+                {
+                    if (! _samplePending)
+                    {
+                        _pendingSample = _sample;
+                    }
+                    int64_t maxQpc = _lastSampleQpc;
+                    if (hasCpu)
+                    {
+                        for (uint32_t i = 0; i < cpuTail.sampleCount; ++i)
+                        {
+                            PushSpark(recent[i]);
+                        }
+                        if (cpuTail.primaryValid)
+                        {
+                            _pendingSample.values[0]    = std::clamp(static_cast<float>(cpuTail.primaryCurr), 0.0f, 100.0f);
+                            _pendingSample.available[0] = true;
+                        }
+                        maxQpc = std::max(maxQpc, cpuTail.latestQpcTicks);
+                    }
+                    if (hasMem)
+                    {
+                        _pendingSample.counts[0]    = memTail.memTotalBytes;
+                        _pendingSample.counts[4]    = memTail.memUsedBytes;
+                        _pendingSample.values[4]    = std::clamp(static_cast<float>(memTail.primaryCurr), 0.0f, 100.0f);
+                        _pendingSample.available[4] = memTail.primaryValid;
+                        maxQpc                      = std::max(maxQpc, memTail.latestQpcTicks);
+                    }
+                    applyUpdatedSample(maxQpc);
+                }
+                break;
+            }
+            case ViewerKind::MemoryMeter:
+            {
+                // MemoryMeter's sparkline plots pageIn (values[10]), not RAM %, so only update memory gauges & counts.
+                ProcessViewerCache::SharedMetricTail memTail{};
+                if (ProcessViewerCache::ReadRecentSharedMetricSamples(LogGraphKind::MemoryGraph, hostKey, afterQpc, false, nullptr, 0, memTail) &&
+                    memTail.latestQpcTicks > afterQpc && memTail.memTotalBytes > 0)
+                {
+                    if (! _samplePending)
+                    {
+                        _pendingSample = _sample;
+                    }
+                    _pendingSample.counts[0]    = memTail.memUsedBytes;
+                    _pendingSample.counts[1]    = memTail.memTotalBytes;
+                    _pendingSample.counts[4]    = memTail.memCachedBytes;
+                    _pendingSample.values[0]    = std::clamp(static_cast<float>(memTail.primaryCurr), 0.0f, 100.0f);
+                    _pendingSample.available[0] = memTail.primaryValid;
+                    _pendingSample.available[2] = memTail.memCachedBytes > 0;
+                    if (memTail.commitValid)
+                    {
+                        _pendingSample.values[1]    = std::clamp(static_cast<float>(memTail.commitPercent), 0.0f, 100.0f);
+                        _pendingSample.available[1] = true;
+                    }
+                    applyUpdatedSample(memTail.latestQpcTicks);
+                }
+                break;
+            }
+            case ViewerKind::NetworkMeter:
+            {
+                ProcessViewerCache::SharedMetricTail netTail{};
+                if (ProcessViewerCache::ReadRecentSharedMetricSamples(
+                        LogGraphKind::NetworkGraph, hostKey, afterQpc, true, recent.data(), kSparkCapacity, netTail) &&
+                    netTail.sampleCount > 0)
+                {
+                    if (! _samplePending)
+                    {
+                        _pendingSample = _sample;
+                    }
+                    for (uint32_t i = 0; i < netTail.sampleCount; ++i)
+                    {
+                        PushSpark(recent[i]);
+                    }
+                    applyUpdatedSample(netTail.latestQpcTicks);
+                }
+                break;
+            }
+            case ViewerKind::ProcessViewer:
+            case ViewerKind::StorageMeter:
+            case ViewerKind::GpuMeter:
+            case ViewerKind::GpuProcesses:
+            case ViewerKind::PowerMeter:
+            case ViewerKind::ThermalMeter:
+            case ::ViewerKind::Count:
+            default: break;
+        }
+    }
+
+    [[nodiscard]] HRESULT Ingest(uint32_t dataSetIndex, const RedXeDataSnapshot* snapshot, int64_t nowQpc) noexcept
     {
         switch (_kind)
         {
             case ViewerKind::ProcessViewer: return IngestProcess(snapshot);
-            case ViewerKind::SystemPulse: return IngestSummary(snapshot);
-            case ViewerKind::CpuMeter: return dataSetIndex == 0 ? IngestCpuSummary(snapshot) : IngestCpuLogical(snapshot);
-            case ViewerKind::MemoryMeter: return IngestMemory(snapshot);
-            case ViewerKind::NetworkMeter: return dataSetIndex == 0 ? IngestNetworkInterfaces(snapshot) : IngestNetworkProtocols(snapshot);
+            case ViewerKind::SystemPulse: return IngestSummary(snapshot, nowQpc);
+            case ViewerKind::CpuMeter: return dataSetIndex == 0 ? IngestCpuSummary(snapshot, nowQpc) : IngestCpuLogical(snapshot);
+            case ViewerKind::MemoryMeter: return IngestMemory(snapshot, nowQpc);
+            case ViewerKind::NetworkMeter: return dataSetIndex == 0 ? IngestNetworkInterfaces(snapshot, nowQpc) : IngestNetworkProtocols(snapshot);
             case ViewerKind::StorageMeter: return dataSetIndex == 0 ? IngestVolumes(snapshot) : IngestDisks(snapshot);
             case ViewerKind::GpuMeter: return IngestGpuAdapters(snapshot);
             case ViewerKind::GpuProcesses: return dataSetIndex == 0 ? IngestGpuProcesses(snapshot) : IngestGpuProcessNames(snapshot);
@@ -2260,7 +2432,7 @@ private:
         }
     }
 
-    [[nodiscard]] HRESULT IngestSummary(const RedXeDataSnapshot* snapshot) noexcept
+    [[nodiscard]] HRESULT IngestSummary(const RedXeDataSnapshot* snapshot, int64_t nowQpc) noexcept
     {
         if (! SnapshotMatches(snapshot, "system.summary", 10) || snapshot->rowCount == 0)
         {
@@ -2292,10 +2464,34 @@ private:
             }
         }
         PushSpark(_pendingSample.values[0]);
+
+        ProcessViewerCache::SharedMetricSample cpuShared{};
+        cpuShared.qpcTicks     = nowQpc;
+        cpuShared.sequence     = snapshot->sequence;
+        cpuShared.primary      = static_cast<double>(_pendingSample.values[0]);
+        cpuShared.primaryValid = _pendingSample.available[0];
+        cpuShared.priority     = ProcessViewerCache::kMetricPrioritySummary;
+        ProcessViewerCache::AppendSharedMetricSample(LogGraphKind::CpuGraph, reinterpret_cast<uintptr_t>(_host), cpuShared);
+
+        if (total > 0 && _pendingSample.available[4])
+        {
+            const uint64_t used = _pendingSample.counts[4];
+            ProcessViewerCache::SharedMetricSample memShared{};
+            memShared.qpcTicks          = nowQpc;
+            memShared.sequence          = snapshot->sequence;
+            memShared.primary           = static_cast<double>(_pendingSample.values[4]);
+            memShared.primaryValid      = true;
+            memShared.memUsedBytes      = used;
+            memShared.memTotalBytes     = total;
+            memShared.memAvailableBytes = total >= used ? (total - used) : 0ULL;
+            memShared.hasMemoryBytes    = true;
+            memShared.priority          = ProcessViewerCache::kMetricPrioritySummary;
+            ProcessViewerCache::AppendSharedMetricSample(LogGraphKind::MemoryGraph, reinterpret_cast<uintptr_t>(_host), memShared);
+        }
         return S_OK;
     }
 
-    [[nodiscard]] HRESULT IngestCpuSummary(const RedXeDataSnapshot* snapshot) noexcept
+    [[nodiscard]] HRESULT IngestCpuSummary(const RedXeDataSnapshot* snapshot, int64_t nowQpc) noexcept
     {
         if (! SnapshotMatches(snapshot, "cpu.summary", 4) || snapshot->rowCount == 0)
         {
@@ -2319,6 +2515,25 @@ private:
         _pendingSample.values[2]    = static_cast<float>(std::clamp(kernel, 0.0, 100.0));
         _pendingSample.values[3]    = static_cast<float>(std::clamp(idle, 0.0, 100.0));
         PushSpark(_pendingSample.values[0]);
+
+        uint64_t cores      = 0;
+        uint64_t mhz        = 0;
+        const bool hasCores = snapshot->rows[0].valueCount >= 7 && values[6].sizeBytes == sizeof(RedXeDataValue) && TakeU64(values[6], cores);
+        const bool hasMhz   = snapshot->rows[0].valueCount >= 11 && values[10].sizeBytes == sizeof(RedXeDataValue) && TakeU64(values[10], mhz);
+
+        ProcessViewerCache::SharedMetricSample shared{};
+        shared.qpcTicks        = nowQpc;
+        shared.sequence        = snapshot->sequence;
+        shared.primary         = std::clamp(total, 0.0, 100.0);
+        shared.primaryValid    = _pendingSample.available[0];
+        shared.secondary       = std::clamp(kernel, 0.0, 100.0);
+        shared.secondaryValid  = _pendingSample.available[2];
+        shared.logicalCores    = cores;
+        shared.hasLogicalCores = hasCores;
+        shared.freqMhz         = mhz;
+        shared.hasFreqMhz      = hasMhz;
+        shared.priority        = ProcessViewerCache::kMetricPriorityDirect;
+        ProcessViewerCache::AppendSharedMetricSample(LogGraphKind::CpuGraph, reinterpret_cast<uintptr_t>(_host), shared);
         return S_OK;
     }
 
@@ -2341,7 +2556,7 @@ private:
         return S_OK;
     }
 
-    [[nodiscard]] HRESULT IngestMemory(const RedXeDataSnapshot* snapshot) noexcept
+    [[nodiscard]] HRESULT IngestMemory(const RedXeDataSnapshot* snapshot, int64_t nowQpc) noexcept
     {
         if (! SnapshotMatches(snapshot, "memory.summary", 12) || snapshot->rowCount == 0)
         {
@@ -2353,11 +2568,13 @@ private:
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
         uint64_t total              = 0;
+        uint64_t avail              = 0;
         uint64_t used               = 0;
         uint64_t commit             = 0;
         uint64_t commitLimit        = 0;
         uint64_t cache              = 0;
         _pendingSample.available[0] = TakeU64(values[0], total) && TakeU64(values[2], used) && total > 0;
+        const bool okAvail          = TakeU64(values[1], avail);
         _pendingSample.available[1] = TakeU64(values[3], commit) && TakeU64(values[4], commitLimit) && commitLimit > 0;
         _pendingSample.available[2] = TakeU64(values[6], cache);
         _pendingSample.counts[0]    = used;
@@ -2365,18 +2582,40 @@ private:
         _pendingSample.counts[2]    = commit;
         _pendingSample.counts[3]    = commitLimit;
         _pendingSample.counts[4]    = cache;
-        _pendingSample.values[0]    = _pendingSample.available[0] ? static_cast<float>(100.0 * static_cast<double>(used) / static_cast<double>(total)) : 0.0f;
-        _pendingSample.values[1] =
-            _pendingSample.available[1] ? static_cast<float>(100.0 * static_cast<double>(commit) / static_cast<double>(commitLimit)) : 0.0f;
-        double pageIn = 0.0;
+        const double pct = _pendingSample.available[0] ? std::clamp(100.0 * static_cast<double>(used) / static_cast<double>(total), 0.0, 100.0) : 0.0;
+        const double commitPct =
+            _pendingSample.available[1] ? std::clamp(100.0 * static_cast<double>(commit) / static_cast<double>(commitLimit), 0.0, 100.0) : 0.0;
+        _pendingSample.values[0] = static_cast<float>(pct);
+        _pendingSample.values[1] = static_cast<float>(commitPct);
+        double pageIn            = 0.0;
         if (TakeF64(values[10], pageIn))
         {
             PushSpark(static_cast<float>(std::max(pageIn, 0.0)));
         }
+
+        if (_pendingSample.available[0])
+        {
+            ProcessViewerCache::SharedMetricSample shared{};
+            shared.qpcTicks          = nowQpc;
+            shared.sequence          = snapshot->sequence;
+            shared.primary           = pct;
+            shared.primaryValid      = true;
+            shared.secondary         = commitPct;
+            shared.secondaryValid    = _pendingSample.available[1];
+            shared.memUsedBytes      = used;
+            shared.memTotalBytes     = total;
+            shared.memAvailableBytes = okAvail ? avail : (total >= used ? (total - used) : 0ULL);
+            shared.memCachedBytes    = cache;
+            shared.hasMemoryBytes    = true;
+            shared.commitPercent     = commitPct;
+            shared.hasCommitPercent  = _pendingSample.available[1];
+            shared.priority          = ProcessViewerCache::kMetricPriorityDirect;
+            ProcessViewerCache::AppendSharedMetricSample(LogGraphKind::MemoryGraph, reinterpret_cast<uintptr_t>(_host), shared);
+        }
         return S_OK;
     }
 
-    [[nodiscard]] HRESULT IngestNetworkInterfaces(const RedXeDataSnapshot* snapshot) noexcept
+    [[nodiscard]] HRESULT IngestNetworkInterfaces(const RedXeDataSnapshot* snapshot, int64_t nowQpc) noexcept
     {
         if (! SnapshotMatches(snapshot, "network.interface", 13))
         {
@@ -2391,6 +2630,69 @@ private:
         const bool haveStatus = snapshot->columnCount >= 6;
         const bool haveLink   = snapshot->columnCount >= 9;
         const bool haveUtil   = snapshot->columnCount >= 22;
+
+        {
+            double sharedRxSum = 0.0;
+            double sharedTxSum = 0.0;
+            uint32_t sharedUp  = 0;
+            bool sharedAnyRate = false;
+            for (uint32_t rowIndex = 0; rowIndex < snapshot->rowCount; ++rowIndex)
+            {
+                const RedXeDataValue* values = RowValues(snapshot->rows[rowIndex], 13);
+                if (! values)
+                {
+                    continue;
+                }
+                if ((values[1].valueType == RedXeDataValueTypeUtf16 && values[1].quality == RedXeDataQualityGood &&
+                     IsFilterAdapterName(values[1].utf16Value, values[1].utf16Characters)) ||
+                    (values[2].valueType == RedXeDataValueTypeUtf16 && values[2].quality == RedXeDataQualityGood &&
+                     IsFilterAdapterName(values[2].utf16Value, values[2].utf16Characters)))
+                {
+                    continue;
+                }
+                uint64_t ifType = 0;
+                if (TakeU64(values[3], ifType) && ifType == 24ULL)
+                {
+                    continue;
+                }
+                if (haveStatus)
+                {
+                    uint64_t oper  = 0;
+                    uint64_t media = 0;
+                    if (! TakeU64(values[4], oper) || oper != kIfOperStatusUp)
+                    {
+                        continue;
+                    }
+                    const bool mediaOk = TakeU64(values[5], media);
+                    if (mediaOk && media != 0 && media != kMediaConnectStateConnected)
+                    {
+                        continue;
+                    }
+                }
+                ++sharedUp;
+                double inRate   = 0.0;
+                double outRate  = 0.0;
+                const bool rxOk = TakeF64(values[11], inRate);
+                const bool txOk = TakeF64(values[12], outRate);
+                if (rxOk || txOk)
+                {
+                    sharedRxSum += std::max(0.0, inRate);
+                    sharedTxSum += std::max(0.0, outRate);
+                    sharedAnyRate = true;
+                }
+            }
+            ProcessViewerCache::SharedMetricSample shared{};
+            shared.qpcTicks            = nowQpc;
+            shared.sequence            = snapshot->sequence;
+            shared.primary             = sharedRxSum;
+            shared.primaryValid        = sharedAnyRate;
+            shared.secondary           = sharedTxSum;
+            shared.secondaryValid      = sharedAnyRate;
+            shared.activeInterfaces    = sharedUp;
+            shared.hasActiveInterfaces = true;
+            shared.priority            = ProcessViewerCache::kMetricPriorityDirect;
+            ProcessViewerCache::AppendSharedMetricSample(LogGraphKind::NetworkGraph, reinterpret_cast<uintptr_t>(_host), shared);
+        }
         std::array<NetIdleWatch, kMaximumRows> nextIdle{};
         uint32_t nextIdleCount = 0;
         auto previousIdle      = [this](uint64_t identity, bool& found) noexcept -> uint32_t
@@ -2856,6 +3158,8 @@ private:
         }
         ViewerSample next = _pendingSample;
         next.rowCount     = 0;
+        double maxTemp    = 0.0;
+        bool hasMaxTemp   = false;
         for (uint32_t rowIndex = 0; rowIndex < snapshot->rowCount; ++rowIndex)
         {
             const RedXeDataValue* values = RowValues(snapshot->rows[rowIndex], 4);
@@ -2868,7 +3172,12 @@ private:
             double temp          = 0.0;
             row.primaryAvailable = TakeF64(values[3], temp);
             row.primary          = static_cast<float>(temp);
-            row.identity         = static_cast<uint64_t>(rowIndex);
+            if (row.primaryAvailable && temp > 0.0 && temp < 150.0)
+            {
+                maxTemp    = hasMaxTemp ? std::max(maxTemp, temp) : temp;
+                hasMaxTemp = true;
+            }
+            row.identity = static_cast<uint64_t>(rowIndex);
             if (values[0].valueType == RedXeDataValueTypeUtf16 && values[0].utf16Value && values[0].utf16Characters > 0)
             {
                 uint64_t hash = 14695981039346656037ull;
@@ -2884,6 +3193,10 @@ private:
         PreserveRowMotion(_pendingSample, next);
         _pendingSample.rowCount = next.rowCount;
         _pendingSample.rows     = next.rows;
+        if (hasMaxTemp)
+        {
+            ProcessViewerCache::UpdateSharedCpuThermal(reinterpret_cast<uintptr_t>(_host), maxTemp);
+        }
         return S_OK;
     }
 
@@ -4146,7 +4459,8 @@ private:
                                               _configHash,
                                               &active,
                                               sizeof(active),
-                                              _overflowPage.load(std::memory_order_relaxed));
+                                              _overflowPage.load(std::memory_order_relaxed),
+                                              _lastSampleQpc);
     }
 
     wil::com_ptr_nothrow<IRedXeWidgetProvider> _providerOwner;
@@ -4160,6 +4474,7 @@ private:
     IRedXeHost* _host      = nullptr;
     uint64_t _instanceHash = 0;
     uint64_t _configHash   = 0;
+    int64_t _lastSampleQpc = 0;
     bool _hasSample        = false;
     std::atomic<bool> _visible{false};
     bool _raised = false;
@@ -4904,6 +5219,83 @@ extern "C" HRESULT __stdcall RedXeProcessViewerRunTelemetryUnitTests() noexcept
             ProcessViewerCache::ResetAll();
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
+
+        // Shared host-scoped ring: classic thermal carry-forward, sequence deduplication, priority coalescing, and chronological tail queries.
+        ProcessViewerCache::ResetAll();
+        constexpr uintptr_t kHostA = 0x1111ULL;
+        constexpr uintptr_t kHostB = 0x2222ULL;
+        ProcessViewerCache::UpdateSharedCpuThermal(kHostA, 67.5);
+        if (ProcessViewerCache::QueryMetrics().populatedSlots != 0)
+        {
+            ProcessViewerCache::ResetAll();
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+
+        ProcessViewerCache::SharedMetricSample sumCpu{};
+        sumCpu.qpcTicks     = 1000LL;
+        sumCpu.sequence     = 1;
+        sumCpu.primary      = 25.0;
+        sumCpu.primaryValid = true;
+        sumCpu.priority     = ProcessViewerCache::kMetricPrioritySummary;
+        ProcessViewerCache::AppendSharedMetricSample(LogGraphKind::CpuGraph, kHostA, sumCpu);
+
+        ProcessViewerCache::SharedMetricSample dirCpu{};
+        dirCpu.qpcTicks        = 1100LL; // < 500 ms after summary -> upgrades summary in-place without duplicating
+        dirCpu.sequence        = 10;
+        dirCpu.primary         = 35.0;
+        dirCpu.primaryValid    = true;
+        dirCpu.secondary       = 9.0;
+        dirCpu.secondaryValid  = true;
+        dirCpu.logicalCores    = 32;
+        dirCpu.hasLogicalCores = true;
+        dirCpu.freqMhz         = 4900;
+        dirCpu.hasFreqMhz      = true;
+        dirCpu.priority        = ProcessViewerCache::kMetricPriorityDirect;
+        ProcessViewerCache::AppendSharedMetricSample(LogGraphKind::CpuGraph, kHostA, dirCpu);
+
+        // Duplicate sequence at same priority from co-visible widget must not append a duplicate point.
+        ProcessViewerCache::AppendSharedMetricSample(LogGraphKind::CpuGraph, kHostA, dirCpu);
+        // Late summary within < 500 ms must not overwrite or duplicate higher-priority direct sample.
+        sumCpu.qpcTicks = 1200LL;
+        sumCpu.sequence = 2;
+        sumCpu.primary  = 99.0;
+        ProcessViewerCache::AppendSharedMetricSample(LogGraphKind::CpuGraph, kHostA, sumCpu);
+
+        if (! ProcessViewerCache::LoadLogGraph(LogGraphKind::CpuGraph, kHostA, 0x9999ULL, *loadedLog) || loadedLog->count != 1 ||
+            std::fabs(loadedLog->primaryCurr - 35.0) > 1e-6 || std::fabs(loadedLog->secondaryCurr - 9.0) > 1e-6 || ! loadedLog->tertiaryValid ||
+            std::fabs(loadedLog->tertiaryCurr - 67.5) > 1e-6 || loadedLog->logicalCores != 32 || loadedLog->freqMhz != 4900 ||
+            ProcessViewerCache::LoadLogGraph(LogGraphKind::CpuGraph, kHostB, 0x9999ULL, *loadedLog))
+        {
+            ProcessViewerCache::ResetAll();
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+
+        // Network summed RX+TX recent tail filtering
+        ProcessViewerCache::SharedMetricSample net1{};
+        net1.qpcTicks       = 5000LL;
+        net1.sequence       = 1;
+        net1.primary        = 1000.0;
+        net1.primaryValid   = true;
+        net1.secondary      = 250.0;
+        net1.secondaryValid = true;
+        net1.priority       = ProcessViewerCache::kMetricPriorityDirect;
+        ProcessViewerCache::AppendSharedMetricSample(LogGraphKind::NetworkGraph, kHostA, net1);
+        ProcessViewerCache::SharedMetricSample net2 = net1;
+        net2.qpcTicks                               = 6000LL;
+        net2.sequence                               = 2;
+        net2.primary                                = 3000.0;
+        net2.secondary                              = 500.0;
+        ProcessViewerCache::AppendSharedMetricSample(LogGraphKind::NetworkGraph, kHostA, net2);
+
+        std::array<float, 4> tailBuf{};
+        ProcessViewerCache::SharedMetricTail tailMeta{};
+        if (! ProcessViewerCache::ReadRecentSharedMetricSamples(LogGraphKind::NetworkGraph, kHostA, 5000LL, true, tailBuf.data(), 4, tailMeta) ||
+            tailMeta.sampleCount != 1 || std::fabs(tailBuf[0] - 3500.0f) > 1e-3f)
+        {
+            ProcessViewerCache::ResetAll();
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+
         ProcessViewerCache::ResetAll();
         if (ProcessViewerCache::QueryMetrics().populatedSlots != 0)
         {

@@ -101,7 +101,7 @@ private:
         const char* id = nullptr;
         wil::com_ptr_nothrow<ObservationSubscription> subscription;
     };
-    std::array<Slot, 8> _slots{};
+    std::array<Slot, 32> _slots{};
     size_t _slotCount = 0;
 };
 #pragma warning(pop)
@@ -1297,6 +1297,167 @@ void CheckTelemetryWidgets(RedXeCreateFn create, Surface& surface)
             Require(gpu->Render(&gCtx) == S_OK, "recreated viewer cache render failed");
             Require(surface.Pixels() == savedPixels, "recreated ProcessViewer did not restore cached display");
         }
+    }
+
+    // 4. Cross-widget shared metric history across System meters and Telemetry log graphs
+    {
+        auto renderGraphHash = [&](ObservationHost& graphHost, const char* pluginId, const char* typeId, const char* instanceId) -> uint64_t
+        {
+            RedXeFactoryOptions options{sizeof(options)};
+            void* object = nullptr;
+            Require(SUCCEEDED(create(__uuidof(IRedXeWidgetProvider), &options, &graphHost, pluginId, &object)), "shared graph factory failed");
+            wil::com_ptr_nothrow<IRedXeWidgetProvider> provider;
+            provider.attach(static_cast<IRedXeWidgetProvider*>(object));
+            wil::com_ptr_nothrow<IRedXeWidget> widget;
+            wil::com_ptr_nothrow<IRedXeGpuWidget> gpu;
+            wil::com_ptr_nothrow<IRedXePreparedGpuWidget> prepared;
+            Require(SUCCEEDED(provider->CreateWidget(typeId, instanceId, widget.put())) && SUCCEEDED(widget.query_to(gpu.put())) &&
+                        SUCCEEDED(widget.query_to(prepared.put())),
+                    "shared graph interfaces missing");
+            const RedXeGpuDeviceContext devCtx{sizeof(devCtx), surface.device.get(), DXGI_FORMAT_B8G8R8A8_UNORM, D3D_FEATURE_LEVEL_11_0};
+            const RedXeGpuTargetSizeContext szCtx{sizeof(szCtx), Surface::width, 180, 96};
+            Require(SUCCEEDED(gpu->OnDeviceCreated(&devCtx)) && SUCCEEDED(gpu->OnTargetSizeChanged(&szCtx)) && SUCCEEDED(widget->SetVisible(TRUE)),
+                    "shared graph setup failed");
+            auto closeGraph = wil::scope_exit([&]
+            {
+                (void)widget->SetVisible(FALSE);
+                gpu->OnDeviceLost();
+            });
+            const RedXeGpuPreparationContext prepCtx{sizeof(prepCtx), 96, Surface::width, 180, 0, 0, {}};
+            Require(SUCCEEDED(prepared->Prepare(&prepCtx)), "shared graph prepare failed");
+            auto* target         = surface.target.get();
+            const float black[4] = {0, 0, 0, 1};
+            const D3D11_VIEWPORT vp{0, 0, static_cast<float>(Surface::width), 180.0f, 0, 1};
+            const RedXeWidgetFrameContext wCtx{sizeof(wCtx), Surface::width, 180, 96, 1.0f, 1.0f / 60.0f};
+            const RedXeGpuFrameContext gCtx{sizeof(gCtx), &wCtx, surface.context.get(), vp, 0};
+            surface.context->OMSetRenderTargets(1, &target, nullptr);
+            surface.context->ClearRenderTargetView(target, black);
+            surface.context->RSSetViewports(1, &vp);
+            Require(gpu->Render(&gCtx) == S_OK, "shared graph render failed");
+            return surface.Pixels();
+        };
+
+        // Cold baselines on isolated empty hosts (zero snapshots)
+        ObservationHost coldHost;
+        const uint64_t coldCpuGraphPixels = renderGraphHash(coldHost, "builtin.cpu-graph", "cpu-graph", "cold.cpu");
+        const uint64_t coldMemGraphPixels = renderGraphHash(coldHost, "builtin.memory-graph", "memory-graph", "cold.mem");
+        const uint64_t coldNetGraphPixels = renderGraphHash(coldHost, "builtin.network-graph", "network-graph", "cold.net");
+        const uint64_t coldCpuMeterPixels = renderGraphHash(coldHost, "builtin.cpu-meter", "cpu-meter", "cold.cpum");
+
+        ObservationHost sharedHost;
+        {
+            auto makeMeter = [&](const char* pluginId, const char* typeId, const char* instanceId)
+            {
+                RedXeFactoryOptions options{sizeof(options)};
+                void* object = nullptr;
+                Require(SUCCEEDED(create(__uuidof(IRedXeWidgetProvider), &options, &sharedHost, pluginId, &object)), "shared meter factory failed");
+                wil::com_ptr_nothrow<IRedXeWidgetProvider> provider;
+                provider.attach(static_cast<IRedXeWidgetProvider*>(object));
+                wil::com_ptr_nothrow<IRedXeWidget> widget;
+                Require(SUCCEEDED(provider->CreateWidget(typeId, instanceId, widget.put())), "shared meter CreateWidget failed");
+                Require(SUCCEEDED(widget->SetVisible(TRUE)), "shared meter SetVisible failed");
+                return widget;
+            };
+
+            auto cpuMeter     = makeMeter("builtin.cpu-meter", "cpu-meter", "system.cpu");
+            auto memMeter     = makeMeter("builtin.memory-meter", "memory-meter", "system.mem");
+            auto netMeter     = makeMeter("builtin.network-meter", "network-meter", "system.net");
+            auto thermalMeter = makeMeter("builtin.thermal-meter", "thermal-meter", "system.thermal");
+            auto closeMeters  = wil::scope_exit([&]
+            {
+                (void)cpuMeter->SetVisible(FALSE);
+                (void)memMeter->SetVisible(FALSE);
+                (void)netMeter->SetVisible(FALSE);
+                (void)thermalMeter->SetVisible(FALSE);
+            });
+
+            Observation thermObs("thermal.sensor", 4);
+            thermObs.Text(0, L"cpu.pkg");
+            thermObs.Text(2, L"CPU Package");
+            thermObs.Number(3, 68.5);
+            Require(sharedHost.data->Deliver(thermObs.snapshot) == S_OK, "shared thermal sample failed");
+
+            for (uint64_t seq = 1; seq <= 3; ++seq)
+            {
+                Observation cpuObs("cpu.summary", 14);
+                cpuObs.snapshot.sequence = seq;
+                cpuObs.Number(0, 30.0 + static_cast<double>(seq) * 8.0);
+                cpuObs.Number(1, 22.0 + static_cast<double>(seq) * 6.0);
+                cpuObs.Number(2, 8.0 + static_cast<double>(seq) * 2.0);
+                cpuObs.Number(3, 70.0 - static_cast<double>(seq) * 8.0);
+                cpuObs.Integer(6, 32);
+                cpuObs.Integer(10, 4800);
+                Require(sharedHost.data->Deliver(cpuObs.snapshot) == S_OK, "shared cpu-meter sample failed");
+
+                Observation memObs("memory.summary", 12);
+                memObs.snapshot.sequence = seq;
+                memObs.Integer(0, 64ULL * 1024ULL * 1024ULL * 1024ULL);
+                memObs.Integer(1, (30ULL - seq * 2ULL) * 1024ULL * 1024ULL * 1024ULL);
+                memObs.Integer(2, (34ULL + seq * 2ULL) * 1024ULL * 1024ULL * 1024ULL);
+                memObs.Integer(3, (40ULL + seq * 2ULL) * 1024ULL * 1024ULL * 1024ULL);
+                memObs.Integer(4, 80ULL * 1024ULL * 1024ULL * 1024ULL);
+                memObs.Integer(6, 6ULL * 1024ULL * 1024ULL * 1024ULL);
+                memObs.Number(10, 12.0 + static_cast<double>(seq));
+                Require(sharedHost.data->Deliver(memObs.snapshot) == S_OK, "shared memory-meter sample failed");
+
+                Observation netObs("network.interface", 22);
+                netObs.snapshot.sequence = seq;
+                netObs.Text(1, L"Ethernet");
+                netObs.Text(2, L"Intel(R) Ethernet Controller");
+                netObs.Integer(3, 6);
+                netObs.Integer(4, 1);
+                netObs.Integer(5, 1);
+                netObs.Integer(6, 1500);
+                netObs.Number(11, 250000.0 * static_cast<double>(seq));
+                netObs.Number(12, 75000.0 * static_cast<double>(seq));
+                Require(sharedHost.data->Deliver(netObs.snapshot) == S_OK, "shared network-meter sample failed");
+            }
+        }
+
+        // Switch to Telemetry LogGraphs on the SAME host with ZERO new snapshots delivered: all three must render populated shared traces!
+        Require(renderGraphHash(sharedHost, "builtin.cpu-graph", "cpu-graph", "telemetry.cpu") != coldCpuGraphPixels,
+                "cpu-graph did not share cpu-meter history on same host");
+        Require(renderGraphHash(sharedHost, "builtin.memory-graph", "memory-graph", "telemetry.mem") != coldMemGraphPixels,
+                "memory-graph did not share memory-meter history on same host");
+        Require(renderGraphHash(sharedHost, "builtin.network-graph", "network-graph", "telemetry.net") != coldNetGraphPixels,
+                "network-graph did not share network-meter history on same host");
+
+        // Now deliver new samples to cpu-graph AND verify returning to a fresh cpu-meter on a fresh instanceId picks them up without new snapshots
+        {
+            RedXeFactoryOptions options{sizeof(options)};
+            void* object = nullptr;
+            Require(SUCCEEDED(create(__uuidof(IRedXeWidgetProvider), &options, &sharedHost, "builtin.cpu-graph", &object)), "shared cpu-graph provider failed");
+            wil::com_ptr_nothrow<IRedXeWidgetProvider> provider;
+            provider.attach(static_cast<IRedXeWidgetProvider*>(object));
+            wil::com_ptr_nothrow<IRedXeWidget> widget;
+            Require(SUCCEEDED(provider->CreateWidget("cpu-graph", "telemetry.cpu.return", widget.put())) && SUCCEEDED(widget->SetVisible(TRUE)),
+                    "shared cpu-graph return setup failed");
+            auto closeCpuGraph = wil::scope_exit([&] { (void)widget->SetVisible(FALSE); });
+
+            // Also keep a classic cpu-meter co-visible to exercise duplicate-sequence deduplication
+            void* meterObj = nullptr;
+            Require(SUCCEEDED(create(__uuidof(IRedXeWidgetProvider), &options, &sharedHost, "builtin.cpu-meter", &meterObj)),
+                    "co-visible cpu-meter provider failed");
+            wil::com_ptr_nothrow<IRedXeWidgetProvider> meterProvider;
+            meterProvider.attach(static_cast<IRedXeWidgetProvider*>(meterObj));
+            wil::com_ptr_nothrow<IRedXeWidget> covisMeter;
+            Require(SUCCEEDED(meterProvider->CreateWidget("cpu-meter", "covis.cpu", covisMeter.put())) && SUCCEEDED(covisMeter->SetVisible(TRUE)),
+                    "co-visible cpu-meter setup failed");
+            auto closeCovisMeter = wil::scope_exit([&] { (void)covisMeter->SetVisible(FALSE); });
+
+            for (uint64_t seq = 10; seq <= 12; ++seq)
+            {
+                Observation cpuObs("cpu.summary", 14);
+                cpuObs.snapshot.sequence = seq;
+                cpuObs.Number(0, 82.0 + static_cast<double>(seq - 10));
+                cpuObs.Number(2, 14.0);
+                cpuObs.Integer(6, 32);
+                cpuObs.Integer(10, 5000);
+                Require(sharedHost.data->Deliver(cpuObs.snapshot) == S_OK, "shared cpu-graph -> cpu-meter sample failed");
+            }
+        }
+        Require(renderGraphHash(sharedHost, "builtin.cpu-meter", "cpu-meter", "fresh.return.cpum") != coldCpuMeterPixels,
+                "fresh cpu-meter did not inherit shared cpu-graph history");
     }
 }
 } // namespace
