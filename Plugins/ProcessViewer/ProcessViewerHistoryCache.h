@@ -93,6 +93,56 @@ struct CachedProcessMonitorSnapshot final
     std::array<uint64_t, kProcessMonitorMaxBaselineKeys> baselineKeys{};
 };
 
+inline constexpr uint8_t kMetricPrioritySummary = 1; // Coarse machine summary (System Pulse fallback)
+inline constexpr uint8_t kMetricPriorityDirect  = 2; // Direct metric dataset (CPU/Memory/Network/Power/Thermal)
+
+struct SharedMetricSample final
+{
+    int64_t qpcTicks           = 0;
+    uint64_t sequence          = 0;
+    double primary             = 0.0;
+    double secondary           = 0.0;
+    double tertiary            = 0.0;
+    uint64_t logicalCores      = 0;
+    uint64_t freqMhz           = 0;
+    uint64_t memUsedBytes      = 0;
+    uint64_t memTotalBytes     = 0;
+    uint64_t memAvailableBytes = 0;
+    uint64_t memCachedBytes    = 0;
+    double commitPercent       = 0.0;
+    uint64_t powerSourceKind   = 0;
+    uint32_t activeInterfaces  = 0;
+    uint8_t priority           = kMetricPriorityDirect;
+    bool primaryValid          = false;
+    bool secondaryValid        = false;
+    bool tertiaryValid         = false;
+    bool hasLogicalCores       = false;
+    bool hasFreqMhz            = false;
+    bool hasMemoryBytes        = false;
+    bool hasCommitPercent      = false;
+    bool hasActiveInterfaces   = false;
+    bool hasPowerSourceKind    = false;
+    uint8_t reserved[2]{};
+};
+
+struct SharedMetricTail final
+{
+    int64_t latestQpcTicks     = 0;
+    double primaryCurr         = 0.0;
+    double secondaryCurr       = 0.0;
+    double tertiaryCurr        = 0.0;
+    uint64_t memUsedBytes      = 0;
+    uint64_t memTotalBytes     = 0;
+    uint64_t memAvailableBytes = 0;
+    uint64_t memCachedBytes    = 0;
+    double commitPercent       = 0.0;
+    uint32_t sampleCount       = 0;
+    bool primaryValid          = false;
+    bool secondaryValid        = false;
+    bool tertiaryValid         = false;
+    bool commitValid           = false;
+};
+
 struct HistoryCacheMetrics final
 {
     size_t logGraphBytes       = 0;
@@ -109,6 +159,17 @@ struct HistoryCacheMetrics final
 void ResetAll() noexcept;
 [[nodiscard]] HistoryCacheMetrics QueryMetrics() noexcept;
 
+void AppendSharedMetricSample(LogGraphKind kind, uintptr_t hostKey, const SharedMetricSample& sample) noexcept;
+void UpdateSharedCpuThermal(uintptr_t hostKey, double maxTempC) noexcept;
+[[nodiscard]] int64_t GetSharedMetricLatestQpc(LogGraphKind kind, uintptr_t hostKey) noexcept;
+[[nodiscard]] bool ReadRecentSharedMetricSamples(LogGraphKind kind,
+                                                 uintptr_t hostKey,
+                                                 int64_t afterQpcTicks,
+                                                 bool sumPrimaryAndSecondary,
+                                                 float* outValues,
+                                                 uint32_t maxValues,
+                                                 SharedMetricTail& outTail) noexcept;
+
 void SaveLogGraph(LogGraphKind kind, uintptr_t hostKey, uint64_t instanceHash, const CachedLogGraphSnapshot& snapshot) noexcept;
 [[nodiscard]] bool LoadLogGraph(LogGraphKind kind, uintptr_t hostKey, uint64_t instanceHash, CachedLogGraphSnapshot& snapshot) noexcept;
 
@@ -118,14 +179,16 @@ void SaveClassicWidget(uint32_t viewerKindIndex,
                        uint64_t configHash,
                        const void* sampleBytes,
                        size_t sampleSize,
-                       uint32_t overflowPage) noexcept;
+                       uint32_t overflowPage,
+                       int64_t lastSampleQpc = 0) noexcept;
 [[nodiscard]] bool LoadClassicWidget(uint32_t viewerKindIndex,
                                      uintptr_t hostKey,
                                      uint64_t instanceHash,
                                      uint64_t configHash,
                                      void* sampleBytes,
                                      size_t sampleSize,
-                                     uint32_t& overflowPageOut) noexcept;
+                                     uint32_t& overflowPageOut,
+                                     int64_t* lastSampleQpcOut = nullptr) noexcept;
 
 void SaveProcessMonitor(uintptr_t hostKey, uint64_t instanceHash, uint64_t configHash, const CachedProcessMonitorSnapshot& snapshot) noexcept;
 [[nodiscard]] bool LoadProcessMonitor(uintptr_t hostKey, uint64_t instanceHash, uint64_t configHash, CachedProcessMonitorSnapshot& snapshot) noexcept;

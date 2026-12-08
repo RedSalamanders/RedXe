@@ -296,9 +296,6 @@ public:
                 sink.reset();
             }
         }
-        AcquireSRWLockExclusive(&_lock);
-        SaveCacheLocked();
-        ReleaseSRWLockExclusive(&_lock);
         if (_gpuHeld.exchange(false, std::memory_order_acq_rel))
         {
             LogTraceGpuRelease();
@@ -308,12 +305,11 @@ public:
 
     [[nodiscard]] HRESULT Initialize(IRedXeDataProvider& provider) noexcept
     {
-        _state        = std::make_unique<GraphState>();
-        _quadList     = std::make_unique<ViewerDrawList>();
-        _traceList    = std::make_unique<TraceDrawList>();
-        _scratch      = std::make_unique<LogGraphScratch>();
-        _cacheScratch = std::make_unique<ProcessViewerCache::CachedLogGraphSnapshot>();
-        if (! _state || ! _quadList || ! _traceList || ! _scratch || ! _cacheScratch)
+        _state     = std::make_unique<GraphState>();
+        _quadList  = std::make_unique<ViewerDrawList>();
+        _traceList = std::make_unique<TraceDrawList>();
+        _scratch   = std::make_unique<LogGraphScratch>();
+        if (! _state || ! _quadList || ! _traceList || ! _scratch)
         {
             return E_OUTOFMEMORY;
         }
@@ -378,20 +374,18 @@ public:
 
         const int64_t nowQpc = QueryQpcNow();
         AcquireSRWLockExclusive(&_lock);
-        HRESULT res = S_OK;
-        switch (_kind)
+        const HRESULT res = [&]() noexcept
         {
-            case LogGraphKind::CpuGraph: res = (slotIndex == 0) ? IngestCpu(snapshot, nowQpc) : IngestThermal(snapshot); break;
-            case LogGraphKind::MemoryGraph: res = IngestMemory(snapshot, nowQpc); break;
-            case LogGraphKind::CpuPowerGraph: res = IngestCpuPower(snapshot, nowQpc); break;
-            case LogGraphKind::NetworkGraph: res = IngestNetwork(snapshot, nowQpc); break;
-            case LogGraphKind::Count:
-            default: res = E_UNEXPECTED; break;
-        }
-        if (SUCCEEDED(res))
-        {
-            SaveCacheLocked();
-        }
+            switch (_kind)
+            {
+                case LogGraphKind::CpuGraph: return (slotIndex == 0) ? IngestCpu(snapshot, nowQpc) : IngestThermal(snapshot);
+                case LogGraphKind::MemoryGraph: return IngestMemory(snapshot, nowQpc);
+                case LogGraphKind::CpuPowerGraph: return IngestCpuPower(snapshot, nowQpc);
+                case LogGraphKind::NetworkGraph: return IngestNetwork(snapshot, nowQpc);
+                case LogGraphKind::Count:
+                default: return E_UNEXPECTED;
+            }
+        }();
         ReleaseSRWLockExclusive(&_lock);
         return res;
     }
@@ -404,10 +398,13 @@ public:
         {
             return S_OK;
         }
-        if (! show)
+        if (show)
         {
             AcquireSRWLockExclusive(&_lock);
-            SaveCacheLocked();
+            if (_state && ProcessViewerCache::GetSharedMetricLatestQpc(_kind, reinterpret_cast<uintptr_t>(_host)) > _state->edgeStartQpc)
+            {
+                LoadCacheLocked();
+            }
             ReleaseSRWLockExclusive(&_lock);
         }
         for (uint32_t i = 0; i < _subCount; ++i)
@@ -594,71 +591,18 @@ public:
     }
 
 private:
-    void SaveCacheLocked() noexcept
-    {
-        if (! _state || ! _cacheScratch || _state->count == 0)
-        {
-            return;
-        }
-        const GraphState& st                            = *_state;
-        ProcessViewerCache::CachedLogGraphSnapshot& dst = *_cacheScratch;
-        dst                                             = ProcessViewerCache::CachedLogGraphSnapshot{};
-        dst.head                                        = st.head;
-        dst.count                                       = std::min(st.count, kRingCapacity);
-        dst.primaryCurr                                 = st.primaryCurr;
-        dst.primaryEdgeStart                            = st.primaryCurr;
-        dst.edgeStartQpc                                = st.edgeStartQpc;
-        dst.primaryValid                                = st.primaryValid;
-        dst.secondaryCurr                               = st.secondaryCurr;
-        dst.secondaryEdgeStart                          = st.secondaryCurr;
-        dst.secondaryValid                              = st.secondaryValid;
-        dst.tertiaryCurr                                = st.tertiaryCurr;
-        dst.tertiaryValid                               = st.tertiaryValid;
-        dst.logicalCores                                = st.logicalCores;
-        dst.freqMhz                                     = st.freqMhz;
-        dst.memUsedBytes                                = st.memUsedBytes;
-        dst.memTotalBytes                               = st.memTotalBytes;
-        dst.memAvailableBytes                           = st.memAvailableBytes;
-        dst.memCachedBytes                              = st.memCachedBytes;
-        dst.commitPercent                               = st.commitPercent;
-        dst.commitValid                                 = st.commitValid;
-        dst.observedPeak                                = st.observedPeak;
-        dst.activeInterfaces                            = st.activeInterfaces;
-        dst.powerSourceKind                             = st.powerSourceKind;
-        for (uint32_t i = 0; i < kRingCapacity; ++i)
-        {
-            const TracePointSample& srcSmp = st.ring[i];
-            uint8_t mask                   = 0;
-            if (srcSmp.primaryValid)
-            {
-                mask |= ProcessViewerCache::CachedTracePoint::kPrimaryValid;
-            }
-            if (srcSmp.secondaryValid)
-            {
-                mask |= ProcessViewerCache::CachedTracePoint::kSecondaryValid;
-            }
-            if (srcSmp.tertiaryValid)
-            {
-                mask |= ProcessViewerCache::CachedTracePoint::kTertiaryValid;
-            }
-            dst.ring[i] = ProcessViewerCache::CachedTracePoint{
-                srcSmp.qpcTicks,
-                static_cast<float>(srcSmp.primary),
-                static_cast<float>(srcSmp.secondary),
-                static_cast<float>(srcSmp.tertiary),
-                mask,
-            };
-        }
-        ProcessViewerCache::SaveLogGraph(_kind, reinterpret_cast<uintptr_t>(_host), _instanceHash, dst);
-    }
-
     void LoadCacheLocked() noexcept
     {
-        if (! _state || ! _cacheScratch)
+        if (! _state)
         {
             return;
         }
-        ProcessViewerCache::CachedLogGraphSnapshot& src = *_cacheScratch;
+        auto cacheScratch = std::make_unique<ProcessViewerCache::CachedLogGraphSnapshot>();
+        if (! cacheScratch)
+        {
+            return;
+        }
+        ProcessViewerCache::CachedLogGraphSnapshot& src = *cacheScratch;
         if (! ProcessViewerCache::LoadLogGraph(_kind, reinterpret_cast<uintptr_t>(_host), _instanceHash, src) || src.count == 0)
         {
             return;
@@ -745,21 +689,41 @@ private:
         {
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
-        double total   = 0.0;
-        double kernel  = 0.0;
-        const bool pOk = TakeF64(row.values[0], total);
-        const bool kOk = TakeF64(row.values[2], kernel);
-        uint64_t cores = 0;
-        uint64_t mhz   = 0;
-        if (TakeU64(row.values[6], cores))
+        double total        = 0.0;
+        double kernel       = 0.0;
+        const bool pOk      = TakeF64(row.values[0], total);
+        const bool kOk      = TakeF64(row.values[2], kernel);
+        uint64_t cores      = 0;
+        uint64_t mhz        = 0;
+        const bool hasCores = TakeU64(row.values[6], cores);
+        if (hasCores)
         {
             _state->logicalCores = cores;
         }
-        if (TakeU64(row.values[10], mhz))
+        const bool hasMhz = TakeU64(row.values[10], mhz);
+        if (hasMhz)
         {
             _state->freqMhz = mhz;
         }
-        PushSample(std::clamp(total, 0.0, 100.0), pOk, std::clamp(kernel, 0.0, 100.0), kOk, _state->tertiaryCurr, _state->tertiaryValid, nowQpc);
+        const double clampedTotal  = std::clamp(total, 0.0, 100.0);
+        const double clampedKernel = std::clamp(kernel, 0.0, 100.0);
+        PushSample(clampedTotal, pOk, clampedKernel, kOk, _state->tertiaryCurr, _state->tertiaryValid, nowQpc);
+
+        ProcessViewerCache::SharedMetricSample shared{};
+        shared.qpcTicks        = nowQpc;
+        shared.sequence        = snapshot->sequence;
+        shared.primary         = clampedTotal;
+        shared.primaryValid    = pOk;
+        shared.secondary       = clampedKernel;
+        shared.secondaryValid  = kOk;
+        shared.tertiary        = _state->tertiaryCurr;
+        shared.tertiaryValid   = _state->tertiaryValid;
+        shared.logicalCores    = cores;
+        shared.hasLogicalCores = hasCores;
+        shared.freqMhz         = mhz;
+        shared.hasFreqMhz      = hasMhz;
+        shared.priority        = ProcessViewerCache::kMetricPriorityDirect;
+        ProcessViewerCache::AppendSharedMetricSample(LogGraphKind::CpuGraph, reinterpret_cast<uintptr_t>(_host), shared);
         return S_OK;
     }
 
@@ -788,6 +752,7 @@ private:
         {
             _state->tertiaryCurr  = maxTemp;
             _state->tertiaryValid = true;
+            ProcessViewerCache::UpdateSharedCpuThermal(reinterpret_cast<uintptr_t>(_host), maxTemp);
         }
         return S_OK;
     }
@@ -819,7 +784,7 @@ private:
         if (okTot && totalB > 0)
         {
             const uint64_t u          = okUse ? usedB : (okAvl && totalB >= availB ? totalB - availB : 0);
-            const double pct          = 100.0 * static_cast<double>(u) / static_cast<double>(totalB);
+            const double pct          = std::clamp(100.0 * static_cast<double>(u) / static_cast<double>(totalB), 0.0, 100.0);
             const double cPct         = (cLimitB > 0) ? 100.0 * static_cast<double>(cUsedB) / static_cast<double>(cLimitB) : 0.0;
             _state->memTotalBytes     = totalB;
             _state->memUsedBytes      = u;
@@ -827,7 +792,24 @@ private:
             _state->memCachedBytes    = cachedB;
             _state->commitPercent     = std::clamp(cPct, 0.0, 100.0);
             _state->commitValid       = cLimitB > 0;
-            PushSample(std::clamp(pct, 0.0, 100.0), true, _state->commitPercent, cLimitB > 0, 0.0, false, nowQpc);
+            PushSample(pct, true, _state->commitPercent, cLimitB > 0, 0.0, false, nowQpc);
+
+            ProcessViewerCache::SharedMetricSample shared{};
+            shared.qpcTicks          = nowQpc;
+            shared.sequence          = snapshot->sequence;
+            shared.primary           = pct;
+            shared.primaryValid      = true;
+            shared.secondary         = _state->commitPercent;
+            shared.secondaryValid    = (cLimitB > 0);
+            shared.memUsedBytes      = _state->memUsedBytes;
+            shared.memTotalBytes     = _state->memTotalBytes;
+            shared.memAvailableBytes = _state->memAvailableBytes;
+            shared.memCachedBytes    = _state->memCachedBytes;
+            shared.hasMemoryBytes    = true;
+            shared.commitPercent     = _state->commitPercent;
+            shared.hasCommitPercent  = (cLimitB > 0);
+            shared.priority          = ProcessViewerCache::kMetricPriorityDirect;
+            ProcessViewerCache::AppendSharedMetricSample(LogGraphKind::MemoryGraph, reinterpret_cast<uintptr_t>(_host), shared);
         }
         return S_OK;
     }
@@ -850,7 +832,21 @@ private:
         const bool cOk = TakeF64(row.values[1], corW);
         (void)TakeU64(row.values[3], sk);
         _state->powerSourceKind = sk;
-        PushSample(std::max(0.0, pkgW), pOk, std::max(0.0, corW), cOk, 0.0, false, nowQpc);
+        const double clampedPkg = std::max(0.0, pkgW);
+        const double clampedCor = std::max(0.0, corW);
+        PushSample(clampedPkg, pOk, clampedCor, cOk, 0.0, false, nowQpc);
+
+        ProcessViewerCache::SharedMetricSample shared{};
+        shared.qpcTicks           = nowQpc;
+        shared.sequence           = snapshot->sequence;
+        shared.primary            = clampedPkg;
+        shared.primaryValid       = pOk;
+        shared.secondary          = clampedCor;
+        shared.secondaryValid     = cOk;
+        shared.powerSourceKind    = sk;
+        shared.hasPowerSourceKind = true;
+        shared.priority           = ProcessViewerCache::kMetricPriorityDirect;
+        ProcessViewerCache::AppendSharedMetricSample(LogGraphKind::CpuPowerGraph, reinterpret_cast<uintptr_t>(_host), shared);
         return S_OK;
     }
 
@@ -908,6 +904,18 @@ private:
         }
         _state->activeInterfaces = upCount;
         PushSample(rxRateSum, anyAvailable, txRateSum, anyAvailable, 0.0, false, nowQpc);
+
+        ProcessViewerCache::SharedMetricSample shared{};
+        shared.qpcTicks            = nowQpc;
+        shared.sequence            = snapshot->sequence;
+        shared.primary             = rxRateSum;
+        shared.primaryValid        = anyAvailable;
+        shared.secondary           = txRateSum;
+        shared.secondaryValid      = anyAvailable;
+        shared.activeInterfaces    = upCount;
+        shared.hasActiveInterfaces = true;
+        shared.priority            = ProcessViewerCache::kMetricPriorityDirect;
+        ProcessViewerCache::AppendSharedMetricSample(LogGraphKind::NetworkGraph, reinterpret_cast<uintptr_t>(_host), shared);
         return S_OK;
     }
 
@@ -1518,7 +1526,6 @@ private:
     std::unique_ptr<ViewerDrawList> _quadList;
     std::unique_ptr<TraceDrawList> _traceList;
     std::unique_ptr<LogGraphScratch> _scratch;
-    std::unique_ptr<ProcessViewerCache::CachedLogGraphSnapshot> _cacheScratch;
     std::atomic<bool> _visible{false};
     std::atomic<bool> _gpuHeld{false};
     bool _staticGlyphsPrepared = false;
