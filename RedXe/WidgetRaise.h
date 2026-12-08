@@ -231,3 +231,193 @@ inline constexpr BYTE kRaiseOverlayDimAlpha = 148;
 {
     return RedXeRaisedExtentIsValid(extent) && clientWidth != 0 && clientHeight != 0 && ! WidgetFillsClient(tileBounds, clientWidth, clientHeight);
 }
+
+enum class WidgetRaisePhase : uint8_t
+{
+    Idle = 0,
+    Raising,
+    Raised,
+    Dismissing,
+};
+
+struct WidgetRaiseTickResult final
+{
+    RaisedLayout layout{};
+    BYTE dimAlpha  = 0;
+    float progress = 1.0f;
+    bool finished  = false;
+};
+
+class WidgetRaiseSession final
+{
+public:
+    [[nodiscard]] constexpr WidgetRaisePhase Phase() const noexcept
+    {
+        return _phase;
+    }
+
+    [[nodiscard]] constexpr bool IsOverlayActive() const noexcept
+    {
+        return _phase != WidgetRaisePhase::Idle;
+    }
+
+    [[nodiscard]] constexpr bool IsRaisedForInputAndState() const noexcept
+    {
+        return _phase == WidgetRaisePhase::Raising || _phase == WidgetRaisePhase::Raised;
+    }
+
+    [[nodiscard]] constexpr bool IsSettling() const noexcept
+    {
+        return _phase == WidgetRaisePhase::Raising || _phase == WidgetRaisePhase::Dismissing;
+    }
+
+    [[nodiscard]] constexpr bool IsRaising() const noexcept
+    {
+        return _phase == WidgetRaisePhase::Raising;
+    }
+
+    [[nodiscard]] constexpr bool IsDismissing() const noexcept
+    {
+        return _phase == WidgetRaisePhase::Dismissing;
+    }
+
+    [[nodiscard]] constexpr bool CanDismiss(bool animate) const noexcept
+    {
+        return animate ? IsRaisedForInputAndState() : IsOverlayActive();
+    }
+
+    [[nodiscard]] constexpr size_t WidgetIndex() const noexcept
+    {
+        return _widgetIndex;
+    }
+
+    [[nodiscard]] constexpr const RaisedLayout& Layout() const noexcept
+    {
+        return _layout;
+    }
+
+    [[nodiscard]] constexpr const RECT& Tile() const noexcept
+    {
+        return _tile;
+    }
+
+    [[nodiscard]] constexpr SIZE TargetPixels() const noexcept
+    {
+        return _targetPixels;
+    }
+
+    [[nodiscard]] constexpr BYTE DimAlpha() const noexcept
+    {
+        return _dimAlpha;
+    }
+
+    [[nodiscard]] constexpr bool CloseHovered() const noexcept
+    {
+        return _closeHovered;
+    }
+
+    [[nodiscard]] constexpr const RaisedLayout& SettleTo() const noexcept
+    {
+        return _settleTo;
+    }
+
+    [[nodiscard]] constexpr BYTE DimTo() const noexcept
+    {
+        return _dimTo;
+    }
+
+    constexpr void BeginRaise(size_t widgetIndex, const RECT& tile, SIZE targetPixels, const RaisedLayout& initialLayout) noexcept
+    {
+        _phase             = WidgetRaisePhase::Raising;
+        _widgetIndex       = widgetIndex;
+        _tile              = tile;
+        _targetPixels      = targetPixels;
+        _layout            = initialLayout;
+        _dimAlpha          = 0;
+        _closeHovered      = false;
+        _settleFrom        = {};
+        _settleTo          = {};
+        _dimFrom           = 0;
+        _dimTo             = 0;
+        _settleStartQpc    = 0;
+        _settleDurationQpc = 0;
+    }
+
+    constexpr void SetVisualState(const RaisedLayout& layout, BYTE dimAlpha) noexcept
+    {
+        _layout   = layout;
+        _dimAlpha = dimAlpha;
+    }
+
+    constexpr bool SetCloseHovered(bool hovered) noexcept
+    {
+        if (_closeHovered == hovered)
+        {
+            return false;
+        }
+        _closeHovered = hovered;
+        return true;
+    }
+
+    void BeginSettle(const RaisedLayout& from, const RaisedLayout& to, BYTE dimFrom, BYTE dimTo, bool dismissing, UINT64 nowQpc, UINT64 qpcFrequency) noexcept
+    {
+        _phase             = dismissing ? WidgetRaisePhase::Dismissing : WidgetRaisePhase::Raising;
+        _settleFrom        = from;
+        _settleTo          = to;
+        _dimFrom           = dimFrom;
+        _dimTo             = dimTo;
+        _settleStartQpc    = nowQpc;
+        _settleDurationQpc = 0;
+        if (qpcFrequency != 0)
+        {
+            const UINT durationMs = RaiseSettleDurationMilliseconds(from.content, to.content);
+            _settleDurationQpc    = static_cast<UINT64>(durationMs) * qpcFrequency / 1000ULL;
+            if (_settleDurationQpc == 0)
+            {
+                _settleDurationQpc = qpcFrequency / 10ULL;
+            }
+        }
+    }
+
+    [[nodiscard]] WidgetRaiseTickResult EvaluateTick(bool haveNowQpc, UINT64 nowQpc) const noexcept
+    {
+        WidgetRaiseTickResult tick{};
+        if (haveNowQpc && _settleDurationQpc != 0)
+        {
+            const UINT64 elapsed = nowQpc - _settleStartQpc;
+            tick.progress        = elapsed >= _settleDurationQpc ? 1.0f : static_cast<float>(elapsed) / static_cast<float>(_settleDurationQpc);
+        }
+        tick.layout   = InterpolateRaisedLayout(_settleFrom, _settleTo, tick.progress);
+        tick.dimAlpha = InterpolateRaisedAlpha(_dimFrom, _dimTo, tick.progress);
+        tick.finished = tick.progress >= 1.0f;
+        return tick;
+    }
+
+    constexpr void FinishRaising() noexcept
+    {
+        if (_phase == WidgetRaisePhase::Raising)
+        {
+            _phase = WidgetRaisePhase::Raised;
+        }
+    }
+
+    constexpr void Reset() noexcept
+    {
+        *this = WidgetRaiseSession{};
+    }
+
+private:
+    WidgetRaisePhase _phase = WidgetRaisePhase::Idle;
+    size_t _widgetIndex     = SIZE_MAX;
+    RaisedLayout _layout{};
+    RECT _tile{};
+    SIZE _targetPixels{};
+    BYTE _dimAlpha = 0;
+    RaisedLayout _settleFrom{};
+    RaisedLayout _settleTo{};
+    BYTE _dimFrom             = 0;
+    BYTE _dimTo               = 0;
+    UINT64 _settleStartQpc    = 0;
+    UINT64 _settleDurationQpc = 0;
+    bool _closeHovered        = false;
+};

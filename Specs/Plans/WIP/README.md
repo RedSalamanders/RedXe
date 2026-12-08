@@ -38,7 +38,7 @@ and matched resource acceptance remain [release requirements](../../Plugins/Plug
 
 - **ACTIVE**: [Runtime memory, lag, and whole-process resource budget](RuntimeMemoryAndLatency_2026-09-07.md) — Next release: Owner decision required. Open gates include physical input and first pixel, manual adapter/DPI moves and single-LUID accounting, five-minute clock growth (the HOLD child), returned private-byte attribution, shader/cold-target follow-up, and the unexplained Release screenshot access violation. September line numbers in that file are not current locations.
 
-- **ACTIVE**: [Explicit state machines and lifetime safety across RedXe](ExplicitStateMachines_2026-11-10.md) — Next release: Owner decision required. The six slices own host and plugin controller work and tooling lifetime fixes. The [shared work ownership table](ExplicitStateMachines_2026-11-10.md#shared-work-ownership) routes overlapping defect fixes and regression receipts to the remediation plan.
+- **ACTIVE**: [Explicit state machines and lifetime safety across RedXe](ExplicitStateMachines_2026-11-10.md) — Next release: Owner decision required (including `RX-SM-17` `Plugins_Weather.md` policy gate). Slice 1 (`RX-SM-01`..`RX-SM-03`, `RX-SM-25`..`RX-SM-27`) is implemented; Slices 2–6 remain pending across host/plugin controllers and local Slice 6 tooling (with `.ci-engine` follow-ups routed to `I62`), and the [shared work ownership table](ExplicitStateMachines_2026-11-10.md#shared-work-ownership) routes overlapping defect fixes and regression receipts to the remediation plan.
 
 - **ACTIVE**: [Code conventions convergence](CodeConventionsConvergence_2026-11-19.md) — Local changes have merged. Owns the RedXe API 6 receiving work and routes the remaining source-bound replays.
 

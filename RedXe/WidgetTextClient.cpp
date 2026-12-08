@@ -74,7 +74,11 @@ HRESULT WidgetTextClient::Apply(uint64_t revision, const DxUi::NativeTextInputSt
     {
         case DxUi::EmbeddedTextInputAction::Preview: operation = RedXeTextPreview; break;
         case DxUi::EmbeddedTextInputAction::Commit: operation = RedXeTextCommit; break;
-        case DxUi::EmbeddedTextInputAction::Cancel: return _widget->CancelTextInput(_view, _focus);
+        case DxUi::EmbeddedTextInputAction::Cancel:
+        {
+            const auto widget = _widget;
+            return widget->CancelTextInput(_view, _focus);
+        }
         default: return E_INVALIDARG;
     }
     const HRESULT encoded = RedXeTextTransport::EncodeTextState(revision, _focus, state, {}, {}, 96, wire);

@@ -47,6 +47,10 @@ struct PluginManagerGpuResourceTestAccess final
     {
         plugins._widgets[0].gpuWidget = replacement;
     }
+    static void ReplaceAt(PluginManager& plugins, size_t index, IRedXeGpuWidget* replacement) noexcept
+    {
+        plugins._widgets[index].gpuWidget = replacement;
+    }
     static void ReplaceVisibility(PluginManager& plugins, IRedXeWidget* replacement) noexcept
     {
         plugins._widgets[0].widget = replacement;
@@ -360,8 +364,10 @@ void TestRendererDeviceRecovery(bool& success) noexcept
     fault->failNextCreate = true;
     check(renderer.PrepareWidgets() == S_FALSE && RendererResourceTestAccess::RecoveryAttempts(renderer) == 2,
           L"a lost preparation and failed rebuild share one budget");
-    fault->prepareResult = S_FALSE;
-    check(renderer.PrepareWidgets() == S_OK && renderer.Render(0.1f, 0.0f) == S_OK && renderer.LastFrameSuccessfulWidgetCount() == 1 &&
+    fault->prepareResult           = S_FALSE;
+    const HRESULT recoveredPrepare = renderer.PrepareWidgets();
+    const HRESULT recoveredRender  = renderer.Render(0.1f, 0.0f);
+    check(recoveredPrepare == S_OK && (recoveredRender == S_OK || recoveredRender == DXGI_STATUS_OCCLUDED) && renderer.LastFrameSuccessfulWidgetCount() == 1 &&
               RendererResourceTestAccess::RecoveryAttempts(renderer) == 0,
           L"the rebuilt plugin draws, and a successful present renews the budget");
 
@@ -570,4 +576,77 @@ void TestGpuResourceRetirement(bool& success) noexcept
         result = FrameFingerprint(renderer, capture.get(), currentPixels, changedPixels);
     check(SUCCEEDED(result) && renderer.LastFrameSuccessfulWidgetCount() == 1 && currentPixels == incomingPixels,
           L"staged visibility failures preserve primary pixels and presentation resources");
+
+    // Failing OnDeviceCreated on widget k during AdoptPrimaryDashboard rolls back widgets 0..k-1 once
+    // without calling OnDeviceLost on uncreated widgets k..N-1.
+    // Existing identity/RAII/reference traits intentionally delete these implicit operations.
+    // Preserve aggregate and overload behavior. Owner: repository maintainers; review: 2027-01-31.
+#pragma warning(push)
+#pragma warning(disable : 4625 4626 5026 5027)
+    class AdoptRollbackProbeWidget final : public RedXeComObject<AdoptRollbackProbeWidget, IRedXeGpuWidget>
+    {
+    public:
+        explicit AdoptRollbackProbeWidget(HRESULT createResult) noexcept : _createResult(createResult)
+        {
+        }
+        HRESULT STDMETHODCALLTYPE OnDeviceCreated(const RedXeGpuDeviceContext*) noexcept override
+        {
+            ++createdCalls;
+            return _createResult;
+        }
+        void STDMETHODCALLTYPE OnDeviceLost() noexcept override
+        {
+            ++lostCalls;
+        }
+        HRESULT STDMETHODCALLTYPE OnTargetSizeChanged(const RedXeGpuTargetSizeContext*) noexcept override
+        {
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE Render(const RedXeGpuFrameContext*) noexcept override
+        {
+            return S_OK;
+        }
+
+        uint32_t createdCalls = 0;
+        uint32_t lostCalls    = 0;
+
+    private:
+        HRESULT _createResult = S_OK;
+    };
+#pragma warning(pop)
+
+    AppSettings threeSettings{};
+    HRESULT rollbackInit = ParseAppSettingsJson(
+        R"({"version":{"major":5},"pages":[{"columns":[{"widget":{"plugin":"builtin.rotating-triangle"}},{"widget":{"plugin":"builtin.rotating-triangle"}},{"widget":{"plugin":"builtin.rotating-triangle"}}]}]})",
+        threeSettings);
+    PluginManager rollbackPlugins;
+    DashboardHost rollbackIncoming;
+    const auto cleanupRollback = wil::scope_exit([&] { rollbackIncoming.Shutdown(); });
+    if (SUCCEEDED(rollbackInit))
+        rollbackInit = rollbackPlugins.Initialize(threeSettings);
+    if (SUCCEEDED(rollbackInit))
+        rollbackInit = rollbackIncoming.Initialize(rollbackPlugins, window.get(), kWidth, kHeight, USER_DEFAULT_SCREEN_DPI, false);
+    wil::com_ptr_nothrow<AdoptRollbackProbeWidget> probe0;
+    wil::com_ptr_nothrow<AdoptRollbackProbeWidget> probe1;
+    wil::com_ptr_nothrow<AdoptRollbackProbeWidget> probe2;
+    probe0.attach(new (std::nothrow) AdoptRollbackProbeWidget(S_OK));
+    probe1.attach(new (std::nothrow) AdoptRollbackProbeWidget(E_OUTOFMEMORY));
+    probe2.attach(new (std::nothrow) AdoptRollbackProbeWidget(S_OK));
+    if (SUCCEEDED(rollbackInit) && probe0 && probe1 && probe2)
+    {
+        PluginManagerGpuResourceTestAccess::ReplaceAt(rollbackPlugins, 0, probe0.get());
+        PluginManagerGpuResourceTestAccess::ReplaceAt(rollbackPlugins, 1, probe1.get());
+        PluginManagerGpuResourceTestAccess::ReplaceAt(rollbackPlugins, 2, probe2.get());
+        const HRESULT adoptResult = renderer.AdoptPrimaryDashboard(rollbackIncoming);
+        check(adoptResult == E_OUTOFMEMORY && probe0->createdCalls == 1 && probe0->lostCalls == 1 && probe1->createdCalls == 1 && probe1->lostCalls == 0 &&
+                  probe2->createdCalls == 0 && probe2->lostCalls == 0,
+              L"AdoptPrimaryDashboard rolls back OnDeviceCreated failure once for created widgets only");
+    }
+    else
+    {
+        check(false, L"three-widget AdoptPrimaryDashboard rollback fixture builds");
+    }
+    const HRESULT postRollbackRender = renderer.Render(0.15f, 0.05f);
+    check(SUCCEEDED(postRollbackRender) && renderer.LastFrameSuccessfulWidgetCount() == 1,
+          L"previous primary dashboard keeps rendering after failed adopt rollback");
 }

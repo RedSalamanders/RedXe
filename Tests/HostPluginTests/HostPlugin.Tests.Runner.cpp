@@ -98,6 +98,58 @@ struct PluginHostTestAccess final
         return (host._widgetStatus[index].statusAndGeneration.load() & 0xFFFFFFFF00000000ULL) | (index + 1);
     }
 
+    [[nodiscard]] static HRESULT ApplyServiceSettingsFailurePreserved() noexcept
+    {
+        // Existing identity/RAII/reference traits intentionally delete these implicit operations.
+        // Preserve aggregate and overload behavior. Owner: repository maintainers; review: 2027-01-31.
+#pragma warning(push)
+#pragma warning(disable : 4625 4626 5026 5027)
+        class FailingSettingsService final : public RedXeComObject<FailingSettingsService, IRedXeService>
+        {
+        public:
+            HRESULT STDMETHODCALLTYPE Start(const RedXeServiceStartContext*) noexcept override
+            {
+                return S_OK;
+            }
+            HRESULT STDMETHODCALLTYPE ApplySettings(const char*, uint32_t) noexcept override
+            {
+                return E_FAIL;
+            }
+            HRESULT STDMETHODCALLTYPE OnHostState(const RedXeHostState*) noexcept override
+            {
+                return S_OK;
+            }
+            HRESULT STDMETHODCALLTYPE Stop() noexcept override
+            {
+                return S_OK;
+            }
+        };
+#pragma warning(pop)
+
+        AppSettings settings{};
+        const HRESULT parsed = ParseAppSettingsJson(
+            R"json({"version":{"major":5},"services":{"Keypad":{"plugin":"builtin.logicon","brightness":35}},"pages":[{}]})json", settings);
+        if (FAILED(parsed))
+        {
+            return parsed;
+        }
+
+        PluginHost host;
+        host.SetDeviceAccessEnabled(false);
+        auto& slot = host._services[0];
+        slot.spec  = &kRedXeBundledServices[0];
+        slot.service.attach(new (std::nothrow) FailingSettingsService());
+        if (! slot.service)
+        {
+            return E_OUTOFMEMORY;
+        }
+        slot.state = PluginHost::ServiceSlotState::CreatedStopped;
+
+        const HRESULT applyResult = host.ApplyServiceSettings(settings);
+        host.StopServices();
+        return applyResult;
+    }
+
     [[nodiscard]] static uint32_t ReadStatusKey(PluginHost& host, uint64_t key) noexcept
     {
         return host.BoundWidgetStatus(key);
@@ -202,7 +254,7 @@ struct PluginHostTestAccess final
         {
             return false;
         }
-        slot.started = true;
+        slot.state = PluginHost::ServiceSlotState::Started;
         if (FAILED(host.StartDeviceLane(slot)))
         {
             return false;
@@ -239,21 +291,21 @@ struct PluginHostTestAccess final
         }
         auto& slot = host._services[0];
         host.StopService(slot);
-        const bool tombstoned = slot.stopPending && slot.lane.joinable() && slot.service && slot.worker && probe.stopped.load() == 0 &&
-                                probe.destroyed.load() == 0 && host.RunningDeviceWorkerCount() == 1;
+        const bool tombstoned = slot.state == PluginHost::ServiceSlotState::DrainingTombstone && slot.lane.joinable() && slot.service && slot.worker &&
+                                probe.stopped.load() == 0 && probe.destroyed.load() == 0 && host.RunningDeviceWorkerCount() == 1;
         const bool noRestart =
             host.StartService(slot) == HRESULT_FROM_WIN32(ERROR_BUSY) && host.StartDeviceLane(slot) == S_FALSE && host.RunningDeviceWorkerCount() == 1;
         MSG message{};
-        const bool deferred = host.ApplyServiceSettings(*configured) == HRESULT_FROM_WIN32(ERROR_BUSY) &&
-                              host.StartServices(*configured) == HRESULT_FROM_WIN32(ERROR_BUSY) && slot.stopPending && probe.stopped.load() == 0 &&
-                              host.RunningDeviceWorkerCount() == 1 &&
-                              ! PeekMessageW(&message, window.get(), PluginHost::kServiceLaneMessage, PluginHost::kServiceLaneMessage, PM_NOREMOVE);
+        const bool deferred =
+            host.ApplyServiceSettings(*configured) == HRESULT_FROM_WIN32(ERROR_BUSY) && host.StartServices(*configured) == HRESULT_FROM_WIN32(ERROR_BUSY) &&
+            slot.state == PluginHost::ServiceSlotState::DrainingTombstone && probe.stopped.load() == 0 && host.RunningDeviceWorkerCount() == 1 &&
+            ! PeekMessageW(&message, window.get(), PluginHost::kServiceLaneMessage, PluginHost::kServiceLaneMessage, PM_NOREMOVE);
         (void)SetEvent(probe.release.get());
         const bool returned = WaitForSingleObject(slot.lane.native_handle(), 2000) == WAIT_OBJECT_0;
         const bool posted   = PeekMessageW(&message, window.get(), PluginHost::kServiceLaneMessage, PluginHost::kServiceLaneMessage, PM_REMOVE) != FALSE;
         const bool reaped   = host.ApplyServiceSettings(*removed) == S_OK;
-        return tombstoned && noRestart && deferred && returned && posted && reaped && ! slot.stopPending && ! slot.lane.joinable() && ! slot.service &&
-               ! slot.worker && probe.stopped.load() == 1 && probe.destroyed.load() == 1;
+        return tombstoned && noRestart && deferred && returned && posted && reaped && slot.state == PluginHost::ServiceSlotState::Empty &&
+               ! slot.lane.joinable() && ! slot.service && ! slot.worker && probe.stopped.load() == 1 && probe.destroyed.load() == 1;
     }
 
     // Shutdown with a lane still stuck keeps the log writer alive for it, yet the queued lines, the drain timeout
@@ -363,7 +415,7 @@ struct PluginHostTestAccess final
 
     [[nodiscard]] static bool TrayIconAdded(const TrayIcon& tray) noexcept
     {
-        return tray._iconAdded;
+        return tray.Added();
     }
 
     [[nodiscard]] static uint32_t TrayAddRetries(const TrayIcon& tray) noexcept
@@ -2117,6 +2169,24 @@ void TestTrayIconOwner(bool& success) noexcept
         Check(overtaken && ! TrayIconOutcomeOnArrival(tray.Shown(), tray.Added()).has_value(),
               L"a posted add result records the icon's state on arrival: a refusal a Show overtook records success, "
               L"and a hidden icon records nothing",
+              success);
+
+        script.add                 = false;
+        script.modify              = false;
+        script.taskbar             = true;
+        const bool retryArmed      = tray.Show(instance, target.get()) == S_FALSE && Access::TrayAddRetries(tray) == 1 && ! tray.Added();
+        const HWND retryOwner      = Access::TrayOwner(tray);
+        script.taskbar             = false;
+        const bool killedOnReentry = retryArmed && retryOwner != nullptr && tray.Show(instance, target.get()) == S_FALSE &&
+                                     KillTimer(retryOwner, retryTimer) == FALSE && Access::TrayAddRetries(tray) == 0;
+        script.taskbar             = true;
+        const bool retryArmedAgain = tray.Show(instance, target.get()) == S_FALSE && Access::TrayAddRetries(tray) == 1 && ! tray.Added();
+        if (retryOwner)
+        {
+            DestroyWindow(retryOwner);
+        }
+        Check(killedOnReentry && retryArmedAgain && Access::TrayAddRetries(tray) == 0 && ! tray.Added(),
+              L"Show cancels any stale retry timer before re-evaluating and WM_NCDESTROY resets retry count",
               success);
     }
     Check(TrayIconFailureIsNew(S_FALSE, S_OK) && ! TrayIconFailureIsNew(S_FALSE, S_FALSE) && TrayIconFailureIsNew(E_FAIL, S_FALSE) &&
@@ -6072,6 +6142,79 @@ void TestNetworkLane(bool& success) noexcept
     Sleep(50);
     Check(stub.calls.load(std::memory_order_relaxed) == 1, L"an inactive widget is not run again", success);
 
+    // Final COM Release must happen on the UI thread, never inside the worker loop after draining idle.
+    // Existing identity/RAII/reference traits intentionally delete these implicit operations.
+    // Preserve aggregate and overload behavior. Owner: repository maintainers; review: 2027-01-31.
+#pragma warning(push)
+#pragma warning(disable : 4625 4626 5026 5027)
+    class NetworkReleaseProbe final : public RedXeComObject<NetworkReleaseProbe, IRedXeNetworkWidget>
+    {
+    public:
+        NetworkReleaseProbe(std::atomic<DWORD>& destroyedOnThread, HANDLE enteredEvent) noexcept
+            : _destroyedOnThread(destroyedOnThread),
+              _enteredEvent(enteredEvent)
+        {
+        }
+        ~NetworkReleaseProbe()
+        {
+            _destroyedOnThread.store(GetCurrentThreadId(), std::memory_order_release);
+        }
+        HRESULT STDMETHODCALLTYPE RunNetworkWork(HANDLE, uint32_t* nextDelayMilliseconds) noexcept override
+        {
+            if (nextDelayMilliseconds)
+            {
+                *nextDelayMilliseconds = 1'000;
+            }
+            if (_enteredEvent)
+            {
+                (void)SetEvent(_enteredEvent);
+            }
+            return S_OK;
+        }
+
+    private:
+        std::atomic<DWORD>& _destroyedOnThread;
+        HANDLE _enteredEvent = nullptr;
+    };
+#pragma warning(pop)
+
+    const DWORD uiThreadId     = GetCurrentThreadId();
+    bool releasedAllOnUiThread = true;
+    for (int iteration = 0; iteration < 25; ++iteration)
+    {
+        wil::unique_event_nothrow probeEntered;
+        if (FAILED(probeEntered.create(wil::EventOptions::ManualReset)))
+        {
+            releasedAllOnUiThread = false;
+            break;
+        }
+        std::atomic<DWORD> destroyedOnThread{0};
+        {
+            wil::com_ptr_nothrow<NetworkReleaseProbe> probe;
+            probe.attach(new (std::nothrow) NetworkReleaseProbe(destroyedOnThread, probeEntered.get()));
+            if (! probe || FAILED(host.RegisterNetworkWidget(probe.get())))
+            {
+                releasedAllOnUiThread = false;
+                break;
+            }
+            host.SetNetworkWidgetActive(probe.get(), true);
+            if (WaitForSingleObject(probeEntered.get(), 5'000) != WAIT_OBJECT_0)
+            {
+                host.UnregisterNetworkWidget(probe.get());
+                releasedAllOnUiThread = false;
+                break;
+            }
+            host.SetNetworkWidgetActive(probe.get(), false);
+            host.UnregisterNetworkWidget(probe.get());
+        }
+        if (destroyedOnThread.load(std::memory_order_acquire) != uiThreadId)
+        {
+            releasedAllOnUiThread = false;
+            break;
+        }
+    }
+    Check(releasedAllOnUiThread, L"network widget final COM Release always runs on the UI thread", success);
+
     // Shutdown path: disabling access cancels queued widgets, waits for idle, and joins the worker.
     host.SetNetworkAccessEnabled(false);
     Check(! host.NetworkWorkerRunning() && ! host.NetworkAccessEnabled(), L"disabling network access joins the worker", success);
@@ -7300,6 +7443,17 @@ void TestHeldInputTimer(bool& success) noexcept
         }
         Check(seqTimerDelivered && InjectedSince(4, {KeyInput(VK_CONTROL, false), KeyInput('B', false), KeyInput('B', true), KeyInput(VK_CONTROL, true)}),
               L"sequence timer delivers remaining chords after wait:<ms>",
+              success);
+        HostActions::ResetCounters();
+        const bool startedPending = HostActions::Execute(*keyPress, "Ctrl+A,wait:250,Ctrl+B", false, nullptr) == S_FALSE;
+        const wil::unique_hwnd secondWindow{CreateWindowExW(0, L"STATIC", L"RedXeHeldSecondWindow", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr)};
+        const uint32_t injectedBeforeSwitch = HostActions::CopyCounters().injectedInputs;
+        HostActions::SetHostWindow(secondWindow.get(), nullptr);
+        const bool timerClearedOnSwitch = KillTimer(window.get(), HostActions::kSequenceTimerId) == FALSE;
+        HostActions::OnSequenceTimer();
+        const bool noStaleInjectionAfterSwitch = HostActions::CopyCounters().injectedInputs == injectedBeforeSwitch;
+        Check(startedPending && secondWindow && timerClearedOnSwitch && noStaleInjectionAfterSwitch,
+              L"SetHostWindow cancels an active waiting sequence timer when switching host windows",
               success);
         HostActions::SetHostWindow(nullptr, nullptr);
     }
@@ -9157,6 +9311,87 @@ void TestSoakGrowthBudgets(bool& success) noexcept
 }
 } // namespace
 
+void TestSlice1StateMachines(bool& success) noexcept
+{
+    std::wcout << L"[ RUN      ] Slice 1 explicit state machines (page swipe, widget raise, dock autohide, service settings)\n";
+
+    // PageSwipeController phases, frame-1 settle grab at offset 0, and RejectVertical preserve semantics.
+    PageSwipeController swipe;
+    const UINT32 touchIds[1] = {1};
+    const POINT downPos[1]   = {{100, 100}};
+    const POINT panPos[1]    = {{160, 100}};
+    Check(
+        swipe.IsIdle() && ! swipe.IsInProgress() && ! swipe.RequiresContinuousFrames() && ! swipe.BlocksActions(), L"PageSwipeController starts idle", success);
+    swipe.BeginOrUpdatePointerGesture(touchIds, downPos, 1, 100);
+    Check(swipe.Phase() == PageSwipePhase::Tracking && swipe.IsPointerActive() && swipe.IsInProgress() && swipe.BlocksActions(),
+          L"PageSwipeController enters Tracking on initial pointer down",
+          success);
+    swipe.LockPan(true);
+    swipe.BeginOrUpdatePointerGesture(touchIds, panPos, 1, 110);
+    Check(swipe.Phase() == PageSwipePhase::Panning && swipe.RequiresContinuousFrames(), L"PageSwipeController enters Panning on LockPan", success);
+    swipe.SetTransitionDirection(-1);
+    swipe.BeginSettle(400, true, true, 500, 120, 1000);
+    Check(swipe.Phase() == PageSwipePhase::WaitingForConstruction && swipe.IsInProgress() && ! swipe.RequiresContinuousFrames() && swipe.BlocksActions(),
+          L"PageSwipeController tracks WaitingForConstruction without continuous frames",
+          success);
+    swipe.PromoteConstructionReady(130);
+    Check(swipe.Phase() == PageSwipePhase::Settling && swipe.IsSettleTickActive() && swipe.SettleCommit() && swipe.TransitionDirection() == -1 &&
+              swipe.RequiresContinuousFrames(),
+          L"PageSwipeController enters Settling on PromoteConstructionReady",
+          success);
+    // Grabbing frame 1 at offset 0 during active settle transitions cleanly to Tracking.
+    swipe.BeginOrUpdatePointerGesture(touchIds, downPos, 1, 140);
+    Check(swipe.Phase() == PageSwipePhase::Tracking && ! swipe.IsSettleTickActive() && swipe.SettleCommit(),
+          L"grabbing an active settle at offset 0 transitions cleanly to Tracking",
+          success);
+    // RejectVertical preserves commit and direction when transition direction/offset remains active.
+    swipe.RejectVertical();
+    Check(swipe.Phase() == PageSwipePhase::Idle && swipe.SettleCommit() && swipe.TransitionDirection() == -1 && swipe.IsInProgress(),
+          L"RejectVertical preserves settle commit and direction while transition metadata remains",
+          success);
+    swipe.BeginSettle(0, true, false, 0, 200, 1000);
+    swipe.CompleteSettle();
+    Check(swipe.Phase() == PageSwipePhase::Idle && ! swipe.IsSettleTickActive() && ! swipe.SettleCommit(),
+          L"CompleteSettle returns to Idle and clears settle commit",
+          success);
+    swipe.Reset();
+    Check(swipe.IsIdle() && ! swipe.IsInProgress(), L"PageSwipeController Reset returns to Idle", success);
+
+    // WidgetRaiseSession phases, dismiss during Raising, and Dismissing host-state exclusion.
+    WidgetRaiseSession raise;
+    const RECT tile{0, 0, 200, 200};
+    const RaisedLayout initialLayout = MakeRaisedLayout(1280, 720, RedXeRaisedExtentHalf, 96, &tile);
+    Check(
+        raise.Phase() == WidgetRaisePhase::Idle && ! raise.IsOverlayActive() && ! raise.IsRaisedForInputAndState(), L"WidgetRaiseSession starts idle", success);
+    raise.BeginRaise(2, tile, SIZE{400, 400}, initialLayout);
+    Check(raise.Phase() == WidgetRaisePhase::Raising && raise.IsOverlayActive() && raise.IsRaisedForInputAndState() && raise.CanDismiss(true),
+          L"WidgetRaiseSession allows dismiss and reports raised state during Raising",
+          success);
+    raise.BeginSettle(initialLayout, initialLayout, kRaiseOverlayDimAlpha, 0, true, 100, 1000);
+    Check(raise.Phase() == WidgetRaisePhase::Dismissing && raise.IsOverlayActive() && ! raise.IsRaisedForInputAndState() && ! raise.CanDismiss(true) &&
+              raise.CanDismiss(false),
+          L"WidgetRaiseSession excludes Dismissing from RedXeHostStateRaised and new animated dismiss",
+          success);
+    raise.Reset();
+    Check(raise.Phase() == WidgetRaisePhase::Idle && ! raise.IsOverlayActive(), L"WidgetRaiseSession Reset returns to Idle", success);
+
+    // DockAutohidePhase mapping and collapsed-strip predicate.
+    Check(ResolveDockAutohidePhase(DockRevealState::Revealed, false, true) == DockAutohidePhase::DraggingThickness &&
+              ResolveDockAutohidePhase(DockRevealState::Hidden, true, false) == DockAutohidePhase::SlidingToStrip &&
+              ResolveDockAutohidePhase(DockRevealState::Revealed, true, false) == DockAutohidePhase::SlidingToFull &&
+              ResolveDockAutohidePhase(DockRevealState::Hidden, false, false) == DockAutohidePhase::SettledStrip &&
+              ResolveDockAutohidePhase(DockRevealState::RevealPending, false, false) == DockAutohidePhase::RevealDwellArmed &&
+              DockAutohidePhaseIsCollapsedStrip(DockAutohidePhase::SettledStrip) && DockAutohidePhaseIsCollapsedStrip(DockAutohidePhase::RevealDwellArmed) &&
+              ! DockAutohidePhaseIsCollapsedStrip(DockAutohidePhase::SlidingToStrip) && ! DockAutohidePhaseIsCollapsedStrip(DockAutohidePhase::SettledFull),
+          L"DockAutohidePhase maps reveal, slide, and resize states consistently",
+          success);
+
+    // Service ApplySettings failure is preserved even when StartService succeeds on CreatedStopped slots.
+    Check(PluginHostTestAccess::ApplyServiceSettingsFailurePreserved() == E_FAIL,
+          L"ApplyServiceSettings preserves ApplySettings failure when StartService returns S_OK",
+          success);
+}
+
 int wmain(int argumentCount, wchar_t** arguments)
 {
     RedXeFailureReports::RouteAwayFromDialogs();
@@ -9328,6 +9563,7 @@ int wmain(int argumentCount, wchar_t** arguments)
     TestAdoptPrimaryDashboardIsTransactional(success);
     TestNativeWindowNeighborSwipe(success);
     TestHostDefaultsMatchPublishedDefaults(success);
+    TestSlice1StateMachines(success);
     std::wcout << (success ? L"HostPluginTests passed.\n" : L"HostPluginTests failed.\n");
     OleUninitialize();
     return success ? 0 : 1;

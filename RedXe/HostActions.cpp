@@ -21,15 +21,27 @@ namespace
 {
 using namespace RedXeActions;
 
+enum class HoldPhase : uint8_t
+{
+    Idle = 0,
+    Held,
+    RetryingRelease,
+    Expired,
+};
+
 // One input pressed by keys.down or mouse.down. `due` is its release deadline, or the next retry of a release that
-// SendInput refused. `expired` marks a hold the deadline released, so the matching `up` that follows injects nothing.
+// SendInput refused. `Expired` marks a hold the deadline released, so the matching `up` that follows injects nothing.
 struct Hold final
 {
     ULONGLONG due           = 0;
     uint32_t failedReleases = 0;
-    bool held               = false;
+    HoldPhase phase         = HoldPhase::Idle;
     bool deviceAccess       = false;
-    bool expired            = false;
+
+    [[nodiscard]] constexpr bool IsActive() const noexcept
+    {
+        return phase == HoldPhase::Held || phase == HoldPhase::RetryingRelease;
+    }
 };
 
 // UI-thread state: the main window, the log, the discovered XENEON, the counters, and whatever keys.down / mouse.down
@@ -45,12 +57,20 @@ Hold g_chord{};
 uint32_t g_heldMouseFlags = 0;
 DWORD g_heldMouseData     = 0;
 Hold g_mouse{};
+
+enum class PendingSequencePhase : uint8_t
+{
+    Idle = 0,
+    Draining,
+    WaitingTimer,
+};
+
 struct PendingSequence final
 {
     ChordSequence sequence{};
-    uint32_t nextIndex = 0;
-    bool active        = false;
-    bool deviceAccess  = false;
+    uint32_t nextIndex         = 0;
+    PendingSequencePhase phase = PendingSequencePhase::Idle;
+    bool deviceAccess          = false;
 };
 
 PendingSequence g_sequence{};
@@ -203,12 +223,12 @@ void ArmHeldTimer() noexcept
         return;
     }
     (void)KillTimer(g_hostWindow, kHeldInputTimerId);
-    if (! g_chord.held && ! g_mouse.held)
+    if (! g_chord.IsActive() && ! g_mouse.IsActive())
     {
         return;
     }
-    const ULONGLONG chordDue = g_chord.held ? g_chord.due : ULLONG_MAX;
-    const ULONGLONG mouseDue = g_mouse.held ? g_mouse.due : ULLONG_MAX;
+    const ULONGLONG chordDue = g_chord.IsActive() ? g_chord.due : ULLONG_MAX;
+    const ULONGLONG mouseDue = g_mouse.IsActive() ? g_mouse.due : ULLONG_MAX;
     const ULONGLONG now      = GetTickCount64();
     const ULONGLONG due      = std::min(chordDue, mouseDue);
     const UINT delay         = static_cast<UINT>(std::max<ULONGLONG>(1, due > now ? due - now : 1));
@@ -219,7 +239,7 @@ void BeginHold(Hold& hold, bool deviceAccess) noexcept
 {
     hold              = Hold{};
     hold.due          = GetTickCount64() + kHeldReleaseMilliseconds;
-    hold.held         = true;
+    hold.phase        = HoldPhase::Held;
     hold.deviceAccess = deviceAccess;
 }
 
@@ -241,7 +261,8 @@ void BeginHold(Hold& hold, bool deviceAccess) noexcept
                                "a held key or button could not be released; RedXe retries the release.",
                                result);
         }
-        hold.due = GetTickCount64() + kHeldReleaseRetryMilliseconds;
+        hold.phase = HoldPhase::RetryingRelease;
+        hold.due   = GetTickCount64() + kHeldReleaseRetryMilliseconds;
         return result;
     }
     if (FAILED(result))
@@ -253,13 +274,13 @@ void BeginHold(Hold& hold, bool deviceAccess) noexcept
                            "held-release-abandoned",
                            "a held key or button could not be released and is no longer tracked.",
                            result);
+        hold.phase = HoldPhase::Idle;
     }
     else
     {
         ++g_counters.heldReleases;
+        hold.phase = expired ? HoldPhase::Expired : HoldPhase::Idle;
     }
-    hold.held           = false;
-    hold.expired        = expired && SUCCEEDED(result);
     hold.failedReleases = 0;
     return result;
 }
@@ -267,7 +288,7 @@ void BeginHold(Hold& hold, bool deviceAccess) noexcept
 // `expired` is true when the deadline (or a retry the timer scheduled) releases the hold rather than an action.
 [[nodiscard]] HRESULT ReleaseChord(bool expired, bool retry) noexcept
 {
-    if (! g_chord.held)
+    if (! g_chord.IsActive())
     {
         return S_FALSE;
     }
@@ -278,7 +299,7 @@ void BeginHold(Hold& hold, bool deviceAccess) noexcept
 
 [[nodiscard]] HRESULT ReleaseMouse(bool expired, bool retry) noexcept
 {
-    if (! g_mouse.held)
+    if (! g_mouse.IsActive())
     {
         return S_FALSE;
     }
@@ -292,11 +313,11 @@ void BeginHold(Hold& hold, bool deviceAccess) noexcept
 void ExpireHeld() noexcept
 {
     const ULONGLONG now = GetTickCount64();
-    if (g_chord.held && now >= g_chord.due)
+    if (g_chord.IsActive() && now >= g_chord.due)
     {
         (void)ReleaseChord(true, true);
     }
-    if (g_mouse.held && now >= g_mouse.due)
+    if (g_mouse.IsActive() && now >= g_mouse.due)
     {
         (void)ReleaseMouse(true, true);
     }
@@ -319,7 +340,7 @@ void CancelPendingSequence() noexcept
 
 [[nodiscard]] HRESULT DrainSequenceSegment() noexcept
 {
-    if (! g_sequence.active)
+    if (g_sequence.phase != PendingSequencePhase::Draining)
     {
         return S_OK;
     }
@@ -334,6 +355,7 @@ void CancelPendingSequence() noexcept
             {
                 if (SetTimer(g_hostWindow, kSequenceTimerId, delay, nullptr) != 0)
                 {
+                    g_sequence.phase = PendingSequencePhase::WaitingTimer;
                     return S_FALSE;
                 }
             }
@@ -405,7 +427,7 @@ void CancelPendingSequence() noexcept
     CancelPendingSequence();
     g_sequence.sequence     = sequence;
     g_sequence.nextIndex    = 0;
-    g_sequence.active       = true;
+    g_sequence.phase        = PendingSequencePhase::Draining;
     g_sequence.deviceAccess = deviceAccess;
     return DrainSequenceSegment();
 }
@@ -936,19 +958,19 @@ BOOL CALLBACK EnumerateMonitors(HMONITOR monitor, HDC, LPRECT, LPARAM parameter)
     }
     // Only the up of the recorded button ends its hold; any other button's up is the stand-alone release below.
     const bool heldButton = up == g_heldMouseFlags && data == g_heldMouseData;
-    if (release && g_mouse.held && heldButton)
+    if (release && g_mouse.IsActive() && heldButton)
     {
         const HRESULT released = ReleaseMouse(false, true);
         ArmHeldTimer();
         return released;
     }
-    if (release && g_mouse.expired && heldButton)
+    if (release && g_mouse.phase == HoldPhase::Expired && heldButton)
     {
         // The deadline already released this button; a second up would end a press the user makes meanwhile.
-        g_mouse.expired = false;
+        g_mouse.phase = HoldPhase::Idle;
         return S_FALSE;
     }
-    if (! release && g_mouse.held)
+    if (! release && g_mouse.IsActive())
     {
         // A refused release keeps its hold for the retry; the new button is not pressed over it.
         if (const HRESULT released = ReleaseMouse(false, true); FAILED(released))
@@ -995,20 +1017,20 @@ BOOL CALLBACK EnumerateMonitors(HMONITOR monitor, HDC, LPRECT, LPARAM parameter)
     }
     // Only the up of the recorded chord ends its hold; any other chord's up is the stand-alone release below.
     const bool heldChord = SameChord(sequence.chords[0], g_heldChord);
-    if (release && g_chord.held && heldChord)
+    if (release && g_chord.IsActive() && heldChord)
     {
         const HRESULT released = ReleaseChord(false, true);
         ArmHeldTimer();
         return released;
     }
-    if (release && g_chord.expired && heldChord)
+    if (release && g_chord.phase == HoldPhase::Expired && heldChord)
     {
         // The deadline already released this chord; its key-ups again would also lift a modifier the user is
         // physically holding meanwhile.
-        g_chord.expired = false;
+        g_chord.phase = HoldPhase::Idle;
         return S_FALSE;
     }
-    if (! release && g_chord.held)
+    if (! release && g_chord.IsActive())
     {
         // A refused release keeps its hold for the retry; the new chord is not pressed over it.
         if (const HRESULT released = ReleaseChord(false, true); FAILED(released))
@@ -1200,6 +1222,11 @@ void SetHostWindow(HWND window, IRedXeHost* log) noexcept
         (void)ReleaseChord(false, false);
         (void)ReleaseMouse(false, false);
     }
+    else if (window != g_hostWindow)
+    {
+        // A non-null host change cannot carry an old window's waiting sequence timer across HWNDs.
+        CancelPendingSequence();
+    }
     if (g_hostWindow)
     {
         (void)KillTimer(g_hostWindow, kHeldInputTimerId);
@@ -1306,6 +1333,11 @@ void OnSequenceTimer() noexcept
     {
         (void)KillTimer(g_hostWindow, kSequenceTimerId);
     }
+    if (g_sequence.phase != PendingSequencePhase::WaitingTimer)
+    {
+        return;
+    }
+    g_sequence.phase = PendingSequencePhase::Draining;
     (void)DrainSequenceSegment();
 }
 
@@ -1314,7 +1346,7 @@ bool ReleasesTrackedHold(std::string_view action, std::string_view target) noexc
     if (action == "keys.up")
     {
         ChordSequence sequence{};
-        return (g_chord.held || g_chord.expired) && ParseChords(target, sequence) && sequence.count == 1 && ! sequence.chords[0].isWait &&
+        return g_chord.phase != HoldPhase::Idle && ParseChords(target, sequence) && sequence.count == 1 && ! sequence.chords[0].isWait &&
                SameChord(sequence.chords[0], g_heldChord);
     }
     if (action == "mouse.up")
@@ -1322,7 +1354,7 @@ bool ReleasesTrackedHold(std::string_view action, std::string_view target) noexc
         uint32_t down = 0;
         uint32_t up   = 0;
         DWORD data    = 0;
-        return (g_mouse.held || g_mouse.expired) && ButtonFlags(target, down, up, data) && up == g_heldMouseFlags && data == g_heldMouseData;
+        return g_mouse.phase != HoldPhase::Idle && ButtonFlags(target, down, up, data) && up == g_heldMouseFlags && data == g_heldMouseData;
     }
     return false;
 }

@@ -77,6 +77,11 @@ PresentationSession ReadPresentationSession() noexcept
     return {.connected = session.SessionState != WTSDisconnected, .locked = session.SessionFlags == WTS_SESSIONSTATE_LOCK};
 }
 
+[[nodiscard]] SettingsReloadStamp ToSettingsReloadStamp(const SettingsFileStamp& stamp) noexcept
+{
+    return SettingsReloadStamp{stamp.fileId, stamp.volumeSerialNumber, stamp.lastWriteTime, stamp.fileSize, stamp.hasExtendedIdentity};
+}
+
 // Window-kind styles (UI_Windowing.md). No kind has a redirection surface: the main window never paints
 // with GDI; its chrome is drawn into the swap chain and native-widget containers are layered children with their own
 // surfaces. A live switch between the standard kinds and the dock restyles the same window between these rows.
@@ -107,6 +112,14 @@ static_assert(TrayIcon::kAddResultMessage != TrayIcon::kCommandMessage && TrayIc
               TrayIcon::kAddResultMessage != PluginHost::kHostActionMessage && TrayIcon::kAddResultMessage != PluginHost::kServiceLaneMessage &&
               TrayIcon::kAddResultMessage != Application::kDockAppBarMessage && TrayIcon::kAddResultMessage != Application::kScreenshotCompleteMessage);
 static_assert(Application::kDockAppBarMessage != Application::kScreenshotCompleteMessage);
+
+// Every timer armed on the main window uses a distinct ID so WM_TIMER never shadows another handler.
+static_assert(Application::kScreenshotTimerId != Application::kDockTimerId && Application::kScreenshotTimerId != HostActions::kHeldInputTimerId &&
+              Application::kScreenshotTimerId != HostActions::kSequenceTimerId && Application::kScreenshotTimerId != Application::kDockDashboardResizeTimerId);
+static_assert(Application::kDockTimerId != HostActions::kHeldInputTimerId && Application::kDockTimerId != HostActions::kSequenceTimerId &&
+              Application::kDockTimerId != Application::kDockDashboardResizeTimerId);
+static_assert(HostActions::kHeldInputTimerId != HostActions::kSequenceTimerId && HostActions::kHeldInputTimerId != Application::kDockDashboardResizeTimerId);
+static_assert(HostActions::kSequenceTimerId != Application::kDockDashboardResizeTimerId);
 
 // PlanDockAppBar's messages are the shell's ABM_* values; PlaceDockPass sends them as listed.
 static_assert(kDockAppBarNew == ABM_NEW && kDockAppBarRemove == ABM_REMOVE && kDockAppBarQueryPos == ABM_QUERYPOS && kDockAppBarSetPos == ABM_SETPOS);
@@ -1057,15 +1070,15 @@ int Application::Run(int showCommand, std::wstring_view settingsPath) noexcept
 
         TickRuntimeProbe();
 
-        if (_pageSettleActive)
+        if (_pageSwipe.IsSettleTickActive())
         {
             TickPageSettle();
         }
-        if (_raiseSettleActive)
+        if (_widgetRaise.IsSettling())
         {
             TickRaiseSettle();
         }
-        if (_screenshot.pending && TickScreenshot())
+        if (_screenshot.IsActive() && TickScreenshot())
         {
             CloseMainWindow();
             continue;
@@ -1081,7 +1094,7 @@ int Application::Run(int showCommand, std::wstring_view settingsPath) noexcept
             .windowCloaked            = _windowCloaked,
             .continuousFramesRequired = DashboardRequiresContinuousFrames(),
             .frameInvalidated         = _frameInvalidated,
-            .pageNavigationActive     = PageNavigationInProgress() && ! _pageSettleWaiting,
+            .pageNavigationActive     = _pageSwipe.RequiresContinuousFrames(),
             // A dock slide is visible motion like a raise settle: every frame presents until it ends.
             .overlayMotionActive = OverlayMotionInProgress() || _dockSlideActive,
             .dockHidden          = DockHidden(),
@@ -1127,7 +1140,7 @@ int Application::Run(int showCommand, std::wstring_view settingsPath) noexcept
         previousElapsedSeconds                     = elapsedSeconds;
         bool focusedViewPrepared                   = false;
         uint64_t preparedWidgets                   = 0;
-        result = _renderer.PrepareWidgets(_keyboardWidgetIndex, &focusedViewPrepared, _accessibility ? &preparedWidgets : nullptr);
+        result = _renderer.PrepareWidgets(_keyboard.index, &focusedViewPrepared, _accessibility ? &preparedWidgets : nullptr);
         if (focusedViewPrepared || result == S_FALSE)
             RefreshTextServices(focusedViewPrepared);
         RefreshAccessibility(preparedWidgets);
@@ -1141,7 +1154,7 @@ int Application::Run(int showCommand, std::wstring_view settingsPath) noexcept
             CloseMainWindow();
             continue;
         }
-        if (result == S_OK)
+        if (SUCCEEDED(result) && result != S_FALSE)
         {
             _frameInvalidated = false;
             RefreshScheduledFrameDeadline();
@@ -1625,7 +1638,7 @@ int Application::RunSelfTest(std::wstring_view settingsPath) noexcept
     {
         constexpr std::string_view capturePath = "C:\\RedXe-self-test\\capture.png";
         bool keptRunning = HandleHostAction("redxe.screenshot", "C:\\RedXe-self-test\\capture.png@0/511") == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) &&
-                           ! _screenshot.pending && HandleHostAction("redxe.screenshot", capturePath) == S_OK &&
+                           ! _screenshot.IsActive() && HandleHostAction("redxe.screenshot", capturePath) == S_OK &&
                            HandleHostAction("redxe.screenshot", capturePath) == HRESULT_FROM_WIN32(ERROR_BUSY);
         // The first tick jumps and arms the zero delay; the second starts the capture worker.
         keptRunning = keptRunning && ! TickScreenshot() && ! TickScreenshot() && _screenshotWorker.joinable() &&
@@ -1636,7 +1649,7 @@ int Application::RunSelfTest(std::wstring_view settingsPath) noexcept
         {
             (void)DispatchMessageW(&completion);
         }
-        if (! keptRunning || TickScreenshot() || _screenshot.pending || ! _window || SUCCEEDED(_screenshot.result))
+        if (! keptRunning || TickScreenshot() || _screenshot.IsActive() || ! _window || SUCCEEDED(_screenshot.result))
         {
             return FailSelfTest(L"The redxe.screenshot action did not keep RedXe running after its capture.");
         }
@@ -2176,15 +2189,18 @@ HRESULT Application::PlaceDockPass(bool resizeDashboard) noexcept
     _dockDpi               = placement.dpi;
     // The strip is clamped to the bar just placed (_dockFullRect), as every reveal and hide clamps it.
     const RECT target = DockHidden() ? DockHiddenRect(full, _dock.edge, DockPeekPixels()) : full;
-    _dockResizing     = true;
-    const BOOL moved  = SetWindowPos(_window.get(),
-                                     DockYieldsToFullscreen() ? HWND_BOTTOM : HWND_TOPMOST,
-                                     target.left,
-                                     target.top,
-                                     target.right - target.left,
-                                     target.bottom - target.top,
-                                     SWP_NOACTIVATE);
-    _dockResizing     = false;
+    BOOL moved        = FALSE;
+    {
+        ++_dockResizingDepth;
+        const auto endDockResizeScope = wil::scope_exit([this]() noexcept { --_dockResizingDepth; });
+        moved                         = SetWindowPos(_window.get(),
+                                                     DockYieldsToFullscreen() ? HWND_BOTTOM : HWND_TOPMOST,
+                                                     target.left,
+                                                     target.top,
+                                                     target.right - target.left,
+                                                     target.bottom - target.top,
+                                                     SWP_NOACTIVATE);
+    }
     if (! moved)
     {
         return HRESULT_FROM_WIN32(GetLastError());
@@ -2680,15 +2696,17 @@ void Application::UpdateDockResize() noexcept
     bool clamped           = false;
     const LONG thicknessPx = DockClampThickness(DockThicknessPixels(thickness, _dockDpi), _dockMonitorRect, _dock.edge, clamped);
     _dockFullRect          = DockTrimToThickness(_dockFullRect, _dock.edge, thicknessPx);
-    _dockResizing          = true;
-    (void)SetWindowPos(_window.get(),
-                       nullptr,
-                       _dockFullRect.left,
-                       _dockFullRect.top,
-                       _dockFullRect.right - _dockFullRect.left,
-                       _dockFullRect.bottom - _dockFullRect.top,
-                       SWP_NOACTIVATE | SWP_NOZORDER);
-    _dockResizing = false;
+    {
+        ++_dockResizingDepth;
+        const auto endDockResizeScope = wil::scope_exit([this]() noexcept { --_dockResizingDepth; });
+        (void)SetWindowPos(_window.get(),
+                           nullptr,
+                           _dockFullRect.left,
+                           _dockFullRect.top,
+                           _dockFullRect.right - _dockFullRect.left,
+                           _dockFullRect.bottom - _dockFullRect.top,
+                           SWP_NOACTIVATE | SWP_NOZORDER);
+    }
     if (! _dockDashboardResizePending)
     {
         _dockDashboardResizePending = true;
@@ -2759,11 +2777,10 @@ DockHolds Application::CurrentDockHolds() const noexcept
     DockHolds holds{};
     holds.pointerInside  = _dockPointerInside;
     holds.windowActive   = _windowActive;
-    holds.captureActive  = _pagePointerActive || _pagePanStarted || _pageSettleActive || _pageTransitionDirection != 0 || _pageStagePendingDirection != 0 ||
-                           _interactiveOwnsPointer || _raiseSettleActive || _dockResizeDrag;
-    holds.widgetRaised   = _raisedActive;
+    holds.captureActive  = _pageSwipe.IsInProgress() || _interactivePointer.IsCaptured() || _widgetRaise.IsSettling() || _dockResizeDrag;
+    holds.widgetRaised   = _widgetRaise.IsRaisedForInputAndState();
     holds.dialogShown    = _settingsErrorDialog != nullptr;
-    holds.pinned         = _screenshot.pending;
+    holds.pinned         = _screenshot.IsActive();
     holds.pinnedByAction = _dockPinnedByAction;
     holds.revealSliding  = _dockSlideActive && ! DockHiddenOrHiding();
     return holds;
@@ -2878,10 +2895,10 @@ void Application::SetDockVisiblePixels(LONG visiblePx) noexcept
     if (! _dockSlideActive || visiblePx != _dockVisiblePx)
     {
         const RECT target = DockHiddenRect(_dockFullRect, _dock.edge, visiblePx);
-        _dockResizing     = true;
+        ++_dockResizingDepth;
+        const auto endDockResizeScope = wil::scope_exit([this]() noexcept { --_dockResizingDepth; });
         (void)SetWindowPos(
             _window.get(), nullptr, target.left, target.top, target.right - target.left, target.bottom - target.top, SWP_NOACTIVATE | SWP_NOZORDER);
-        _dockResizing = false;
     }
     _dockVisiblePx = visiblePx;
     ApplyDockSlideOffset(_dockSlideActive ? DockSlideContentOffset(_dock.edge, fullPx, visiblePx) : POINT{});
@@ -2963,13 +2980,13 @@ void Application::BeginDockPress(DockPress& press, UINT32 pointerId, DockInputRo
 {
     if (route == DockInputRoute::RevealOnly)
     {
-        press = DockPress{true, true, pointerId, POINT{}};
+        press = DockPress{DockPressPhase::RevealOnly, pointerId, POINT{}};
         return;
     }
     if (route == DockInputRoute::SettleShifted)
     {
         // The shift is taken at the size the user saw, before the settle changes it.
-        press = DockPress{true, false, pointerId, DockSettleShift(_dock.edge, DockFullPixels(), _dockVisiblePx)};
+        press = DockPress{DockPressPhase::SettleShifted, pointerId, DockSettleShift(_dock.edge, DockFullPixels(), _dockVisiblePx)};
         SettleDockSlide();
         return;
     }
@@ -3298,7 +3315,7 @@ HRESULT Application::StageTransitionPage(int direction, const uint32_t* targetPa
     {
         return E_INVALIDARG;
     }
-    if (_pageTransitionDirection == direction && _transitionDashboardHost && _transitionPageIndex &&
+    if (_pageSwipe.TransitionDirection() == direction && _transitionDashboardHost && _transitionPageIndex &&
         (! targetPageIndex || *_transitionPageIndex == *targetPageIndex))
     {
         return S_OK;
@@ -3352,7 +3369,7 @@ HRESULT Application::StageTransitionPage(int direction, const uint32_t* targetPa
             _windowVisible && ! _windowMinimized && _displayPoweredOn && _presentationSession.Available() && ! _renderer.IsSuspended() && ! _windowCloaked;
         result = dashboard->Initialize(*plugins, _window.get(), width, height, dpi, false);
         if (SUCCEEDED(result))
-            result = dashboard->SetHorizontalOffset(_pageCurrentOffset + direction * static_cast<LONG>(width));
+            result = dashboard->SetHorizontalOffset(_pageSwipe.CurrentOffset() + direction * static_cast<LONG>(width));
         // Both pages share a dock slide's translation (zero once settled, as it is when navigation starts).
         if (SUCCEEDED(result) && _dashboardHost)
             result = dashboard->SetSlideOffset(_dashboardHost->SlideOffset());
@@ -3372,7 +3389,7 @@ HRESULT Application::StageTransitionPage(int direction, const uint32_t* targetPa
             const bool previous = host.ConstructionAccessEnabled();
             // A touch pan has already exposed its neighbour. Only a discrete navigation at rest may keep it
             // offscreen while CPU icons are constructed. Hidden/self-test activation retains synchronous setup.
-            host.SetConstructionAccessEnabled(allowConstruction && visible && ! _pagePointerActive && ! _pagePanStarted && _pageCurrentOffset == 0);
+            host.SetConstructionAccessEnabled(allowConstruction && visible && ! _pageSwipe.IsPointerActive() && _pageSwipe.CurrentOffset() == 0);
             const auto restore = wil::scope_exit([&]() noexcept { host.SetConstructionAccessEnabled(previous); });
             result             = dashboard->SetWidgetsVisible(visible, stageProbe.Callbacks());
         }
@@ -3385,7 +3402,7 @@ HRESULT Application::StageTransitionPage(int direction, const uint32_t* targetPa
         _transitionPageIndex     = selected;
         _transitionPluginManager = std::move(plugins);
         _transitionDashboardHost = std::move(dashboard);
-        _pageTransitionDirection = direction;
+        _pageSwipe.SetTransitionDirection(direction);
         return S_OK;
     };
     try
@@ -3407,8 +3424,6 @@ HRESULT Application::StageTransitionPage(int direction, const uint32_t* targetPa
 
 void Application::ClearTransitionPage() noexcept
 {
-    _pageSettleWaiting            = false;
-    _pageConstructionDeadlineTick = 0;
     (void)_renderer.SetTransitionDashboard(nullptr);
     if (_transitionDashboardHost)
     {
@@ -3417,8 +3432,7 @@ void Application::ClearTransitionPage() noexcept
     _transitionDashboardHost.reset();
     _transitionPluginManager.reset();
     _transitionPageIndex.reset();
-    _pageTransitionDirection   = 0;
-    _pageStagePendingDirection = 0;
+    _pageSwipe.ClearTransitionState();
 }
 
 void Application::ApplyPageOffset(LONG offset, LONG clientWidth) noexcept
@@ -3427,11 +3441,11 @@ void Application::ApplyPageOffset(LONG offset, LONG clientWidth) noexcept
     {
         return;
     }
-    _pageCurrentOffset   = offset;
+    _pageSwipe.SetCurrentOffset(offset);
     HRESULT layoutResult = _dashboardHost->SetHorizontalOffset(offset);
-    if (SUCCEEDED(layoutResult) && _transitionDashboardHost && _pageTransitionDirection != 0)
+    if (SUCCEEDED(layoutResult) && _transitionDashboardHost && _pageSwipe.TransitionDirection() != 0)
     {
-        layoutResult = _transitionDashboardHost->SetHorizontalOffset(offset + _pageTransitionDirection * clientWidth);
+        layoutResult = _transitionDashboardHost->SetHorizontalOffset(offset + _pageSwipe.TransitionDirection() * clientWidth);
     }
     if (SUCCEEDED(layoutResult))
     {
@@ -3442,12 +3456,12 @@ void Application::ApplyPageOffset(LONG offset, LONG clientWidth) noexcept
 
 void Application::FlushPendingTransitionStage() noexcept
 {
-    const int direction = _pageStagePendingDirection;
+    const int direction = _pageSwipe.StagePendingDirection();
     if (direction == 0)
     {
         return;
     }
-    _pageStagePendingDirection = 0;
+    _pageSwipe.SetStagePendingDirection(0);
     if (FAILED(StageTransitionPage(direction)))
     {
         return;
@@ -3455,7 +3469,7 @@ void Application::FlushPendingTransitionStage() noexcept
     const SIZE canvas = DashboardCanvasSize();
     if (canvas.cx > 0)
     {
-        ApplyPageOffset(_pageCurrentOffset, canvas.cx);
+        ApplyPageOffset(_pageSwipe.CurrentOffset(), canvas.cx);
     }
 }
 
@@ -3483,9 +3497,7 @@ HRESULT Application::PromoteTransitionPage() noexcept
     _settings->dashboard.activePageIndex = *_transitionPageIndex;
     _settings->dashboard.activePageId    = _settings->dashboard.pages[*_transitionPageIndex].id;
     _transitionPageIndex.reset();
-    _pageTransitionDirection   = 0;
-    _pageStagePendingDirection = 0;
-    _pageCurrentOffset         = 0;
+    _pageSwipe.CompletePromotion();
     // Widget slots now belong to the new page; a wheel sequence latched to a slot on the old page must not reach it.
     _wheel.ReleaseWidget();
     if (_dashboardHost)
@@ -3523,25 +3535,21 @@ void Application::BeginPageSettle(LONG targetOffset, bool commit) noexcept
         targetOffset = 0;
     }
 
-    _pageSettleActive = true;
     if (_accessibility)
         _accessibility->ClearViews();
-    _pageSettleCommit             = commit;
-    _pageSettleStart              = _pageCurrentOffset;
-    _pageSettleTarget             = targetOffset;
-    _pageSettleWaiting            = commit && _pageCurrentOffset == 0 && _transitionDashboardHost && ! _transitionDashboardHost->ConstructionReady();
-    _pageConstructionDeadlineTick = _pageSettleWaiting ? GetTickCount64() + ConstructionWorkQueue::WorkMilliseconds : 0;
-    _pagePanStarted               = false;
+    const LONG currentOffset    = _pageSwipe.CurrentOffset();
+    const bool waiting          = commit && currentOffset == 0 && _transitionDashboardHost && ! _transitionDashboardHost->ConstructionReady();
+    const uint64_t deadlineTick = waiting ? GetTickCount64() + ConstructionWorkQueue::WorkMilliseconds : 0;
     LARGE_INTEGER now{};
     if (! QueryPerformanceCounter(&now) || _qpcFrequency == 0)
     {
-        if (_pageSettleWaiting)
+        if (waiting)
         {
             CancelPageNavigation();
             return;
         }
         ApplyPageOffset(targetOffset, canvas.cx);
-        _pageSettleActive = false;
+        _pageSwipe.CompleteSettle();
         if (commit)
         {
             if (FAILED(PromoteTransitionPage()))
@@ -3557,20 +3565,14 @@ void Application::BeginPageSettle(LONG targetOffset, bool commit) noexcept
         }
         return;
     }
-    _pageSettleStartQpc    = static_cast<UINT64>(now.QuadPart);
-    const UINT durationMs  = PageSettleDurationMilliseconds(targetOffset - _pageCurrentOffset, _pageVelocityPxPerSec);
-    _pageSettleDurationQpc = static_cast<UINT64>(durationMs) * _qpcFrequency / 1000ULL;
-    if (_pageSettleDurationQpc == 0)
-    {
-        _pageSettleDurationQpc = _qpcFrequency / 10ULL;
-    }
+    _pageSwipe.BeginSettle(targetOffset, commit, waiting, deadlineTick, static_cast<UINT64>(now.QuadPart), _qpcFrequency);
     _frameInvalidated = true;
 }
 
 HRESULT Application::RequestScreenshot(
     std::wstring_view pngPath, std::wstring_view pageId, uint32_t delayMilliseconds, uint32_t widgetOrdinal, bool closeWhenDone) noexcept
 {
-    if (_screenshot.pending)
+    if (_screenshot.IsActive())
     {
         // A capture worker may still own the previous request and its HWND. Keep it alive until completion.
         return HRESULT_FROM_WIN32(ERROR_BUSY);
@@ -3589,7 +3591,7 @@ HRESULT Application::RequestScreenshot(
         }
     }
     _screenshot.delayMilliseconds = delayMilliseconds;
-    _screenshot.pending           = true;
+    _screenshot.phase             = ScreenshotPhase::PendingNavigation;
     // An autohide dock is held revealed for the capture (the pending request is a hold) so the PNG shows the bar.
     OnDockEvent(DockRevealEvent::Pin);
     return S_OK;
@@ -3597,15 +3599,15 @@ HRESULT Application::RequestScreenshot(
 
 bool Application::EndScreenshot(HRESULT result) noexcept
 {
-    _screenshot.result  = result;
-    _screenshot.pending = false;
+    _screenshot.result = result;
+    _screenshot.phase  = ScreenshotPhase::Idle;
     if (FAILED(result))
     {
         OutputDebugStringW(L"Screenshot capture failed.\n");
         (void)RedXeHostLog(
             PluginHost::Instance().Interface(), RedXeLogLevelWarning, nullptr, nullptr, "screenshot-failed", "The screenshot was not written.", result);
     }
-    // Clearing `pending` drops the capture's dock hold at the loop's next EvaluateDockHolds.
+    // Clearing active phase drops the capture's dock hold at the loop's next EvaluateDockHolds.
     return _screenshot.closeWhenDone;
 }
 
@@ -3617,7 +3619,7 @@ HRESULT Application::FinishScreenshot() noexcept
         _screenshotWorker.join();
         _screenshot.result = _screenshotWorkerResult;
     }
-    if (_screenshot.pending)
+    if (_screenshot.IsActive())
     {
         (void)EndScreenshot(_screenshot.result);
     }
@@ -3626,24 +3628,24 @@ HRESULT Application::FinishScreenshot() noexcept
 
 bool Application::TickScreenshot() noexcept
 {
-    if (! _screenshot.pending || ! _window)
+    if (! _screenshot.IsActive() || ! _window)
     {
         return false;
     }
-    if (_screenshot.complete)
+    if (_screenshot.phase == ScreenshotPhase::Completed)
     {
         return EndScreenshot(_screenshot.result);
     }
-    if (_screenshotWorker.joinable())
+    if (_screenshot.phase == ScreenshotPhase::Capturing || _screenshotWorker.joinable())
     {
         return false;
     }
     const ULONGLONG now = GetTickCount64();
-    if (! _screenshot.navigated)
+    if (_screenshot.phase == ScreenshotPhase::PendingNavigation)
     {
         // Jump only once the first page is live and no swipe or raise is settling; the wait starts after the jump
         // so the target page (and the services reacting to it) has the whole delay to settle.
-        if (! _rendererReady || _pageSettleActive || _raiseSettleActive || _dockSlideActive)
+        if (! _rendererReady || _pageSwipe.IsSettleTickActive() || _widgetRaise.IsSettling() || _dockSlideActive)
         {
             return false;
         }
@@ -3651,13 +3653,14 @@ bool Application::TickScreenshot() noexcept
         {
             (void)HandleHostAction("page.goto", _screenshot.pageIdUtf8);
         }
-        _screenshot.navigated = true;
-        _screenshot.dueTick   = now + _screenshot.delayMilliseconds;
+        _screenshot.phase   = ScreenshotPhase::WaitingDelay;
+        _screenshot.dueTick = now + _screenshot.delayMilliseconds;
         // A timer wakes the idle frame loop when the delay elapses; its message needs no handler.
         (void)SetTimer(_window.get(), kScreenshotTimerId, std::max<UINT>(_screenshot.delayMilliseconds, 1U), nullptr);
         return false;
     }
-    if (now < _screenshot.dueTick || _pageSettleActive || _raiseSettleActive || _dockSlideActive)
+    if (_screenshot.phase != ScreenshotPhase::WaitingDelay || now < _screenshot.dueTick || _pageSwipe.IsSettleTickActive() || _widgetRaise.IsSettling() ||
+        _dockSlideActive)
     {
         return false;
     }
@@ -3681,6 +3684,7 @@ bool Application::TickScreenshot() noexcept
         const HWND window       = _window.get();
         const std::wstring path = _screenshot.path;
         const bool cropping     = cropPointer != nullptr;
+        _screenshot.phase       = ScreenshotPhase::Capturing;
         _screenshotWorker       = std::jthread([this, window, path, crop, cropping]() noexcept
         {
             const HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -3703,7 +3707,7 @@ bool Application::TickScreenshot() noexcept
 
 void Application::TickPageSettle() noexcept
 {
-    if (! _pageSettleActive || ! _window)
+    if (! _pageSwipe.IsSettleTickActive() || ! _window)
     {
         return;
     }
@@ -3714,9 +3718,9 @@ void Application::TickPageSettle() noexcept
         return;
     }
 
-    if (_pageSettleWaiting)
+    if (_pageSwipe.IsWaitingForConstruction())
     {
-        if (GetTickCount64() >= _pageConstructionDeadlineTick)
+        if (GetTickCount64() >= _pageSwipe.ConstructionDeadlineTick())
         {
             (void)RedXeHostLog(PluginHost::Instance().Interface(),
                                RedXeLogLevelWarning,
@@ -3730,30 +3734,24 @@ void Application::TickPageSettle() noexcept
         }
         if (! _transitionDashboardHost || ! _transitionDashboardHost->ConstructionReady())
             return;
-        _pageSettleWaiting            = false;
-        _pageConstructionDeadlineTick = 0;
         LARGE_INTEGER start{};
-        if (QueryPerformanceCounter(&start))
-            _pageSettleStartQpc = static_cast<uint64_t>(start.QuadPart);
+        const UINT64 startQpc = QueryPerformanceCounter(&start) ? static_cast<UINT64>(start.QuadPart) : _pageSwipe.SettleStartQpc();
+        _pageSwipe.PromoteConstructionReady(startQpc);
         _frameInvalidated = true;
     }
 
     float t = 1.0f;
     LARGE_INTEGER now{};
-    if (_pageSettleDurationQpc != 0 && QueryPerformanceCounter(&now))
-    {
-        const UINT64 elapsed = static_cast<UINT64>(now.QuadPart) - _pageSettleStartQpc;
-        t                    = elapsed >= _pageSettleDurationQpc ? 1.0f : static_cast<float>(elapsed) / static_cast<float>(_pageSettleDurationQpc);
-    }
-    const LONG offset = InterpolatePageOffset(_pageSettleStart, _pageSettleTarget, t);
+    const LONG offset = QueryPerformanceCounter(&now) ? _pageSwipe.InterpolateSettleOffset(static_cast<UINT64>(now.QuadPart), t) : _pageSwipe.SettleTarget();
     ApplyPageOffset(offset, canvas.cx);
     if (t < 1.0f)
     {
         return;
     }
 
-    _pageSettleActive = false;
-    if (_pageSettleCommit)
+    const bool commit = _pageSwipe.SettleCommit();
+    _pageSwipe.CompleteSettle();
+    if (commit)
     {
         if (FAILED(PromoteTransitionPage()))
         {
@@ -3778,10 +3776,10 @@ PageEdgeState Application::CurrentPageEdgeState() const noexcept
     state.displayPoweredOn        = _displayPoweredOn;
     state.rendererSuspended       = _renderer.IsSuspended();
     state.rendererOccluded        = _windowCloaked;
-    state.widgetRaised            = _raisedActive;
-    state.pointerNavigationActive = _pagePointerActive || _pagePanStarted;
-    state.settleActive            = _pageSettleActive;
-    state.transitionStaged        = _pageTransitionDirection != 0 || _pageStagePendingDirection != 0;
+    state.widgetRaised            = _widgetRaise.IsOverlayActive();
+    state.pointerNavigationActive = _pageSwipe.IsPointerActive();
+    state.settleActive            = _pageSwipe.IsSettleTickActive();
+    state.transitionStaged        = _pageSwipe.HasStagedTransition();
     state.wrapPages               = _settings->dashboard.wrapPages;
     state.pageCount               = _settings->dashboard.pageCount;
     state.atFirstPage             = _settings->dashboard.activePageIndex == 0;
@@ -3803,14 +3801,14 @@ void Application::DestroyPageEdgeAffordances() noexcept
 void Application::PushHostChrome() noexcept
 {
     HostChromeState state{};
-    state.raised = _raisedActive;
-    if (_raisedActive)
+    state.raised = _widgetRaise.IsOverlayActive();
+    if (_widgetRaise.IsOverlayActive())
     {
-        state.content      = _raisedLayout.content;
-        state.close        = _raisedLayout.close;
-        state.shadow       = _raisedLayout.shadow;
-        state.dimAlpha     = _raiseDimAlpha;
-        state.closeHovered = _raiseCloseHovered;
+        state.content      = _widgetRaise.Layout().content;
+        state.close        = _widgetRaise.Layout().close;
+        state.shadow       = _widgetRaise.Layout().shadow;
+        state.dimAlpha     = _widgetRaise.DimAlpha();
+        state.closeHovered = _widgetRaise.CloseHovered();
     }
     for (size_t index = 0; index < _pageEdgeBands.size(); ++index)
     {
@@ -4006,7 +4004,7 @@ HRESULT Application::NavigateToAdjacentPage(int direction) noexcept
 {
     // A page change on a collapsed or sliding dock (a page.* action, a wheel detent) is seen on the full, settled bar.
     RevealDockForChange();
-    if (! _window || ! _rendererReady || _raisedActive || _pageSettleActive || _pagePointerActive)
+    if (! _window || ! _rendererReady || _widgetRaise.IsOverlayActive() || _pageSwipe.IsInProgress())
     {
         return E_UNEXPECTED;
     }
@@ -4028,7 +4026,7 @@ HRESULT Application::NavigateToAdjacentPage(int direction) noexcept
     ApplyPageOffset(0, canvas.cx);
     // A click has no follow-finger phase, so the settle runs from rest. Zero velocity puts
     // PageSettleDurationMilliseconds at its clamped upper bound, giving one ease-out slide.
-    _pageVelocityPxPerSec = 0.0f;
+    _pageSwipe.SetVelocityPxPerSec(0.0f);
     // A navigation click must never count as half of a double-activate raise gesture.
     _activateTick        = 0;
     _activateWidgetIndex = SIZE_MAX;
@@ -4040,7 +4038,7 @@ HRESULT Application::NavigateToAdjacentPage(int direction) noexcept
 HRESULT Application::NavigateToPage(uint32_t pageIndex) noexcept
 {
     RevealDockForChange();
-    if (! _window || ! _rendererReady || ! _settings || _raisedActive || _pageSettleActive || _pagePointerActive)
+    if (! _window || ! _rendererReady || ! _settings || _widgetRaise.IsOverlayActive() || _pageSwipe.IsInProgress())
     {
         return E_UNEXPECTED;
     }
@@ -4064,9 +4062,9 @@ HRESULT Application::NavigateToPage(uint32_t pageIndex) noexcept
         return staged;
     }
     ApplyPageOffset(0, canvas.cx);
-    _pageVelocityPxPerSec = 0.0f;
-    _activateTick         = 0;
-    _activateWidgetIndex  = SIZE_MAX;
+    _pageSwipe.SetVelocityPxPerSec(0.0f);
+    _activateTick        = 0;
+    _activateWidgetIndex = SIZE_MAX;
     BeginPageSettle(PageEdgeSettleTarget(direction, canvas.cx), true);
     RefreshPageEdgeAffordances();
     return S_OK;
@@ -4127,12 +4125,12 @@ HRESULT Application::HandleHostAction(std::string_view action, std::string_view 
     {
         return E_NOT_VALID_STATE;
     }
-    const bool busy              = _pageSettleActive || _pagePointerActive || OverlayMotionInProgress();
+    const bool busy              = _pageSwipe.BlocksActions() || OverlayMotionInProgress();
     const std::string_view space = HostActionCatalog::NamespaceOf(action);
     const std::string_view verb  = space.empty() ? action : action.substr(space.size() + 1);
     if (space == "page")
     {
-        if (busy || _raisedActive)
+        if (busy || _widgetRaise.IsOverlayActive())
         {
             return HRESULT_FROM_WIN32(ERROR_BUSY);
         }
@@ -4163,7 +4161,7 @@ HRESULT Application::HandleHostAction(std::string_view action, std::string_view 
     {
         if (verb == "dismiss")
         {
-            if (_raisedActive && ! busy)
+            if (_widgetRaise.CanDismiss(true) && ! _pageSwipe.IsInProgress())
             {
                 DismissWidgetRaise(true);
             }
@@ -4181,9 +4179,9 @@ HRESULT Application::HandleHostAction(std::string_view action, std::string_view 
         if (verb == "next" || verb == "previous")
         {
             size_t ordinal = verb == "next" ? 0 : widgetCount - 1;
-            if (_raisedActive && _raisedWidgetIndex != SIZE_MAX)
+            if (_widgetRaise.IsOverlayActive() && _widgetRaise.WidgetIndex() != SIZE_MAX)
             {
-                ordinal = verb == "next" ? (_raisedWidgetIndex + 1) % widgetCount : (_raisedWidgetIndex + widgetCount - 1) % widgetCount;
+                ordinal = verb == "next" ? (_widgetRaise.WidgetIndex() + 1) % widgetCount : (_widgetRaise.WidgetIndex() + widgetCount - 1) % widgetCount;
                 // A cut, not a cross-fade: the raised widget is dismissed at once so the next one can rise.
                 DismissWidgetRaise(false);
             }
@@ -4211,9 +4209,9 @@ HRESULT Application::HandleHostAction(std::string_view action, std::string_view 
         {
             return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
         }
-        if (_raisedActive)
+        if (_widgetRaise.IsOverlayActive())
         {
-            if (verb == "toggle" && _raisedWidgetIndex == ordinal)
+            if (verb == "toggle" && _widgetRaise.WidgetIndex() == ordinal)
             {
                 DismissWidgetRaise(true);
                 return S_OK;
@@ -4341,16 +4339,16 @@ void Application::PublishHostState() noexcept
     state.pageName    = pageName.data();
     state.widgetCount = _dashboardHost ? static_cast<uint32_t>(_dashboardHost->WidgetCount()) : 0;
     state.flags       = RedXeHostStateNone;
-    if (_raisedActive)
+    if (_widgetRaise.IsRaisedForInputAndState())
     {
         state.flags |= RedXeHostStateRaised;
-        state.raisedWidgetOrdinal = static_cast<uint32_t>(_raisedWidgetIndex);
+        state.raisedWidgetOrdinal = static_cast<uint32_t>(_widgetRaise.WidgetIndex());
     }
     if (_windowVisible && _displayPoweredOn)
     {
         state.flags |= RedXeHostStateVisible;
     }
-    if (_pageSettleActive || _pagePointerActive || OverlayMotionInProgress())
+    if (_pageSwipe.BlocksActions() || OverlayMotionInProgress())
     {
         state.flags |= RedXeHostStateBusy;
     }
@@ -4364,19 +4362,7 @@ void Application::CancelPageNavigation() noexcept
     {
         ReleasePagePointerCaptures(_window.get());
     }
-    _pagePointerCaptured       = false;
-    _pagePointerActive         = false;
-    _pagePanStarted            = false;
-    _pageGestureIgnored        = false;
-    _pageSettleActive          = false;
-    _pageSettleCommit          = false;
-    _pageTouchCount            = 0;
-    _pageTouches               = {};
-    _pageCentroidX             = 0;
-    _pagePointerQpc            = 0;
-    _pageVelocityPxPerSec      = 0.0f;
-    _pageCurrentOffset         = 0;
-    _pageStagePendingDirection = 0;
+    _pageSwipe.Reset();
     ClearTransitionPage();
     if (_dashboardHost)
     {
@@ -4396,102 +4382,15 @@ void Application::ReleasePagePointerCaptures(HWND window) noexcept
     {
         return;
     }
-    for (uint32_t index = 0; index < _pageTouchCount; ++index)
+    auto& touches = _pageSwipe.Touches();
+    for (uint32_t index = 0; index < _pageSwipe.TouchCount(); ++index)
     {
-        if (_pageTouches[index].captured && _pageTouches[index].id != 0)
+        if (touches[index].captured && touches[index].id != 0)
         {
-            HostReleasePointerCapture(window, _pageTouches[index].id);
-            _pageTouches[index].captured = false;
+            HostReleasePointerCapture(window, touches[index].id);
+            touches[index].captured = false;
         }
     }
-}
-
-void Application::AdoptPageTouches(const UINT32* ids, const POINT* positions, uint32_t count, bool grabbingSettle) noexcept
-{
-    count = std::min(count, kPageSwipeMaxTouches);
-    std::array<PageSwipeTouch, kPageSwipeMaxTouches> next{};
-    for (uint32_t index = 0; index < count; ++index)
-    {
-        next[index].id = ids[index];
-        next[index].x  = positions[index].x;
-        next[index].y  = positions[index].y;
-        bool found     = false;
-        for (uint32_t existing = 0; existing < _pageTouchCount; ++existing)
-        {
-            if (_pageTouches[existing].id == ids[index])
-            {
-                next[index].startX   = _pageTouches[existing].startX;
-                next[index].startY   = _pageTouches[existing].startY;
-                next[index].captured = _pageTouches[existing].captured;
-                found                = true;
-                break;
-            }
-        }
-        if (! found)
-        {
-            next[index].startX = grabbingSettle ? positions[index].x - _pageCurrentOffset : positions[index].x;
-            next[index].startY = positions[index].y;
-        }
-    }
-    _pageTouches         = next;
-    _pageTouchCount      = count;
-    _pagePointerActive   = count > 0;
-    const POINT centroid = [&]() noexcept -> POINT
-    {
-        if (count == 0)
-        {
-            return {};
-        }
-        LONG x = 0;
-        LONG y = 0;
-        for (uint32_t index = 0; index < count; ++index)
-        {
-            x += positions[index].x;
-            y += positions[index].y;
-        }
-        return {x / static_cast<LONG>(count), y / static_cast<LONG>(count)};
-    }();
-    _pageCentroidX = centroid.x;
-}
-
-LONG Application::PageTouchDeltaX() const noexcept
-{
-    if (_pageTouchCount == 0)
-    {
-        return 0;
-    }
-    LONG total = 0;
-    for (uint32_t index = 0; index < _pageTouchCount; ++index)
-    {
-        total += _pageTouches[index].x - _pageTouches[index].startX;
-    }
-    return total / static_cast<LONG>(_pageTouchCount);
-}
-
-LONG Application::PageTouchDeltaY() const noexcept
-{
-    if (_pageTouchCount == 0)
-    {
-        return 0;
-    }
-    LONG total = 0;
-    for (uint32_t index = 0; index < _pageTouchCount; ++index)
-    {
-        total += _pageTouches[index].y - _pageTouches[index].startY;
-    }
-    return total / static_cast<LONG>(_pageTouchCount);
-}
-
-bool Application::PageTouchesContain(UINT32 pointerId) const noexcept
-{
-    for (uint32_t index = 0; index < _pageTouchCount; ++index)
-    {
-        if (_pageTouches[index].id == pointerId)
-        {
-            return true;
-        }
-    }
-    return false;
 }
 
 bool Application::TryPointerClientPosition(HWND window, UINT32 pointerId, POINT& position, UINT64& qpc, LPARAM lParam) const noexcept
@@ -4539,11 +4438,11 @@ void Application::OnPointerDown(HWND window, WPARAM wParam, LPARAM lParam) noexc
     std::array<TouchContact, 10> contacts{};
     const uint32_t touchCount = isTouch ? CollectInContactTouches(window, pointerId, contacts) : 0;
 
-    if (! _raisedActive && PageSwipeAcceptsFingerCount(touchCount))
+    if (! _widgetRaise.IsOverlayActive() && PageSwipeAcceptsFingerCount(touchCount))
     {
-        std::array<UINT32, kPageSwipeMaxTouches> ids{};
-        std::array<POINT, kPageSwipeMaxTouches> points{};
-        const uint32_t use = std::min(touchCount, kPageSwipeMaxTouches);
+        std::array<UINT32, PageSwipeController::kMaximumTouches> ids{};
+        std::array<POINT, PageSwipeController::kMaximumTouches> points{};
+        const uint32_t use = std::min(touchCount, PageSwipeController::kMaximumTouches);
         for (uint32_t index = 0; index < use; ++index)
         {
             ids[index]    = contacts[index].id;
@@ -4551,36 +4450,17 @@ void Application::OnPointerDown(HWND window, WPARAM wParam, LPARAM lParam) noexc
         }
         // A full-quality discrete neighbour has not been exposed while waiting. Retire it before a live touch
         // gesture instead of allowing an unprepared tile to enter the follow-finger canvas.
-        if (_pageSettleWaiting)
+        if (_pageSwipe.IsWaitingForConstruction())
             CancelPageNavigation();
-        const bool grabbingSettle = _pageSettleActive || _pageCurrentOffset != 0;
-        if (_pageSettleActive)
-        {
-            _pageSettleActive   = false;
-            _pagePanStarted     = _pageCurrentOffset != 0;
-            _pageGestureIgnored = false;
-        }
-        else if (! _pagePointerActive)
-        {
-            _pagePanStarted     = false;
-            _pageGestureIgnored = false;
-            if (! grabbingSettle)
-            {
-                _pageCurrentOffset = 0;
-            }
-        }
-        AdoptPageTouches(ids.data(), points.data(), use, grabbingSettle);
-        _pagePointerQpc       = contacts[0].qpc;
-        _pageVelocityPxPerSec = 0.0f;
-        _pagePointerCaptured  = false;
-        _frameInvalidated     = true;
+        _pageSwipe.BeginOrUpdatePointerGesture(ids.data(), points.data(), use, contacts[0].qpc);
+        _frameInvalidated = true;
         return;
     }
-    if (_pagePointerActive)
+    if (_pageSwipe.IsPointerActive())
     {
         return;
     }
-    if (_interactiveOwnsPointer)
+    if (_interactivePointer.IsCaptured())
     {
         return;
     }
@@ -4594,34 +4474,26 @@ void Application::OnPointerDown(HWND window, WPARAM wParam, LPARAM lParam) noexc
 void Application::OnPointerUpdate(HWND window, WPARAM wParam, LPARAM lParam) noexcept
 {
     const UINT32 pointerId = GET_POINTERID_WPARAM(wParam);
-    if (_pagePointerActive)
+    if (_pageSwipe.IsPointerActive())
     {
-        if (_pageGestureIgnored || ! PageTouchesContain(pointerId))
+        if (! _pageSwipe.ContainsTouch(pointerId))
         {
-            if (_interactiveOwnsPointer && ! _pagePanStarted && pointerId == _interactivePointerId)
+            if (_interactivePointer.IsCaptured() && ! _pageSwipe.IsPanning() && pointerId == _interactivePointer.pointerId)
             {
                 POINT position{};
                 UINT64 qpc = 0;
                 if (! TryPointerClientPosition(window, pointerId, position, qpc, lParam))
                     CancelInteractivePointer();
                 else
-                    (void)ForwardInteractivePointer(position, pointerId, _interactivePointerKind, RedXePointerPhaseMove, nullptr);
+                    (void)ForwardInteractivePointer(position, pointerId, _interactivePointer.kind, RedXePointerPhaseMove, nullptr);
             }
             return;
         }
         std::array<TouchContact, 10> contacts{};
         const uint32_t touchCount = CollectInContactTouches(window, pointerId, contacts);
-        for (uint32_t index = 0; index < _pageTouchCount; ++index)
+        for (uint32_t contact = 0; contact < touchCount; ++contact)
         {
-            for (uint32_t contact = 0; contact < touchCount; ++contact)
-            {
-                if (contacts[contact].id == _pageTouches[index].id)
-                {
-                    _pageTouches[index].x = contacts[contact].client.x;
-                    _pageTouches[index].y = contacts[contact].client.y;
-                    break;
-                }
-            }
+            _pageSwipe.UpdateTouchPosition(contacts[contact].id, contacts[contact].client);
         }
         POINT position{};
         UINT64 qpc = 0;
@@ -4637,72 +4509,53 @@ void Application::OnPointerUpdate(HWND window, WPARAM wParam, LPARAM lParam) noe
             return;
         }
 
-        const LONG deltaX    = PageTouchDeltaX();
-        const LONG deltaY    = PageTouchDeltaY();
+        const LONG deltaX    = _pageSwipe.TouchDeltaX();
+        const LONG deltaY    = _pageSwipe.TouchDeltaY();
         const UINT dpi       = GetDpiForWindow(window);
         const LONG threshold = PageSwipeThresholdPixels(dpi);
-        if (! _pagePanStarted)
+        if (! _pageSwipe.IsPanning())
         {
             if (PageSwipeRejectsAsVertical(deltaX, deltaY, threshold))
             {
-                _pageGestureIgnored = true;
                 ReleasePagePointerCaptures(window);
-                _pagePointerActive = false;
-                _pageTouchCount    = 0;
+                _pageSwipe.RejectVertical();
                 ResumePageSettleIfNeeded();
-                if (_interactivePointerWidget != SIZE_MAX && pointerId == _interactivePointerId)
+                if (_interactivePointer.HasWidget() && pointerId == _interactivePointer.pointerId)
                 {
-                    (void)ForwardInteractivePointer(position, pointerId, _interactivePointerKind, RedXePointerPhaseMove, nullptr);
+                    (void)ForwardInteractivePointer(position, pointerId, _interactivePointer.kind, RedXePointerPhaseMove, nullptr);
                 }
                 return;
             }
             if (! PageSwipeLocksHorizontal(deltaX, deltaY, threshold))
             {
-                if (_interactivePointerWidget != SIZE_MAX && pointerId == _interactivePointerId)
+                if (_interactivePointer.HasWidget() && pointerId == _interactivePointer.pointerId)
                 {
-                    (void)ForwardInteractivePointer(position, pointerId, _interactivePointerKind, RedXePointerPhaseMove, nullptr);
+                    (void)ForwardInteractivePointer(position, pointerId, _interactivePointer.kind, RedXePointerPhaseMove, nullptr);
                 }
                 return;
             }
             CancelInteractivePointer();
-            _pagePanStarted = true;
             if (_accessibility)
                 _accessibility->ClearViews();
-            _pageSettleActive = false;
-            bool capturedAny  = false;
-            for (uint32_t index = 0; index < _pageTouchCount; ++index)
+            bool capturedAny = false;
+            auto& touches    = _pageSwipe.Touches();
+            for (uint32_t index = 0; index < _pageSwipe.TouchCount(); ++index)
             {
-                if (HostSetPointerCapture(window, _pageTouches[index].id))
+                if (HostSetPointerCapture(window, touches[index].id))
                 {
-                    _pageTouches[index].captured = true;
-                    capturedAny                  = true;
+                    touches[index].captured = true;
+                    capturedAny             = true;
                 }
                 POINTER_INFO target{};
-                if (GetPointerInfo(_pageTouches[index].id, &target) && target.hwndTarget && target.hwndTarget != window)
+                if (GetPointerInfo(touches[index].id, &target) && target.hwndTarget && target.hwndTarget != window)
                 {
                     SendMessageW(target.hwndTarget, WM_CANCELMODE, 0, 0);
                 }
             }
-            _pagePointerCaptured = capturedAny;
+            _pageSwipe.LockPan(capturedAny);
         }
 
-        LONG centroidX = 0;
-        for (uint32_t index = 0; index < _pageTouchCount; ++index)
-        {
-            centroidX += _pageTouches[index].x;
-        }
-        centroidX /= static_cast<LONG>(_pageTouchCount);
-        if (_pagePointerQpc != 0 && qpc > _pagePointerQpc && _qpcFrequency != 0)
-        {
-            const double dt = static_cast<double>(qpc - _pagePointerQpc) / static_cast<double>(_qpcFrequency);
-            if (dt > 0.0005 && dt < 0.08)
-            {
-                const float instant   = static_cast<float>(static_cast<double>(centroidX - _pageCentroidX) / dt);
-                _pageVelocityPxPerSec = _pageVelocityPxPerSec * 0.55f + instant * 0.45f;
-            }
-        }
-        _pageCentroidX  = centroidX;
-        _pagePointerQpc = qpc;
+        _pageSwipe.UpdateVelocityFromCentroid(qpc, _qpcFrequency);
 
         const bool atFirst   = _settings && _settings->dashboard.activePageIndex == 0;
         const bool atLast    = _settings && _settings->dashboard.activePageIndex + 1U >= _settings->dashboard.pageCount;
@@ -4710,30 +4563,30 @@ void Application::OnPointerUpdate(HWND window, WPARAM wParam, LPARAM lParam) noe
         const bool blocked   = PageSwipeBlocksDirection(deltaX, wrapPages, atFirst, atLast);
         const LONG offset    = ApplyPageEdgeResistance(deltaX, canvas.cx, blocked);
         const int direction  = blocked ? 0 : PageSwipeDirection(offset);
-        if (direction != 0 && direction != _pageTransitionDirection && direction != _pageStagePendingDirection)
+        if (direction != 0 && direction != _pageSwipe.TransitionDirection() && direction != _pageSwipe.StagePendingDirection())
         {
-            if (_pageTransitionDirection != 0)
+            if (_pageSwipe.TransitionDirection() != 0)
             {
                 ClearTransitionPage();
             }
-            _pageStagePendingDirection = direction;
+            _pageSwipe.SetStagePendingDirection(direction);
         }
         ApplyPageOffset(offset, canvas.cx);
         return;
     }
-    if (_interactiveOwnsPointer)
+    if (_interactivePointer.IsCaptured())
     {
-        if (pointerId != _interactivePointerId)
+        if (pointerId != _interactivePointer.pointerId)
             return;
         POINT position{};
         UINT64 qpc = 0;
         if (! TryPointerClientPosition(window, pointerId, position, qpc, lParam))
             CancelInteractivePointer();
         else
-            (void)ForwardInteractivePointer(position, pointerId, _interactivePointerKind, RedXePointerPhaseMove, nullptr);
+            (void)ForwardInteractivePointer(position, pointerId, _interactivePointer.kind, RedXePointerPhaseMove, nullptr);
         return;
     }
-    if (_raisedActive)
+    if (_widgetRaise.IsRaisedForInputAndState())
     {
         POINT position{};
         UINT64 qpc = 0;
@@ -4748,7 +4601,7 @@ void Application::OnPointerUpdate(HWND window, WPARAM wParam, LPARAM lParam) noe
     UINT64 qpc = 0;
     if (TryPointerClientPosition(window, pointerId, position, qpc, lParam))
     {
-        const uint32_t kind = _interactivePointerWidget != SIZE_MAX ? _interactivePointerKind : PointerKindFromId(pointerId);
+        const uint32_t kind = _interactivePointer.HasWidget() ? _interactivePointer.kind : PointerKindFromId(pointerId);
         (void)ForwardInteractivePointer(position, pointerId, kind, RedXePointerPhaseMove, nullptr);
     }
 }
@@ -4759,22 +4612,23 @@ void Application::OnPointerUp(HWND window, WPARAM wParam, LPARAM lParam) noexcep
     UINT64 qpc                    = 0;
     const UINT32 pointerId        = GET_POINTERID_WPARAM(wParam);
     const bool havePosition       = TryPointerClientPosition(window, pointerId, position, qpc, lParam);
-    const bool liftingInteractive = _interactivePointerWidget != SIZE_MAX && pointerId == _interactivePointerId;
-    if (_pagePointerActive && PageTouchesContain(pointerId))
+    const bool liftingInteractive = _interactivePointer.HasWidget() && pointerId == _interactivePointer.pointerId;
+    if (_pageSwipe.IsPointerActive() && _pageSwipe.ContainsTouch(pointerId))
     {
         std::array<TouchContact, 10> contacts{};
         uint32_t remaining = CollectInContactTouches(window, pointerId, contacts);
         if (! PageSwipeAcceptsFingerCount(remaining))
         {
-            remaining = 0;
-            for (uint32_t index = 0; index < _pageTouchCount && remaining < contacts.size(); ++index)
+            remaining           = 0;
+            const auto& touches = _pageSwipe.Touches();
+            for (uint32_t index = 0; index < _pageSwipe.TouchCount() && remaining < contacts.size(); ++index)
             {
-                if (_pageTouches[index].id == pointerId)
+                if (touches[index].id == pointerId)
                 {
                     continue;
                 }
                 POINTER_INFO information{};
-                if (! GetPointerInfo(_pageTouches[index].id, &information) || information.pointerType != PT_TOUCH ||
+                if (! GetPointerInfo(touches[index].id, &information) || information.pointerType != PT_TOUCH ||
                     (information.pointerFlags & POINTER_FLAG_INCONTACT) == 0)
                 {
                     continue;
@@ -4784,36 +4638,31 @@ void Application::OnPointerUp(HWND window, WPARAM wParam, LPARAM lParam) noexcep
                 {
                     continue;
                 }
-                contacts[remaining++] = TouchContact{_pageTouches[index].id, tracked, information.PerformanceCount};
+                contacts[remaining++] = TouchContact{touches[index].id, tracked, information.PerformanceCount};
             }
         }
         if (PageSwipeAcceptsFingerCount(remaining))
         {
-            std::array<UINT32, kPageSwipeMaxTouches> ids{};
-            std::array<POINT, kPageSwipeMaxTouches> points{};
-            const uint32_t use = std::min(remaining, kPageSwipeMaxTouches);
+            std::array<UINT32, PageSwipeController::kMaximumTouches> ids{};
+            std::array<POINT, PageSwipeController::kMaximumTouches> points{};
+            const uint32_t use = std::min(remaining, PageSwipeController::kMaximumTouches);
             for (uint32_t index = 0; index < use; ++index)
             {
                 ids[index]    = contacts[index].id;
                 points[index] = contacts[index].client;
             }
-            AdoptPageTouches(ids.data(), points.data(), use, false);
-            if (liftingInteractive && ! _pagePanStarted)
+            _pageSwipe.UpdateRemainingTouches(ids.data(), points.data(), use);
+            if (liftingInteractive && ! _pageSwipe.IsPanning())
             {
                 CompleteInteractivePointerUp(window, position, havePosition);
             }
             return;
         }
         ReleasePagePointerCaptures(window);
-        _pagePointerCaptured  = false;
-        _pagePointerActive    = false;
-        const bool panStarted = _pagePanStarted;
-        _pagePanStarted       = false;
-        _pageTouchCount       = 0;
+        const bool panStarted = _pageSwipe.ReleasePointerOnUp();
         if (! panStarted)
         {
-            _pageGestureIgnored = false;
-            if (_pageCurrentOffset != 0 || _pageTransitionDirection != 0)
+            if (_pageSwipe.CurrentOffset() != 0 || _pageSwipe.TransitionDirection() != 0)
             {
                 ResumePageSettleIfNeeded();
             }
@@ -4835,22 +4684,23 @@ void Application::OnPointerUp(HWND window, WPARAM wParam, LPARAM lParam) noexcep
         const bool atFirst = _settings->dashboard.activePageIndex == 0;
         const bool atLast  = _settings->dashboard.activePageIndex + 1U >= _settings->dashboard.pageCount;
         const UINT dpi     = GetDpiForWindow(window);
-        const bool commit = ShouldCommitPageSwipe(_pageCurrentOffset, canvas.cx, _pageVelocityPxPerSec, dpi, _settings->dashboard.wrapPages, atFirst, atLast) &&
-                            _transitionDashboardHost;
-        const LONG target = commit ? -_pageTransitionDirection * canvas.cx : 0;
+        const bool commit =
+            ShouldCommitPageSwipe(_pageSwipe.CurrentOffset(), canvas.cx, _pageSwipe.VelocityPxPerSec(), dpi, _settings->dashboard.wrapPages, atFirst, atLast) &&
+            _transitionDashboardHost;
+        const LONG target = commit ? -_pageSwipe.TransitionDirection() * canvas.cx : 0;
         BeginPageSettle(target, commit);
         return;
     }
-    if (_interactiveOwnsPointer)
+    if (_interactivePointer.IsCaptured())
     {
-        if (pointerId != _interactivePointerId)
+        if (pointerId != _interactivePointer.pointerId)
             return;
         CompleteInteractivePointerUp(window, position, havePosition);
         return;
     }
-    if (_raisedActive)
+    if (_widgetRaise.IsRaisedForInputAndState())
     {
-        if (havePosition && PointInRectInclusive(_raisedLayout.close, position))
+        if (havePosition && PointInRectInclusive(_widgetRaise.Layout().close, position))
         {
             // Touch or pen tap on the host-drawn close control.
             DismissWidgetRaise(true);
@@ -4875,7 +4725,7 @@ void Application::OnPointerUp(HWND window, WPARAM wParam, LPARAM lParam) noexcep
     bool consumed = false;
     if (havePosition)
     {
-        const uint32_t kind = _interactivePointerWidget != SIZE_MAX ? _interactivePointerKind : PointerKindFromId(pointerId);
+        const uint32_t kind = _interactivePointer.HasWidget() ? _interactivePointer.kind : PointerKindFromId(pointerId);
         (void)ForwardInteractivePointer(position, pointerId, kind, RedXePointerPhaseUp, &consumed);
     }
     if (consumed)
@@ -4891,7 +4741,7 @@ void Application::OnPointerUp(HWND window, WPARAM wParam, LPARAM lParam) noexcep
 
 void Application::OnMouseButtonDown(HWND window, POINT position) noexcept
 {
-    if (_pagePointerActive || _pagePanStarted || IsPointerSynthesizedMouseMessage())
+    if (_pageSwipe.IsInProgress() || IsPointerSynthesizedMouseMessage())
     {
         return;
     }
@@ -4905,17 +4755,17 @@ void Application::OnMouseButtonDown(HWND window, POINT position) noexcept
 
 void Application::OnMouseButtonUp(HWND window, POINT position) noexcept
 {
-    if (_pagePointerActive || _pagePanStarted || IsPointerSynthesizedMouseMessage())
+    if (_pageSwipe.IsInProgress() || IsPointerSynthesizedMouseMessage())
     {
         return;
     }
-    if (_raisedActive && ! _interactiveOwnsPointer && PointInRectInclusive(_raisedLayout.close, position))
+    if (_widgetRaise.IsRaisedForInputAndState() && ! _interactivePointer.IsCaptured() && PointInRectInclusive(_widgetRaise.Layout().close, position))
     {
         // The close control is host chrome in the swap chain; the top-level window owns its click.
         DismissWidgetRaise(true);
         return;
     }
-    if (! _interactiveOwnsPointer && TryNavigateFromPageEdge(window, position))
+    if (! _interactivePointer.IsCaptured() && TryNavigateFromPageEdge(window, position))
     {
         CancelInteractivePointer();
         return;
@@ -4927,7 +4777,7 @@ void Application::OnMouseButtonUp(HWND window, POINT position) noexcept
         ClearDoubleActivateCandidate();
         return;
     }
-    if (_raisedActive)
+    if (_widgetRaise.IsRaisedForInputAndState())
     {
         OnRaisedContentActivateAttempt(window, position, GetTickCount64());
         return;
@@ -4937,7 +4787,7 @@ void Application::OnMouseButtonUp(HWND window, POINT position) noexcept
 
 bool Application::PointInPageEdgeBand(HWND window, POINT position) const noexcept
 {
-    if (! _window || window != _window.get() || _raisedActive)
+    if (! _window || window != _window.get() || _widgetRaise.IsOverlayActive())
     {
         return false;
     }
@@ -4980,9 +4830,9 @@ HRESULT Application::ForwardInteractivePointer(
             return S_FALSE;
         }
         RECT bounds{};
-        const bool raised = _raisedActive && index == _raisedWidgetIndex;
+        const bool raised = _widgetRaise.IsOverlayActive() && index == _widgetRaise.WidgetIndex();
         if (raised)
-            bounds = _raisedLayout.content;
+            bounds = _widgetRaise.Layout().content;
         else if (_window)
         {
             const SIZE canvas = DashboardCanvasSize();
@@ -5005,25 +4855,26 @@ HRESULT Application::ForwardInteractivePointer(
 
     const auto releaseCapture = [&]() noexcept
     {
-        if (! _interactiveOwnsPointer)
+        if (! _interactivePointer.IsCaptured())
             return;
-        _interactiveOwnsPointer = false;
-        if (_interactivePointerKind == RedXePointerKindMouse)
+        const uint32_t captureKind = _interactivePointer.kind;
+        const uint32_t captureId   = _interactivePointer.pointerId;
+        _interactivePointer.ClearCapture();
+        if (captureKind == RedXePointerKindMouse)
         {
             if (_window && GetCapture() == _window.get())
                 (void)ReleaseCapture();
         }
         else if (_window)
-            HostReleasePointerCapture(_window.get(), _interactivePointerId);
+            HostReleasePointerCapture(_window.get(), captureId);
     };
 
     if (phase == RedXePointerPhaseCancel)
     {
-        const size_t index          = _interactivePointerWidget;
-        const bool wasConsumed      = _interactivePointerConsumed;
-        _interactivePointerWidget   = SIZE_MAX;
-        _interactivePointerConsumed = false;
+        const size_t index     = _interactivePointer.widgetIndex;
+        const bool wasConsumed = _interactivePointer.consumed;
         releaseCapture();
+        _interactivePointer.Reset();
         if (index == SIZE_MAX)
         {
             return S_FALSE;
@@ -5037,14 +4888,14 @@ HRESULT Application::ForwardInteractivePointer(
     }
 
     size_t index = SIZE_MAX;
-    if ((phase == RedXePointerPhaseMove || phase == RedXePointerPhaseUp) && _interactivePointerWidget != SIZE_MAX && pointerId != _interactivePointerId)
+    if ((phase == RedXePointerPhaseMove || phase == RedXePointerPhaseUp) && _interactivePointer.HasWidget() && pointerId != _interactivePointer.pointerId)
         return S_FALSE;
     float localX   = 0.0f;
     float localY   = 0.0f;
     bool haveLocal = false;
-    if ((phase == RedXePointerPhaseMove || phase == RedXePointerPhaseUp) && _interactivePointerWidget != SIZE_MAX)
+    if ((phase == RedXePointerPhaseMove || phase == RedXePointerPhaseUp) && _interactivePointer.HasWidget())
     {
-        index = _interactivePointerWidget;
+        index = _interactivePointer.widgetIndex;
         WidgetLocalPoint(index, client, localX, localY);
         haveLocal = true;
     }
@@ -5072,11 +4923,8 @@ HRESULT Application::ForwardInteractivePointer(
     const HRESULT result = send(index, localX, localY);
     if (phase == RedXePointerPhaseDown)
     {
-        _interactivePointerWidget   = index;
-        _interactivePointerId       = pointerId;
-        _interactivePointerKind     = kind;
-        _interactivePointerConsumed = result == S_OK || result == RedXePointerCapture;
-        if (_interactivePointerConsumed)
+        _interactivePointer.BeginPressed(index, pointerId, kind, result == S_OK || result == RedXePointerCapture);
+        if (_interactivePointer.consumed)
         {
             (void)FocusKeyboardWidget(index);
         }
@@ -5085,7 +4933,10 @@ HRESULT Application::ForwardInteractivePointer(
             if (kind == RedXePointerKindMouse)
             {
                 (void)SetCapture(_window.get());
-                _interactiveOwnsPointer = GetCapture() == _window.get();
+                if (GetCapture() == _window.get())
+                {
+                    _interactivePointer.PromoteCaptured();
+                }
             }
             else
             {
@@ -5093,25 +4944,24 @@ HRESULT Application::ForwardInteractivePointer(
                 // best-effort so Move continues outside the HWND; failing it must not Cancel the
                 // widget Down (that made the first tap focus-only and dropped slider drags).
                 (void)HostSetPointerCapture(_window.get(), pointerId);
-                _interactiveOwnsPointer = true;
+                _interactivePointer.PromoteCaptured();
             }
         }
         if (consumed)
         {
-            *consumed = _interactivePointerConsumed;
+            *consumed = _interactivePointer.consumed;
         }
         return result;
     }
     if (phase == RedXePointerPhaseUp)
     {
         const bool gestureConsumed =
-            _interactivePointerConsumed || result == S_OK || result == RedXePointerCapture || result == RedXePointerRaise || result == RedXePointerDismiss;
-        _interactivePointerWidget   = SIZE_MAX;
-        _interactivePointerConsumed = false;
+            _interactivePointer.consumed || result == S_OK || result == RedXePointerCapture || result == RedXePointerRaise || result == RedXePointerDismiss;
         releaseCapture();
-        if (result == RedXePointerRaise && ! _raisedActive && _window)
+        _interactivePointer.Reset();
+        if (result == RedXePointerRaise && ! _widgetRaise.IsOverlayActive() && _window)
             (void)TryRaiseWidgetAt(_window.get(), index);
-        else if (result == RedXePointerDismiss && _raisedActive && index == _raisedWidgetIndex)
+        else if (result == RedXePointerDismiss && _widgetRaise.CanDismiss(true) && index == _widgetRaise.WidgetIndex())
             DismissWidgetRaise(true);
         if (consumed)
         {
@@ -5129,9 +4979,9 @@ HRESULT Application::ForwardInteractivePointer(
 void Application::WidgetLocalPoint(size_t widgetIndex, POINT client, float& localX, float& localY) const noexcept
 {
     RECT bounds{};
-    if (_raisedActive && widgetIndex == _raisedWidgetIndex)
+    if (_widgetRaise.IsOverlayActive() && widgetIndex == _widgetRaise.WidgetIndex())
     {
-        bounds = _raisedLayout.content;
+        bounds = _widgetRaise.Layout().content;
     }
     else if (_window && _dashboardHost)
     {
@@ -5147,7 +4997,7 @@ void Application::WidgetLocalPoint(size_t widgetIndex, POINT client, float& loca
 
 void Application::OnMouseWheel(HWND window, WPARAM wParam, LPARAM lParam, WheelAxis axis) noexcept
 {
-    if (! _windowVisible || ! _displayPoweredOn || _interactiveOwnsPointer || _pagePanStarted)
+    if (! _windowVisible || ! _displayPoweredOn || _interactivePointer.IsCaptured() || _pageSwipe.IsPanning())
     {
         _wheel.ClearAccumulation();
         return;
@@ -5190,7 +5040,7 @@ void Application::OnMouseWheel(HWND window, WPARAM wParam, LPARAM lParam, WheelA
     // Host-owned sequence: one page per whole detent through the same staging, settle, and suppression table as an
     // edge-band click. Nothing accumulates while navigation is impossible, so a spin during a settle or a raise
     // cannot bank pages that play back later.
-    if (PageNavigationInProgress() || _raisedActive)
+    if (PageNavigationInProgress() || _widgetRaise.IsOverlayActive())
     {
         _wheel.ClearAccumulation();
         return;
@@ -5230,9 +5080,9 @@ bool Application::HitInteractiveLocal(POINT client, size_t& widgetIndex, float& 
         return true;
     };
 
-    if (_raisedActive)
+    if (_widgetRaise.IsRaisedForInputAndState())
     {
-        return accept(_raisedWidgetIndex, _raisedLayout.content);
+        return accept(_widgetRaise.WidgetIndex(), _widgetRaise.Layout().content);
     }
 
     // Tiles are where the renderer draws them: on the dashboard canvas, which a sliding bar shows only part of (its
@@ -5257,15 +5107,14 @@ void Application::CancelInteractivePointer() noexcept
     // Every reason to cancel a contact (hide, resize, DPI, capture or focus loss, cancel mode) also ends a wheel
     // sequence: the next sample is offered to the widget under the pointer afresh.
     _wheel.Reset();
-    if (_interactivePointerWidget != SIZE_MAX)
+    if (_interactivePointer.HasWidget())
     {
         bool consumed = false;
         (void)ForwardInteractivePointer({}, 0, RedXePointerKindMouse, RedXePointerPhaseCancel, &consumed);
         (void)consumed;
         return;
     }
-    _interactivePointerWidget   = SIZE_MAX;
-    _interactivePointerConsumed = false;
+    _interactivePointer.Reset();
 }
 
 void Application::ClearDoubleActivateCandidate() noexcept
@@ -5276,14 +5125,14 @@ void Application::ClearDoubleActivateCandidate() noexcept
 
 void Application::CompleteInteractivePointerUp(HWND window, POINT position, bool havePosition) noexcept
 {
-    if (_interactivePointerWidget == SIZE_MAX)
+    if (! _interactivePointer.HasWidget())
     {
         return;
     }
     bool consumed = false;
     if (havePosition)
     {
-        (void)ForwardInteractivePointer(position, _interactivePointerId, _interactivePointerKind, RedXePointerPhaseUp, &consumed);
+        (void)ForwardInteractivePointer(position, _interactivePointer.pointerId, _interactivePointer.kind, RedXePointerPhaseUp, &consumed);
     }
     else
     {
@@ -5298,7 +5147,7 @@ void Application::CompleteInteractivePointerUp(HWND window, POINT position, bool
     {
         return;
     }
-    if (_raisedActive)
+    if (_widgetRaise.IsRaisedForInputAndState())
     {
         OnRaisedContentActivateAttempt(window, position, GetTickCount64());
         return;
@@ -5367,21 +5216,21 @@ void Application::RefreshAccessibility(uint64_t preparedWidgets) noexcept
     size_t count = 0;
     for (size_t index = 0; index < _dashboardHost->WidgetCount() && count < views.size(); ++index)
     {
-        if (_raisedActive && index != _raisedWidgetIndex)
+        if (_widgetRaise.IsOverlayActive() && index != _widgetRaise.WidgetIndex())
             continue;
         auto* widget = _dashboardHost->AccessibilityWidgetAt(index);
         if (! widget || _dashboardHost->RequiresPlaceholderAt(index))
             continue;
-        const RECT bounds =
-            _raisedActive ? _raisedLayout.content : _dashboardHost->PixelBoundsAt(index, static_cast<UINT>(canvas.cx), static_cast<UINT>(canvas.cy));
+        const RECT bounds = _widgetRaise.IsOverlayActive() ? _widgetRaise.Layout().content
+                                                           : _dashboardHost->PixelBoundsAt(index, static_cast<UINT>(canvas.cx), static_cast<UINT>(canvas.cy));
         POINT top{bounds.left, bounds.top}, bottom{bounds.right, bounds.bottom};
         if (! ClientToScreen(_window.get(), &top) || ! ClientToScreen(_window.get(), &bottom))
             continue;
         views[count++] = {index,
                           widget,
-                          _raisedActive ? 1U : 0U,
+                          _widgetRaise.IsOverlayActive() ? 1U : 0U,
                           {top.x, top.y, bottom.x, bottom.y},
-                          _keyboardWidgetIndex == index && GetFocus() == _window.get(),
+                          _keyboard.index == index && GetFocus() == _window.get(),
                           (preparedWidgets & (uint64_t{1} << index)) != 0};
     }
     (void)_accessibility->Update(std::span<const AccessibleWidgetView>(views.data(), count));
@@ -5394,7 +5243,8 @@ void Application::HandleAccessibilityRequests() noexcept
     AccessibilityRequest request;
     while (_accessibility->TakeRequest(request))
     {
-        if (! _dashboardHost || (_raisedActive && request.index != _raisedWidgetIndex) || request.viewId != (_raisedActive ? 1U : 0U))
+        if (! _dashboardHost || (_widgetRaise.IsOverlayActive() && request.index != _widgetRaise.WidgetIndex()) ||
+            request.viewId != (_widgetRaise.IsOverlayActive() ? 1U : 0U))
             continue;
         if (request.focus)
         {
@@ -5403,7 +5253,7 @@ void Application::HandleAccessibilityRequests() noexcept
         }
         if (request.action == RedXePointerRaise)
             (void)TryRaiseWidgetAt(_window.get(), request.index);
-        else if (request.action == RedXePointerDismiss && _raisedActive)
+        else if (request.action == RedXePointerDismiss && _widgetRaise.CanDismiss(true))
             DismissWidgetRaise();
         _frameInvalidated = true;
     }
@@ -5412,16 +5262,16 @@ void Application::HandleAccessibilityRequests() noexcept
 }
 void Application::RefreshTextServices(bool layoutPrepared) noexcept
 {
-    if (! _keyboardWidget || ! _dashboardHost || ! _window || GetFocus() != _window.get() || ! _windowVisible || _windowMinimized ||
+    if (! _keyboard.HasFocus() || ! _dashboardHost || ! _window || GetFocus() != _window.get() || ! _windowVisible || _windowMinimized ||
         ! _presentationSession.Available() || ! _displayPoweredOn || _renderer.IsSuspended() || _windowCloaked || PageNavigationInProgress() ||
-        OverlayMotionInProgress() || (_raisedActive && _keyboardWidgetIndex != _raisedWidgetIndex))
+        OverlayMotionInProgress() || (_widgetRaise.IsOverlayActive() && _keyboard.index != _widgetRaise.WidgetIndex()))
     {
         ClearTextServices();
         return;
     }
-    auto* widget = _dashboardHost->TextInputWidgetAt(_keyboardWidgetIndex);
+    auto* widget = _dashboardHost->TextInputWidgetAt(_keyboard.index);
     RedXeTextState state;
-    if (! widget || widget->ReadTextState(_keyboardView, &state) != S_OK || ! IsValidRedXeTextState(state))
+    if (! widget || widget->ReadTextState(_keyboard.view, &state) != S_OK || ! IsValidRedXeTextState(state))
     {
         ClearTextServices();
         return;
@@ -5432,8 +5282,8 @@ void Application::RefreshTextServices(bool layoutPrepared) noexcept
         ClearTextServices();
         return;
     }
-    const RECT bounds =
-        _keyboardView ? _raisedLayout.content : _dashboardHost->PixelBoundsAt(_keyboardWidgetIndex, static_cast<UINT>(canvas.cx), static_cast<UINT>(canvas.cy));
+    const RECT bounds = _keyboard.view ? _widgetRaise.Layout().content
+                                       : _dashboardHost->PixelBoundsAt(_keyboard.index, static_cast<UINT>(canvas.cx), static_cast<UINT>(canvas.cy));
     POINT origin{bounds.left, bounds.top};
     if (! ClientToScreen(_window.get(), &origin))
     {
@@ -5449,10 +5299,10 @@ void Application::RefreshTextServices(bool layoutPrepared) noexcept
                 return;
             _textServices = std::move(service);
         }
-        if (! _textClient || ! _textClient->Matches(widget, _keyboardView, state.focusId))
+        if (! _textClient || ! _textClient->Matches(widget, _keyboard.view, state.focusId))
         {
             ClearTextServices();
-            _textClient = std::make_shared<WidgetTextClient>(widget, _keyboardView, state.focusId, origin);
+            _textClient = std::make_shared<WidgetTextClient>(widget, _keyboard.view, state.focusId, origin);
         }
         _textClient->SetScreenOrigin(origin);
         if (! _textServices->HasClient() && _textServices->SetClient(_textClient) != S_OK)
@@ -5472,25 +5322,25 @@ void Application::RefreshTextServices(bool layoutPrepared) noexcept
 void Application::ClearKeyboardFocus() noexcept
 {
     ClearTextServices();
-    auto previous        = std::move(_keyboardWidget);
-    const uint32_t view  = _keyboardView;
-    _keyboardWidgetIndex = SIZE_MAX;
-    _keyboardView        = 0;
+    auto previous       = std::move(_keyboard.widget);
+    const uint32_t view = _keyboard.view;
+    _keyboard.index     = SIZE_MAX;
+    _keyboard.view      = 0;
     if (previous)
         (void)previous->SetKeyboardFocus(FALSE, view);
 }
 bool Application::FocusKeyboardWidget(size_t index) noexcept
 {
     auto* target        = _dashboardHost ? _dashboardHost->KeyboardWidgetAt(index) : nullptr;
-    const uint32_t view = _raisedActive && index == _raisedWidgetIndex ? 1U : 0U;
-    if (_keyboardWidget.get() == target && _keyboardWidgetIndex == index && _keyboardView == view)
+    const uint32_t view = _widgetRaise.IsOverlayActive() && index == _widgetRaise.WidgetIndex() ? 1U : 0U;
+    if (_keyboard.widget.get() == target && _keyboard.index == index && _keyboard.view == view)
         return target != nullptr;
     ClearKeyboardFocus();
     if (! target || _dashboardHost->RequiresPlaceholderAt(index))
         return false;
-    _keyboardWidget      = target;
-    _keyboardWidgetIndex = index;
-    _keyboardView        = view;
+    _keyboard.widget = target;
+    _keyboard.index  = index;
+    _keyboard.view   = view;
     if (FAILED(target->SetKeyboardFocus(TRUE, view)))
     {
         ClearKeyboardFocus();
@@ -5504,19 +5354,19 @@ bool Application::AdvanceKeyboardWidget(bool reverse) noexcept
     if (! _dashboardHost || ! _dashboardHost->WidgetCount())
         return false;
     const size_t count    = _dashboardHost->WidgetCount();
-    const size_t previous = _keyboardWidgetIndex;
+    const size_t previous = _keyboard.index;
     ClearKeyboardFocus();
     for (size_t offset = 1; offset <= count; ++offset)
     {
         const size_t candidate = previous >= count ? (reverse ? count - offset : offset - 1)
                                  : reverse         ? (previous + count - offset) % count
                                                    : (previous + offset) % count;
-        if (_raisedActive && candidate != _raisedWidgetIndex)
+        if (_widgetRaise.IsOverlayActive() && candidate != _widgetRaise.WidgetIndex())
             continue;
         if (! FocusKeyboardWidget(candidate))
             continue;
-        const RedXeKeyEvent event{sizeof(RedXeKeyEvent), VK_TAB, reverse ? MK_SHIFT : 0U, _keyboardView, TRUE};
-        (void)_keyboardWidget->OnKey(&event);
+        const RedXeKeyEvent event{sizeof(RedXeKeyEvent), VK_TAB, reverse ? MK_SHIFT : 0U, _keyboard.view, TRUE};
+        (void)_keyboard.widget->OnKey(&event);
         return true;
     }
     return false;
@@ -5525,14 +5375,14 @@ bool Application::HandleKeyboardResult(HRESULT result) noexcept
 {
     if (result == RedXePointerRaise)
     {
-        const size_t index = _keyboardWidgetIndex;
-        if (! _raisedActive && _window)
+        const size_t index = _keyboard.index;
+        if (! _widgetRaise.IsOverlayActive() && _window)
             (void)TryRaiseWidgetAt(_window.get(), index);
         return true;
     }
     if (result == RedXePointerDismiss)
     {
-        if (_raisedActive)
+        if (_widgetRaise.CanDismiss(true))
             DismissWidgetRaise(true);
         return true;
     }
@@ -5545,12 +5395,12 @@ bool Application::ForwardWidgetKey(uint32_t key, bool down) noexcept
         return false;
     const uint32_t modifiers = ((GetKeyState(VK_SHIFT) & 0x8000) ? MK_SHIFT : 0U) | ((GetKeyState(VK_CONTROL) & 0x8000) ? MK_CONTROL : 0U) |
                                ((GetKeyState(VK_MENU) & 0x8000) ? 0x20U : 0U);
-    if (_keyboardWidget && _dashboardHost->KeyboardWidgetAt(_keyboardWidgetIndex) != _keyboardWidget.get())
+    if (_keyboard.widget && _dashboardHost->KeyboardWidgetAt(_keyboard.index) != _keyboard.widget.get())
         ClearKeyboardFocus();
-    if (! _keyboardWidget)
+    if (! _keyboard.HasFocus())
         return down && key == VK_TAB && AdvanceKeyboardWidget((modifiers & MK_SHIFT) != 0);
-    const RedXeKeyEvent event{sizeof(RedXeKeyEvent), key, modifiers, _keyboardView, down ? TRUE : FALSE};
-    const HRESULT result = _keyboardWidget->OnKey(&event);
+    const RedXeKeyEvent event{sizeof(RedXeKeyEvent), key, modifiers, _keyboard.view, down ? TRUE : FALSE};
+    const HRESULT result = _keyboard.widget->OnKey(&event);
     if (result == RedXeKeyboardBoundary && down && key == VK_TAB)
         return AdvanceKeyboardWidget((modifiers & MK_SHIFT) != 0);
     return HandleKeyboardResult(result);
@@ -5558,20 +5408,20 @@ bool Application::ForwardWidgetKey(uint32_t key, bool down) noexcept
 bool Application::ForwardWidgetCharacter(uint32_t character) noexcept
 {
     const auto refreshText = wil::scope_exit([this]() noexcept { RefreshTextServices(); });
-    if (! _windowVisible || ! _displayPoweredOn || ! _dashboardHost || ! _keyboardWidget)
+    if (! _windowVisible || ! _displayPoweredOn || ! _dashboardHost || ! _keyboard.HasFocus())
         return false;
-    if (_dashboardHost->KeyboardWidgetAt(_keyboardWidgetIndex) != _keyboardWidget.get())
+    if (_dashboardHost->KeyboardWidgetAt(_keyboard.index) != _keyboard.widget.get())
     {
         ClearKeyboardFocus();
         return false;
     }
     const uint32_t modifiers = ((GetKeyState(VK_SHIFT) & 0x8000) ? MK_SHIFT : 0U) | ((GetKeyState(VK_CONTROL) & 0x8000) ? MK_CONTROL : 0U);
-    return HandleKeyboardResult(_keyboardWidget->OnCharacter(character, modifiers, _keyboardView));
+    return HandleKeyboardResult(_keyboard.widget->OnCharacter(character, modifiers, _keyboard.view));
 }
 
 bool Application::TryNavigateFromPageEdge(HWND window, POINT position) noexcept
 {
-    if (_raisedActive || OverlayMotionInProgress() || ! _window || window != _window.get())
+    if (_widgetRaise.IsOverlayActive() || OverlayMotionInProgress() || ! _window || window != _window.get())
     {
         return false;
     }
@@ -5592,21 +5442,22 @@ bool Application::TryNavigateFromPageEdge(HWND window, POINT position) noexcept
 
 void Application::OnRaisedContentActivateAttempt(HWND window, POINT position, ULONGLONG tick) noexcept
 {
-    if (! _raisedActive)
+    if (! _widgetRaise.IsRaisedForInputAndState())
     {
         return;
     }
-    if (PointInRectInclusive(_raisedLayout.close, position))
+    if (PointInRectInclusive(_widgetRaise.Layout().close, position))
     {
         return;
     }
-    if (! PointInRectInclusive(_raisedLayout.content, position))
+    if (! PointInRectInclusive(_widgetRaise.Layout().content, position))
     {
         return;
     }
     const UINT dpi      = GetDpiForWindow(window);
     const UINT interval = GetDoubleClickTime();
-    if (_activateWidgetIndex == _raisedWidgetIndex && IsDoubleActivate(_activateTick, _activatePoint, tick, position, interval, DoubleActivateSlopPixels(dpi)))
+    if (_activateWidgetIndex == _widgetRaise.WidgetIndex() &&
+        IsDoubleActivate(_activateTick, _activatePoint, tick, position, interval, DoubleActivateSlopPixels(dpi)))
     {
         _activateWidgetIndex = SIZE_MAX;
         DismissWidgetRaise(true);
@@ -5614,12 +5465,12 @@ void Application::OnRaisedContentActivateAttempt(HWND window, POINT position, UL
     }
     _activateTick        = tick;
     _activatePoint       = position;
-    _activateWidgetIndex = _raisedWidgetIndex;
+    _activateWidgetIndex = _widgetRaise.WidgetIndex();
 }
 
 void Application::OnClientActivateAttempt(HWND window, POINT position, ULONGLONG tick) noexcept
 {
-    if (_raisedActive || ! _dashboardHost || ! _rendererReady)
+    if (_widgetRaise.IsRaisedForInputAndState() || ! _dashboardHost || ! _rendererReady)
     {
         return;
     }
@@ -5660,7 +5511,7 @@ HRESULT Application::TryRaiseWidgetAt(HWND window, size_t widgetIndex) noexcept
     // A raise on a collapsed or sliding dock (a widget.* action, an accessibility request) lays out on the full,
     // settled bar, where the overlay is seen.
     RevealDockForChange();
-    if (_raisedActive || ! _dashboardHost || ! _rendererReady || widgetIndex >= _dashboardHost->WidgetCount())
+    if (_widgetRaise.IsOverlayActive() || ! _dashboardHost || ! _rendererReady || widgetIndex >= _dashboardHost->WidgetCount())
     {
         return E_UNEXPECTED;
     }
@@ -5700,16 +5551,13 @@ HRESULT Application::TryRaiseWidgetAt(HWND window, size_t widgetIndex) noexcept
         return result;
     }
 
-    _raiseTile         = tile;
-    _raiseTargetPixels = SIZE{target.content.right - target.content.left, target.content.bottom - target.content.top};
-    _raisedWidgetIndex = widgetIndex;
-    _raisedActive      = true;
+    const SIZE targetPixels{target.content.right - target.content.left, target.content.bottom - target.content.top};
+    _widgetRaise.BeginRaise(widgetIndex, tile, targetPixels, target);
     if (_accessibility)
         _accessibility->ClearViews();
     _activateTick        = 0;
     _activateWidgetIndex = SIZE_MAX;
     _wheel.Reset();
-    _raisedLayout = target;
 
     result = ApplyRaiseVisual(start, 0);
     if (FAILED(result))
@@ -5728,11 +5576,7 @@ HRESULT Application::TryRaiseWidgetAt(HWND window, size_t widgetIndex) noexcept
 void Application::DismissWidgetRaise(bool animate) noexcept
 {
     const auto refreshEdges = wil::scope_exit([this]() noexcept { RefreshPageEdgeAffordances(); });
-    if (! _raisedActive)
-    {
-        return;
-    }
-    if (_raiseSettleActive && _raiseDismissing && animate)
+    if (! _widgetRaise.CanDismiss(animate))
     {
         return;
     }
@@ -5750,24 +5594,24 @@ void Application::DismissWidgetRaise(bool animate) noexcept
         return;
     }
     const UINT dpi                = GetDpiForWindow(_window.get());
-    const RaisedLayout tileLayout = RaisedLayoutFromTile(_raiseTile, static_cast<UINT>(canvas.cx), static_cast<UINT>(canvas.cy), dpi);
+    const RaisedLayout tileLayout = RaisedLayoutFromTile(_widgetRaise.Tile(), static_cast<UINT>(canvas.cx), static_cast<UINT>(canvas.cy), dpi);
     if (tileLayout.content.right <= tileLayout.content.left)
     {
         CompleteDismissImmediate();
         return;
     }
-    BeginRaiseSettle(_raisedLayout, tileLayout, _raiseDimAlpha, 0, true);
+    BeginRaiseSettle(_widgetRaise.Layout(), tileLayout, _widgetRaise.DimAlpha(), 0, true);
 }
 
 HRESULT Application::ApplyRaiseVisual(const RaisedLayout& layout, BYTE dimAlpha) noexcept
 {
-    _raisedLayout  = layout;
-    _raiseDimAlpha = dimAlpha;
-    if (! _window || ! _dashboardHost || _raisedWidgetIndex == SIZE_MAX)
+    _widgetRaise.SetVisualState(layout, dimAlpha);
+    const size_t raisedIndex = _widgetRaise.WidgetIndex();
+    if (! _window || ! _dashboardHost || raisedIndex == SIZE_MAX)
     {
         return E_UNEXPECTED;
     }
-    HRESULT result = _renderer.SetRaisedOverlay(_raisedWidgetIndex, layout.content, _raiseTargetPixels);
+    HRESULT result = _renderer.SetRaisedOverlay(raisedIndex, layout.content, _widgetRaise.TargetPixels());
     if (FAILED(result))
     {
         return result;
@@ -5775,14 +5619,14 @@ HRESULT Application::ApplyRaiseVisual(const RaisedLayout& layout, BYTE dimAlpha)
     const UINT dpi = GetDpiForWindow(_window.get());
     if (dpi != 0)
     {
-        result = _dashboardHost->ApplyRaisedNativeLayout(_raisedWidgetIndex, layout.content, dpi);
+        result = _dashboardHost->ApplyRaisedNativeLayout(raisedIndex, layout.content, dpi);
         if (FAILED(result))
         {
             return result;
         }
     }
     // Native containers dim with the same alpha as the Direct3D chrome; the raised container stays at full alpha.
-    result = _dashboardHost->SetNativeDimAlpha(dimAlpha, _raisedWidgetIndex);
+    result = _dashboardHost->SetNativeDimAlpha(dimAlpha, raisedIndex);
     if (FAILED(result))
     {
         return result;
@@ -5796,52 +5640,29 @@ void Application::BeginRaiseSettle(const RaisedLayout& from, const RaisedLayout&
 {
     if (_accessibility)
         _accessibility->ClearViews();
-    _raiseSettleFrom = from;
-    _raiseSettleTo   = to;
-    _raiseDimFrom    = dimFrom;
-    _raiseDimTo      = dimTo;
-    _raiseDismissing = dismissing;
-    if (! _qpcFrequency)
-    {
-        (void)ApplyRaiseVisual(to, dimTo);
-        CompleteRaiseSettle();
-        return;
-    }
     LARGE_INTEGER now{};
-    if (! QueryPerformanceCounter(&now))
+    const bool haveClock = _qpcFrequency != 0 && QueryPerformanceCounter(&now);
+    _widgetRaise.BeginSettle(from, to, dimFrom, dimTo, dismissing, haveClock ? static_cast<UINT64>(now.QuadPart) : 0, _qpcFrequency);
+    if (! haveClock)
     {
         (void)ApplyRaiseVisual(to, dimTo);
         CompleteRaiseSettle();
         return;
     }
-    _raiseSettleStartQpc    = static_cast<UINT64>(now.QuadPart);
-    const UINT durationMs   = RaiseSettleDurationMilliseconds(from.content, to.content);
-    _raiseSettleDurationQpc = static_cast<UINT64>(durationMs) * _qpcFrequency / 1000ULL;
-    if (_raiseSettleDurationQpc == 0)
-    {
-        _raiseSettleDurationQpc = _qpcFrequency / 10ULL;
-    }
-    _raiseSettleActive = true;
-    _frameInvalidated  = true;
+    _frameInvalidated = true;
 }
 
 void Application::TickRaiseSettle() noexcept
 {
-    if (! _raiseSettleActive || ! _window)
+    if (! _widgetRaise.IsSettling() || ! _window)
     {
         return;
     }
 
-    float t = 1.0f;
     LARGE_INTEGER now{};
-    if (_raiseSettleDurationQpc != 0 && QueryPerformanceCounter(&now))
-    {
-        const UINT64 elapsed = static_cast<UINT64>(now.QuadPart) - _raiseSettleStartQpc;
-        t                    = elapsed >= _raiseSettleDurationQpc ? 1.0f : static_cast<float>(elapsed) / static_cast<float>(_raiseSettleDurationQpc);
-    }
-    const RaisedLayout layout = InterpolateRaisedLayout(_raiseSettleFrom, _raiseSettleTo, t);
-    const BYTE dim            = InterpolateRaisedAlpha(_raiseDimFrom, _raiseDimTo, t);
-    if (FAILED(ApplyRaiseVisual(layout, dim)) || t >= 1.0f)
+    const bool haveNow               = QueryPerformanceCounter(&now);
+    const WidgetRaiseTickResult tick = _widgetRaise.EvaluateTick(haveNow, haveNow ? static_cast<UINT64>(now.QuadPart) : 0);
+    if (FAILED(ApplyRaiseVisual(tick.layout, tick.dimAlpha)) || tick.finished)
     {
         CompleteRaiseSettle();
     }
@@ -5849,23 +5670,24 @@ void Application::TickRaiseSettle() noexcept
 
 void Application::CompleteRaiseSettle() noexcept
 {
-    _raiseSettleActive = false;
-    if (_raiseDismissing)
+    if (_widgetRaise.IsDismissing())
     {
         CompleteDismissImmediate();
         RefreshPageEdgeAffordances();
         return;
     }
-    (void)ApplyRaiseVisual(_raiseSettleTo, _raiseDimTo);
+    _widgetRaise.FinishRaising();
+    (void)ApplyRaiseVisual(_widgetRaise.SettleTo(), _widgetRaise.DimTo());
 }
 
 void Application::CompleteDismissImmediate() noexcept
 {
     if (_accessibility)
         _accessibility->ClearViews();
-    const size_t previousKeyboardWidget = _keyboardWidgetIndex;
+    const size_t previousKeyboardWidget = _keyboard.index;
     ClearKeyboardFocus();
-    IRedXeRaisedWidget* raisedWidget = _dashboardHost && _raisedWidgetIndex != SIZE_MAX ? _dashboardHost->RaisedWidgetAt(_raisedWidgetIndex) : nullptr;
+    const size_t raisedIndex         = _widgetRaise.WidgetIndex();
+    IRedXeRaisedWidget* raisedWidget = _dashboardHost && raisedIndex != SIZE_MAX ? _dashboardHost->RaisedWidgetAt(raisedIndex) : nullptr;
     if (raisedWidget)
     {
         (void)raisedWidget->SetRaised(FALSE);
@@ -5879,18 +5701,8 @@ void Application::CompleteDismissImmediate() noexcept
             (void)_dashboardHost->ClearRaisedNativeLayout(dpi);
         }
     }
-    _raisedActive      = false;
-    _raisedWidgetIndex = SIZE_MAX;
-    _raisedLayout      = {};
-    _raiseTile         = {};
-    _raiseTargetPixels = {};
-    _raiseDimAlpha     = 0;
-    _raiseSettleActive = false;
-    _raiseDismissing   = false;
-    _raiseSettleFrom   = {};
-    _raiseSettleTo     = {};
-    _raiseCloseHovered = false;
-    _frameInvalidated  = true;
+    _widgetRaise.Reset();
+    _frameInvalidated = true;
     PushHostChrome();
     if (_window && GetFocus() == _window.get() && previousKeyboardWidget != SIZE_MAX)
         (void)FocusKeyboardWidget(previousKeyboardWidget);
@@ -5899,11 +5711,10 @@ void Application::CompleteDismissImmediate() noexcept
 
 void Application::SetRaiseCloseHovered(bool hovered) noexcept
 {
-    if (_raiseCloseHovered == hovered)
+    if (! _widgetRaise.SetCloseHovered(hovered))
     {
         return;
     }
-    _raiseCloseHovered = hovered;
     // The close control is host chrome in the swap chain: one coalesced frame redraws its hover wash and glyph.
     PushHostChrome();
 }
@@ -5915,10 +5726,21 @@ void Application::OnSettingsChanged() noexcept
         // The system move/size loop applies its own rectangle when it ends, which would undo a kind switch or a dock
         // placement made now. The notification stays unacknowledged, so the watcher keeps coalescing, and
         // WM_EXITSIZEMOVE replays it once.
-        _settingsReloadDeferred = true;
+        _settingsReload.DeferInSizeMove();
         return;
     }
     _settingsWatcher.AcknowledgeNotification();
+
+    const bool minimizedStandard = ! _dockActive && _window && IsIconic(_window.get());
+    if (minimizedStandard && _settingsReload.Phase() == SettingsReloadPhase::DeferredMinimized)
+    {
+        SettingsFileStamp probeStamp{};
+        if (QuerySettingsFileStamp(_settingsStore.SettingsPath(), probeStamp) == S_OK &&
+            _settingsReload.MatchesDeferredMinimized(ToSettingsReloadStamp(probeStamp)))
+        {
+            return;
+        }
+    }
 
     std::unique_ptr<AppSettings> candidate;
     SettingsFileStamp stamp{};
@@ -5926,16 +5748,36 @@ void Application::OnSettingsChanged() noexcept
     const HRESULT loadResult    = _settingsStore.TryLoadChanged(candidate, stamp, status);
     if (FAILED(loadResult))
     {
+        if (minimizedStandard)
+        {
+            _settingsReload.DeferMinimized(ToSettingsReloadStamp(stamp));
+            return;
+        }
+        _settingsReload.Clear();
         ShowSettingsError(RedXeResources::LoadEmbeddedStringResourceView(_instance, IDS_SETTINGS_READ_FAILED));
         return;
     }
 
     switch (status)
     {
-        case SettingsReloadStatus::Unchanged: return;
-        case SettingsReloadStatus::Missing: ShowSettingsError(RedXeResources::LoadEmbeddedStringResourceView(_instance, IDS_SETTINGS_MISSING)); return;
+        case SettingsReloadStatus::Unchanged: _settingsReload.Clear(); return;
+        case SettingsReloadStatus::Missing:
+            if (minimizedStandard)
+            {
+                _settingsReload.DeferMinimized(ToSettingsReloadStamp(stamp));
+                return;
+            }
+            _settingsReload.Clear();
+            ShowSettingsError(RedXeResources::LoadEmbeddedStringResourceView(_instance, IDS_SETTINGS_MISSING));
+            return;
         case SettingsReloadStatus::Invalid:
         {
+            if (minimizedStandard)
+            {
+                _settingsReload.DeferMinimized(ToSettingsReloadStamp(stamp));
+                return;
+            }
+            _settingsReload.Clear();
             const std::wstring_view detail = _settingsStore.LastDiagnosticText();
             ShowSettingsError(detail.empty() ? RedXeResources::LoadEmbeddedStringResourceView(_instance, IDS_SETTINGS_INVALID) : detail);
             return;
@@ -5945,26 +5787,34 @@ void Application::OnSettingsChanged() noexcept
 
     if (! candidate || ! _settings)
     {
+        _settingsReload.Clear();
         OutputDebugStringW(L"Settings reload returned no candidate; the current settings remain active.\n");
         return;
     }
 
     if (FAILED(PreserveActiveDashboardPage(*_settings, *candidate)))
     {
+        if (minimizedStandard)
+        {
+            _settingsReload.DeferMinimized(ToSettingsReloadStamp(stamp));
+            return;
+        }
+        _settingsReload.Clear();
         ShowSettingsError(RedXeResources::LoadEmbeddedStringResourceView(_instance, IDS_SETTINGS_APPLY_FAILED));
         return;
     }
 
     // A minimized standard window has a 0x0 client, which cannot size a rebuilt page. A candidate that rebuilds it
     // without switching the window kind (a switch restores the window first) is neither applied nor rejected; the
-    // restore reads the file again.
-    if (! _dockActive && _window && IsIconic(_window.get()) && ! ActiveDashboardRuntimeEquals(*candidate, *_settings) &&
+    // restore reads the file again, deduplicating identical file stamps while minimized.
+    if (minimizedStandard && ! ActiveDashboardRuntimeEquals(*candidate, *_settings) &&
         EffectiveDockSettings(candidate->dock, _dockOverrides).edge == DockEdge::None)
     {
-        _settingsReloadDeferred = true;
+        _settingsReload.DeferMinimized(ToSettingsReloadStamp(stamp));
         return;
     }
 
+    _settingsReload.Clear();
     _settingsStore.SuppressDocumentWrites(true);
     const auto resumeWrites   = wil::scope_exit([&]() noexcept { _settingsStore.SuppressDocumentWrites(false); });
     const HRESULT applyResult = ApplySettings(std::move(candidate));
@@ -5988,7 +5838,7 @@ void Application::OnSettingsChanged() noexcept
 
 void Application::ReplayDeferredSettingsReload() noexcept
 {
-    if (! _settingsReloadDeferred || _inSizeMove || ! _window || IsIconic(_window.get()))
+    if (! _settingsReload.IsDeferred() || _inSizeMove || ! _window || IsIconic(_window.get()))
     {
         return;
     }
@@ -5996,7 +5846,7 @@ void Application::ReplayDeferredSettingsReload() noexcept
     // post keeps the deferral for the next size or loop end.
     if (PostMessageW(_window.get(), SettingsWatcher::kSettingsChangedMessage, 0, 0))
     {
-        _settingsReloadDeferred = false;
+        _settingsReload.Clear();
     }
 }
 
@@ -6223,7 +6073,7 @@ uint32_t Application::RuntimeProbeState() const noexcept
 {
     return (DashboardRequiresContinuousFrames() ? 1u : 0u) | (_windowVisible ? 2u : 0u) | (_displayPoweredOn ? 4u : 0u) | (_renderer.IsSuspended() ? 8u : 0u) |
            (_windowCloaked ? 16u : 0u) | (DockHidden() ? 32u : 0u) | (PageNavigationInProgress() ? 64u : 0u) |
-           (OverlayMotionInProgress() || _dockSlideActive ? 128u : 0u) | (_raisedActive ? kRuntimeProbeRaisedState : 0u) |
+           (OverlayMotionInProgress() || _dockSlideActive ? 128u : 0u) | (_widgetRaise.IsOverlayActive() ? kRuntimeProbeRaisedState : 0u) |
            (_presentationSession.locked ? kRuntimeProbeLockedState : 0u) | (! _presentationSession.connected ? kRuntimeProbeDisconnectedState : 0u) |
            (_windowMinimized ? kRuntimeProbeMinimizedState : 0u);
 }
@@ -6275,26 +6125,26 @@ void Application::CheckDeviceAdapter() noexcept
 bool Application::DashboardRequiresContinuousFrames() const noexcept
 {
     return (_dashboardHost && _dashboardHost->RequiresContinuousFrames()) ||
-           (! _pageSettleWaiting && _transitionDashboardHost && _transitionDashboardHost->RequiresContinuousFrames());
+           (! _pageSwipe.IsWaitingForConstruction() && _transitionDashboardHost && _transitionDashboardHost->RequiresContinuousFrames());
 }
 
 bool Application::PageNavigationInProgress() const noexcept
 {
-    return _pagePointerActive || _pagePanStarted || _pageSettleActive || _pageTransitionDirection != 0 || _pageStagePendingDirection != 0;
+    return _pageSwipe.IsInProgress();
 }
 
 bool Application::OverlayMotionInProgress() const noexcept
 {
-    return _raiseSettleActive;
+    return _widgetRaise.IsSettling();
 }
 
 void Application::ResumePageSettleIfNeeded() noexcept
 {
-    if (_pageSettleActive || _pagePointerActive || _pagePanStarted)
+    if (_pageSwipe.IsSettleTickActive() || _pageSwipe.IsPointerActive())
     {
         return;
     }
-    if (_pageCurrentOffset == 0 && _pageTransitionDirection == 0)
+    if (_pageSwipe.CurrentOffset() == 0 && _pageSwipe.TransitionDirection() == 0)
     {
         return;
     }
@@ -6304,8 +6154,8 @@ void Application::ResumePageSettleIfNeeded() noexcept
         CancelPageNavigation();
         return;
     }
-    const bool commit = _pageSettleCommit && _transitionDashboardHost;
-    const LONG target = commit ? -_pageTransitionDirection * canvas.cx : 0;
+    const bool commit = _pageSwipe.SettleCommit() && _transitionDashboardHost;
+    const LONG target = commit ? -_pageSwipe.TransitionDirection() * canvas.cx : 0;
     BeginPageSettle(target, commit);
 }
 
@@ -6314,8 +6164,8 @@ void Application::RefreshScheduledFrameDeadline() noexcept
     // The current frame consumed its continuous deadline; avoid canceling an already-completed one-shot every frame.
     _scheduledFrameDeadlineTick = 0;
     if (! _windowVisible || _windowMinimized || ! _presentationSession.Available() || ! _displayPoweredOn || ! _rendererReady || _renderer.IsSuspended() ||
-        _windowCloaked || DashboardRequiresContinuousFrames() || (PageNavigationInProgress() && ! _pageSettleWaiting) || OverlayMotionInProgress() ||
-        _dockSlideActive || DockHidden())
+        _windowCloaked || DashboardRequiresContinuousFrames() || _pageSwipe.RequiresContinuousFrames() || OverlayMotionInProgress() || _dockSlideActive ||
+        DockHidden())
     {
         return;
     }
@@ -6326,7 +6176,7 @@ void Application::RefreshScheduledFrameDeadline() noexcept
     {
         earliest = candidate;
     }
-    if (! _pageSettleWaiting && _transitionDashboardHost && _transitionDashboardHost->GetNextFrameDelayMilliseconds(&candidate) == S_OK &&
+    if (! _pageSwipe.IsWaitingForConstruction() && _transitionDashboardHost && _transitionDashboardHost->GetNextFrameDelayMilliseconds(&candidate) == S_OK &&
         (earliest == 0 || candidate < earliest))
     {
         earliest = candidate;
@@ -6335,8 +6185,10 @@ void Application::RefreshScheduledFrameDeadline() noexcept
     {
         _scheduledFrameDeadlineTick = GetTickCount64() + earliest;
     }
-    if (_pageSettleWaiting && (_scheduledFrameDeadlineTick == 0 || _pageConstructionDeadlineTick < _scheduledFrameDeadlineTick))
-        _scheduledFrameDeadlineTick = _pageConstructionDeadlineTick;
+    if (_pageSwipe.IsWaitingForConstruction() && (_scheduledFrameDeadlineTick == 0 || _pageSwipe.ConstructionDeadlineTick() < _scheduledFrameDeadlineTick))
+    {
+        _scheduledFrameDeadlineTick = _pageSwipe.ConstructionDeadlineTick();
+    }
 }
 
 void Application::ClearScheduledFrameDeadline() noexcept
@@ -6512,11 +6364,11 @@ LRESULT Application::HandleMessage(HWND window, UINT message, WPARAM wParam, LPA
     if (PointerMessageCancelsGesture(message, wParam))
     {
         const UINT32 pointerId = GET_POINTERID_WPARAM(wParam);
-        if (_interactivePointerWidget != SIZE_MAX && pointerId == _interactivePointerId)
+        if (_interactivePointer.HasWidget() && pointerId == _interactivePointer.pointerId)
             CancelInteractivePointer();
-        if (PageTouchesContain(pointerId))
+        if (_pageSwipe.ContainsTouch(pointerId))
             CancelPageNavigation();
-        if (_dockPointerPress.active && _dockPointerPress.pointerId == pointerId)
+        if (_dockPointerPress.phase != DockPressPhase::Idle && _dockPointerPress.pointerId == pointerId)
             _dockPointerPress = DockPress{};
         return 0;
     }
@@ -6639,9 +6491,9 @@ LRESULT Application::HandleMessage(HWND window, UINT message, WPARAM wParam, LPA
             EvaluateDockHolds();
             break;
         case WM_WINDOWPOSCHANGED:
-            // A placement, a reveal, a hide, a slide step, and a drag preview move the window under _dockResizing: the
-            // placement reports its move itself, and the others send nothing to the shell.
-            if (_dockAppBar.registered && ! _dockResizing)
+            // A placement, a reveal, a hide, a slide step, and a drag preview move the window under
+            // _dockResizingDepth: the placement reports its move itself, and the others send nothing to the shell.
+            if (_dockAppBar.registered && _dockResizingDepth == 0)
             {
                 APPBARDATA data{};
                 data.cbSize = sizeof(data);
@@ -6768,8 +6620,11 @@ LRESULT Application::HandleMessage(HWND window, UINT message, WPARAM wParam, LPA
             if (_screenshotWorker.joinable())
             {
                 _screenshotWorker.join();
-                _screenshot.result   = _screenshotWorkerResult;
-                _screenshot.complete = true;
+                _screenshot.result = _screenshotWorkerResult;
+                if (_screenshot.IsActive())
+                {
+                    _screenshot.phase = ScreenshotPhase::Completed;
+                }
             }
             return 0;
         case PluginHost::kDataSnapshotInvalidateMessage:
@@ -6807,17 +6662,17 @@ LRESULT Application::HandleMessage(HWND window, UINT message, WPARAM wParam, LPA
             return 0;
         }
         case WM_POINTERUPDATE:
-            if (_dockPointerPress.active && _dockPointerPress.revealOnly && _dockPointerPress.pointerId == GET_POINTERID_WPARAM(wParam))
+            if (_dockPointerPress.phase == DockPressPhase::RevealOnly && _dockPointerPress.pointerId == GET_POINTERID_WPARAM(wParam))
             {
                 return 0;
             }
             OnPointerUpdate(window, wParam, lParam);
-            return _pagePanStarted ? 1 : 0;
+            return _pageSwipe.IsPanning() ? 1 : 0;
         case WM_POINTERUP:
         {
             const UINT32 pointerId = GET_POINTERID_WPARAM(wParam);
-            const bool recorded    = _dockPointerPress.active && _dockPointerPress.pointerId == pointerId;
-            if (! recorded || ! _dockPointerPress.revealOnly)
+            const bool recorded    = _dockPointerPress.phase != DockPressPhase::Idle && _dockPointerPress.pointerId == pointerId;
+            if (! recorded || _dockPointerPress.phase != DockPressPhase::RevealOnly)
             {
                 OnPointerUp(window, wParam, lParam);
             }
@@ -6865,7 +6720,7 @@ LRESULT Application::HandleMessage(HWND window, UINT message, WPARAM wParam, LPA
                 EndDockResize();
                 return 0;
             }
-            if (DockHiddenOrHiding() || (press.active && press.revealOnly))
+            if (DockHiddenOrHiding() || press.phase == DockPressPhase::RevealOnly)
             {
                 return 0;
             }
@@ -6923,10 +6778,11 @@ LRESULT Application::HandleMessage(HWND window, UINT message, WPARAM wParam, LPA
                                                 RedXePointerKindMouse,
                                                 RedXePointerPhaseMove,
                                                 nullptr);
-                if (_interactiveOwnsPointer)
+                if (_interactivePointer.IsCaptured())
                     return 0;
                 UpdatePageEdgeHover();
-                SetRaiseCloseHovered(_raisedActive && PointInRectInclusive(_raisedLayout.close, POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}));
+                SetRaiseCloseHovered(_widgetRaise.IsRaisedForInputAndState() &&
+                                     PointInRectInclusive(_widgetRaise.Layout().close, POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}));
             }
             return 0;
         case kPageEdgeHoverMessage: UpdatePageEdgeHover(); return 0;
@@ -6941,7 +6797,7 @@ LRESULT Application::HandleMessage(HWND window, UINT message, WPARAM wParam, LPA
                         SetCursor(LoadCursorW(nullptr, DockEdgeIsHorizontal(_dock.edge) ? IDC_SIZENS : IDC_SIZEWE));
                         return TRUE;
                     }
-                    if (_raisedActive && PointInRectInclusive(_raisedLayout.close, cursor))
+                    if (_widgetRaise.IsRaisedForInputAndState() && PointInRectInclusive(_widgetRaise.Layout().close, cursor))
                     {
                         SetCursor(LoadCursorW(nullptr, IDC_HAND));
                         return TRUE;
@@ -6999,7 +6855,7 @@ LRESULT Application::HandleMessage(HWND window, UINT message, WPARAM wParam, LPA
                 // Capture taken away mid-drag (Alt+Tab, a modal): keep the size reached so far and commit it.
                 EndDockResize();
             }
-            if (_interactiveOwnsPointer && _interactivePointerKind == RedXePointerKindMouse && reinterpret_cast<HWND>(lParam) != window)
+            if (_interactivePointer.IsCaptured() && _interactivePointer.kind == RedXePointerKindMouse && reinterpret_cast<HWND>(lParam) != window)
                 CancelInteractivePointer();
             break;
         case WM_GETMINMAXINFO:
@@ -7040,7 +6896,7 @@ LRESULT Application::HandleMessage(HWND window, UINT message, WPARAM wParam, LPA
                 return 0;
             if (wParam == VK_ESCAPE)
             {
-                if (_raisedActive)
+                if (_widgetRaise.CanDismiss(true))
                 {
                     DismissWidgetRaise(true);
                     return 0;
@@ -7134,7 +6990,7 @@ LRESULT Application::OnSize(HWND window, UINT width, UINT height, bool minimized
         return 0;
     }
     DismissWidgetRaise(false);
-    if (_pagePointerActive || _pagePanStarted || _pageSettleActive || _pageCurrentOffset != 0)
+    if (_pageSwipe.IsInProgress())
     {
         CancelPageNavigation();
     }

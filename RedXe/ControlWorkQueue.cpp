@@ -76,37 +76,40 @@ void ControlWorkQueue::Worker() noexcept
         {
             if (_stop.is_signaled())
                 return;
-            size_t selected   = Capacity;
+            Slot* running     = nullptr;
             uint64_t queuedAt = 0;
-            wil::com_ptr_nothrow<IRedXeControlWork> work;
             {
                 const auto guard = wil::AcquireSRWLockExclusive(&_lock);
+                if (_stop.is_signaled())
+                    return;
                 for (size_t offset = 1; offset <= _slots.size(); ++offset)
                 {
                     const size_t i = (_lastSelected + offset) % Capacity;
                     if (_slots[i].state != State::Queued)
                         continue;
-                    selected        = i;
                     _lastSelected   = i;
                     queuedAt        = _slots[i].queuedAt;
                     _slots[i].state = State::Running;
-                    work            = _slots[i].work;
+                    running         = &_slots[i];
                     break;
                 }
             }
-            if (! work)
+            if (! running)
                 break;
             const uint64_t age   = GetTickCount64() - queuedAt;
             const HRESULT result = FAILED(apartment) ? apartment
                                    : age >= 3000     ? HRESULT_FROM_WIN32(ERROR_TIMEOUT)
-                                                     : work->Run(_stop.get(), static_cast<uint32_t>(3000 - age));
+                                                     : running->work->Run(_stop.get(), static_cast<uint32_t>(3000 - age));
+            bool notify          = false;
             {
-                const auto guard        = wil::AcquireSRWLockExclusive(&_lock);
-                _slots[selected].result = result;
-                _slots[selected].state  = State::Complete;
-                _completed.store(true, std::memory_order_release);
+                const auto guard = wil::AcquireSRWLockExclusive(&_lock);
+                running->result  = result;
+                running->state   = State::Complete;
+                notify           = ! _stop.is_signaled();
+                if (notify)
+                    _completed.store(true, std::memory_order_release);
             }
-            if (_notify)
+            if (notify && _notify)
                 _notify(_context);
         }
     }
@@ -148,8 +151,9 @@ void ControlWorkQueue::Stop() noexcept
     // All COM references are released on the owning UI thread, after the last worker borrow is gone.
     _slots = {};
     _completed.store(false, std::memory_order_release);
-    _notify  = nullptr;
-    _context = nullptr;
+    _lastSelected = Capacity - 1;
+    _notify       = nullptr;
+    _context      = nullptr;
     _ready.reset();
     _stop.reset();
 }

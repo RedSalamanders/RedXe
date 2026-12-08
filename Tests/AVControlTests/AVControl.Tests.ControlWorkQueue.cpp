@@ -105,5 +105,111 @@ uint32_t RunControlWorkQueueTests()
     Check(GetTickCount64() - beforeStop < 1000, "cancellation drains an event-blocked device unit");
     queue.DrainCompletions();
     Check(blocked->completions == 0, "shutdown never invokes stale UI completions");
+
+    // Existing identity/RAII/reference traits intentionally delete these implicit operations.
+    // Preserve aggregate and overload behavior. Owner: repository maintainers; review: 2027-01-31.
+#pragma warning(push)
+#pragma warning(disable : 4625 4626 5026 5027)
+    class ReleaseProbeWork final : public IRedXeControlWork
+    {
+    public:
+        ReleaseProbeWork(std::atomic<DWORD>& destroyedOnThread, HANDLE completedEvent) noexcept
+            : _destroyedOnThread(destroyedOnThread),
+              _completedEvent(completedEvent)
+        {
+        }
+        ~ReleaseProbeWork()
+        {
+            _destroyedOnThread.store(GetCurrentThreadId(), std::memory_order_release);
+        }
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) noexcept override
+        {
+            if (! object)
+            {
+                return E_POINTER;
+            }
+            *object = nullptr;
+            if (riid == __uuidof(IUnknown) || riid == __uuidof(IRedXeControlWork))
+            {
+                *object = static_cast<IRedXeControlWork*>(this);
+                AddRef();
+                return S_OK;
+            }
+            return E_NOINTERFACE;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() noexcept override
+        {
+            return _refs.fetch_add(1, std::memory_order_relaxed) + 1;
+        }
+        ULONG STDMETHODCALLTYPE Release() noexcept override
+        {
+            const ULONG remaining = _refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
+            if (remaining == 0)
+            {
+                delete this;
+            }
+            return remaining;
+        }
+        HRESULT STDMETHODCALLTYPE Run(HANDLE, uint32_t) noexcept override
+        {
+            return S_OK;
+        }
+        void STDMETHODCALLTYPE Complete(HRESULT) noexcept override
+        {
+            if (_completedEvent)
+            {
+                (void)SetEvent(_completedEvent);
+            }
+        }
+
+    private:
+        std::atomic<ULONG> _refs{1};
+        std::atomic<DWORD>& _destroyedOnThread;
+        HANDLE _completedEvent = nullptr;
+    };
+#pragma warning(pop)
+
+    const DWORD ownerThreadId  = GetCurrentThreadId();
+    bool releasedOnOwnerThread = true;
+    ResetEvent(notification.get());
+    Check(queue.Start(notify, notification.get()) == S_OK, "queue starts for UI release check");
+    for (int iteration = 0; iteration < 25; ++iteration)
+    {
+        wil::unique_event_nothrow completedEvent;
+        if (FAILED(completedEvent.create(wil::EventOptions::ManualReset)))
+        {
+            releasedOnOwnerThread = false;
+            break;
+        }
+        std::atomic<DWORD> destroyedOnThread{0};
+        {
+            wil::com_ptr_nothrow<ReleaseProbeWork> item;
+            item.attach(new (std::nothrow) ReleaseProbeWork(destroyedOnThread, completedEvent.get()));
+            if (! item || queue.Enqueue(item.get()) != S_OK)
+            {
+                releasedOnOwnerThread = false;
+                break;
+            }
+            if (WaitForSingleObject(notification.get(), 2'000) != WAIT_OBJECT_0)
+            {
+                releasedOnOwnerThread = false;
+                break;
+            }
+            ResetEvent(notification.get());
+            queue.DrainCompletions();
+            if (WaitForSingleObject(completedEvent.get(), 100) != WAIT_OBJECT_0)
+            {
+                releasedOnOwnerThread = false;
+                break;
+            }
+        }
+        if (destroyedOnThread.load(std::memory_order_acquire) != ownerThreadId)
+        {
+            releasedOnOwnerThread = false;
+            break;
+        }
+    }
+    queue.Stop();
+    Check(releasedOnOwnerThread, "completed control work final COM Release always runs on UI thread");
     return queueChecks;
 }

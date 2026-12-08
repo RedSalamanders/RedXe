@@ -19,7 +19,7 @@ HRESULT TrayIcon::Show(HINSTANCE instance, HWND commandTarget) noexcept
     _addRetries = 0;
     if (_window)
     {
-        return _iconAdded || AddIconOrRetry() ? S_OK : S_FALSE;
+        return Added() || AddIconOrRetry() ? S_OK : S_FALSE;
     }
     _instance = instance;
     if (! _classRegistered)
@@ -57,8 +57,8 @@ void TrayIcon::Hide() noexcept
 {
     // The owner deletes the icon on WM_DESTROY, and its destruction kills a pending retry.
     _window.reset();
-    _iconAdded  = false;
-    _addRetries = 0;
+    _registrationState = TrayRegistrationState::Hidden;
+    _addRetries        = 0;
     _icon.reset();
     if (_classRegistered)
     {
@@ -111,9 +111,10 @@ bool TrayIcon::AddIcon() noexcept
     // add, and the update too, since the icon an update finds may come from an add whose version was never set (one
     // that landed after its call timed out). The icon counts as added only once it is set: an icon left on version 0
     // would never open its menu, so a retry repairs it.
-    data.uVersion = NOTIFYICON_VERSION_4;
-    _iconAdded    = listed && _shellNotify(NIM_SETVERSION, &data) != FALSE;
-    return _iconAdded;
+    data.uVersion      = NOTIFYICON_VERSION_4;
+    const bool added   = listed && _shellNotify(NIM_SETVERSION, &data) != FALSE;
+    _registrationState = added ? TrayRegistrationState::Added : TrayRegistrationState::WaitingForTaskbar;
+    return added;
 }
 
 bool TrayIcon::TaskbarExists() noexcept
@@ -123,10 +124,13 @@ bool TrayIcon::TaskbarExists() noexcept
 
 bool TrayIcon::AddIconOrRetry() noexcept
 {
+    if (_window)
+    {
+        (void)KillTimer(_window.get(), kAddRetryTimerId);
+    }
     if (AddIcon())
     {
         _addRetries = 0;
-        (void)KillTimer(_window.get(), kAddRetryTimerId);
         return true;
     }
     // Without a taskbar the add waits for TaskbarCreated. A running taskbar that refused it (Explorer busy, typically
@@ -135,6 +139,11 @@ bool TrayIcon::AddIconOrRetry() noexcept
     if (_window && delay != 0 && _taskbarExists() && SetTimer(_window.get(), kAddRetryTimerId, delay, nullptr) != 0)
     {
         ++_addRetries;
+        _registrationState = TrayRegistrationState::RetryScheduled;
+    }
+    else
+    {
+        _registrationState = _window ? TrayRegistrationState::WaitingForTaskbar : TrayRegistrationState::Hidden;
     }
     return false;
 }
@@ -149,8 +158,12 @@ void TrayIcon::RemoveIcon() noexcept
         data.hWnd   = _window.get();
         data.uID    = kIconId;
         (void)_shellNotify(NIM_DELETE, &data);
+        _registrationState = TrayRegistrationState::WaitingForTaskbar;
     }
-    _iconAdded = false;
+    else
+    {
+        _registrationState = TrayRegistrationState::Hidden;
+    }
 }
 
 wil::unique_hicon TrayIcon::LoadIconForDpi() const noexcept
@@ -272,7 +285,7 @@ LRESULT TrayIcon::HandleMessage(HWND window, UINT message, WPARAM wParam, LPARAM
     {
         // A new taskbar knows no icon: Explorer restarted, or started after RedXe at sign-in. The icon is loaded again
         // for the display scale the new taskbar has, and the retries start over.
-        _iconAdded = false;
+        _registrationState = TrayRegistrationState::WaitingForTaskbar;
         _icon.reset();
         _addRetries = 0;
         PostAddResult(AddIconOrRetry());
@@ -284,7 +297,7 @@ LRESULT TrayIcon::HandleMessage(HWND window, UINT message, WPARAM wParam, LPARAM
             if (wParam == kAddRetryTimerId)
             {
                 (void)KillTimer(window, kAddRetryTimerId);
-                if (! _iconAdded)
+                if (_registrationState == TrayRegistrationState::RetryScheduled)
                 {
                     PostAddResult(AddIconOrRetry());
                 }
@@ -305,7 +318,7 @@ LRESULT TrayIcon::HandleMessage(HWND window, UINT message, WPARAM wParam, LPARAM
             // every NIM_ADD needs and a NIM_MODIFY does not. An icon not added yet takes the image with its next add.
             if (wil::unique_hicon icon = LoadIconForDpi())
             {
-                if (_iconAdded)
+                if (Added())
                 {
                     NOTIFYICONDATAW data{};
                     data.cbSize = sizeof(data);
@@ -323,7 +336,8 @@ LRESULT TrayIcon::HandleMessage(HWND window, UINT message, WPARAM wParam, LPARAM
             {
                 (void)_window.release();
             }
-            _iconAdded = false;
+            _registrationState = TrayRegistrationState::Hidden;
+            _addRetries        = 0;
             SetWindowLongPtrW(window, GWLP_USERDATA, 0);
             return DefWindowProcW(window, message, wParam, lParam);
         default: break;

@@ -4335,6 +4335,41 @@ void ActAtCommit(SettingsWritePhase phase, void* context) noexcept
         return E_FAIL;
     }
 }
+
+HRESULT ValidateSettingsReloadState() noexcept
+{
+    SettingsReloadState state;
+    if (state.Phase() != SettingsReloadPhase::Idle || state.IsDeferred())
+    {
+        return E_FAIL;
+    }
+    state.DeferInSizeMove();
+    if (state.Phase() != SettingsReloadPhase::DeferredInSizeMove || ! state.IsDeferred())
+    {
+        return E_FAIL;
+    }
+    SettingsReloadStamp stampA{};
+    stampA.lastWriteTime       = 100;
+    stampA.fileSize            = 200;
+    stampA.hasExtendedIdentity = true;
+    stampA.volumeSerialNumber  = 7;
+    stampA.fileId[0]           = 42;
+    SettingsReloadStamp stampB = stampA;
+    stampB.lastWriteTime       = 101;
+
+    state.DeferMinimized(stampA);
+    if (state.Phase() != SettingsReloadPhase::DeferredMinimized || ! state.IsDeferred() || ! state.MatchesDeferredMinimized(stampA) ||
+        state.MatchesDeferredMinimized(stampB))
+    {
+        return E_FAIL;
+    }
+    state.Clear();
+    if (state.Phase() != SettingsReloadPhase::Idle || state.IsDeferred() || state.MatchesDeferredMinimized(stampA))
+    {
+        return E_FAIL;
+    }
+    return S_OK;
+}
 } // namespace
 
 int wmain()
@@ -4371,7 +4406,8 @@ int wmain()
                        {L"persist write gate", ValidatePersistWriteGate},
                        {L"persist commit guard", ValidatePersistCommitGuard},
                        {L"persist deferral notice", ValidateDeferredNoticeSettles},
-                       {L"live reload no write", ValidateLiveReloadNoWrite}};
+                       {L"live reload no write", ValidateLiveReloadNoWrite},
+                       {L"settings reload state", ValidateSettingsReloadState}};
     for (const auto& test : tests)
     {
         const HRESULT result = test.run();

@@ -766,6 +766,17 @@ enum class DockRevealState : uint8_t
     RevealPending,
 };
 
+enum class DockAutohidePhase : uint8_t
+{
+    SettledFull = 0,
+    HideDelayArmed,
+    SlidingToStrip,
+    SettledStrip,
+    RevealDwellArmed,
+    SlidingToFull,
+    DraggingThickness,
+};
+
 enum class DockRevealEvent : uint8_t
 {
     // A real mouse move inside the strip while hidden (touch-synthesized mouse messages are not this event).
@@ -824,6 +835,31 @@ struct DockHolds final
 [[nodiscard]] constexpr bool DockStateShowsStrip(DockRevealState state) noexcept
 {
     return state == DockRevealState::Hidden || state == DockRevealState::RevealPending;
+}
+
+[[nodiscard]] constexpr DockAutohidePhase ResolveDockAutohidePhase(DockRevealState reveal, bool slideActive, bool resizeDragging) noexcept
+{
+    if (resizeDragging)
+    {
+        return DockAutohidePhase::DraggingThickness;
+    }
+    if (slideActive)
+    {
+        return DockStateShowsStrip(reveal) ? DockAutohidePhase::SlidingToStrip : DockAutohidePhase::SlidingToFull;
+    }
+    switch (reveal)
+    {
+        case DockRevealState::Revealed: return DockAutohidePhase::SettledFull;
+        case DockRevealState::HidePending: return DockAutohidePhase::HideDelayArmed;
+        case DockRevealState::Hidden: return DockAutohidePhase::SettledStrip;
+        case DockRevealState::RevealPending: return DockAutohidePhase::RevealDwellArmed;
+        default: return DockAutohidePhase::SettledFull;
+    }
+}
+
+[[nodiscard]] constexpr bool DockAutohidePhaseIsCollapsedStrip(DockAutohidePhase phase) noexcept
+{
+    return phase == DockAutohidePhase::SettledStrip || phase == DockAutohidePhase::RevealDwellArmed;
 }
 
 [[nodiscard]] constexpr DockRevealState NextDockRevealState(

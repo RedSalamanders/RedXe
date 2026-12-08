@@ -11,6 +11,7 @@
 #include <d3d11_1.h>
 #include <dxgi1_3.h>
 #include <memory>
+#include <optional>
 #include <windows.h>
 
 #pragma warning(push)
@@ -169,11 +170,14 @@ private:
     size_t _lastFrameChromeQuadCount       = 0;
     HostChromeResources _hostChrome;
     HostChromeState _hostChromeState{};
-    bool _raisedOverlayActive  = false;
-    size_t _raisedOverlayIndex = SIZE_MAX;
-    RECT _raisedContent{};
-    SIZE _raisedTargetSize{};
-    D3D11_VIEWPORT _raisedViewport{};
+    struct RaisedOverlayState final
+    {
+        size_t index = SIZE_MAX;
+        RECT content{};
+        SIZE targetSize{};
+        D3D11_VIEWPORT viewport{};
+    };
+    std::optional<RaisedOverlayState> _raisedOverlay;
 
     std::array<D3D11_VIEWPORT, kMaximumWidgetViewports> _widgetViewports{};
     std::array<D3D11_VIEWPORT, kMaximumWidgetViewports> _transitionWidgetViewports{};

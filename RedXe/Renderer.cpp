@@ -71,13 +71,9 @@ void Renderer::Shutdown() noexcept
     _dpi                            = USER_DEFAULT_SCREEN_DPI;
     _lastFrameWidgetCount           = 0;
     _lastFrameSuccessfulWidgetCount = 0;
-    _raisedOverlayActive            = false;
-    _raisedOverlayIndex             = SIZE_MAX;
-    _raisedContent                  = {};
-    _raisedTargetSize               = {};
-    _raisedViewport                 = {};
-    _lastLoggedRenderFailure        = {};
-    _failedWidgetMask               = 0;
+    _raisedOverlay.reset();
+    _lastLoggedRenderFailure = {};
+    _failedWidgetMask        = 0;
 }
 
 HRESULT Renderer::DropTransitionDashboard() noexcept
@@ -203,9 +199,13 @@ HRESULT Renderer::AdoptPrimaryDashboard(DashboardHost& dashboardHost) noexcept
             if (_pagePreparationProbe->Empty())
                 _pagePreparationProbe.reset();
         }
-        _transitionDashboardHost      = nullptr;
-        _transitionWidgetsDeviceReady = false;
-        return (_width == 0 || _height == 0) ? S_OK : UpdateCachedViewports();
+        if (_transitionDashboardHost)
+        {
+            const HRESULT dropped = DropTransitionDashboard();
+            if (FAILED(dropped))
+                return dropped;
+        }
+        return UpdateCachedViewports();
     }
 
     const bool keepDevice      = _transitionDashboardHost == &dashboardHost && _transitionWidgetsDeviceReady;
@@ -232,7 +232,8 @@ HRESULT Renderer::AdoptPrimaryDashboard(DashboardHost& dashboardHost) noexcept
         _widgetTargetSizes     = incomingTargets;
     }
 
-    HRESULT result = S_OK;
+    HRESULT result            = S_OK;
+    bool primaryDeviceCreated = false;
     if (keepDevice)
     {
         result = UpdateCachedViewports();
@@ -243,7 +244,8 @@ HRESULT Renderer::AdoptPrimaryDashboard(DashboardHost& dashboardHost) noexcept
         result                 = NotifyDeviceCreated();
         if (SUCCEEDED(result))
         {
-            result = UpdateCachedViewports();
+            primaryDeviceCreated = true;
+            result               = UpdateCachedViewports();
         }
         if (SUCCEEDED(result))
         {
@@ -252,7 +254,7 @@ HRESULT Renderer::AdoptPrimaryDashboard(DashboardHost& dashboardHost) noexcept
     }
     if (FAILED(result))
     {
-        if (! keepDevice)
+        if (! keepDevice && primaryDeviceCreated)
         {
             for (size_t index = 0; index < dashboardHost.WidgetCount(); ++index)
             {
@@ -324,28 +326,17 @@ HRESULT Renderer::SetRaisedOverlay(size_t widgetIndex, const RECT& content, SIZE
     {
         return E_INVALIDARG;
     }
-    _raisedOverlayActive = true;
-    _raisedOverlayIndex  = widgetIndex;
-    _raisedContent       = content;
-    if (targetPixels.cx > 0 && targetPixels.cy > 0)
-    {
-        _raisedTargetSize = targetPixels;
-    }
-    else
-    {
-        _raisedTargetSize = SIZE{content.right - content.left, content.bottom - content.top};
-    }
-    _raisedViewport = {};
+    RaisedOverlayState state{};
+    state.index      = widgetIndex;
+    state.content    = content;
+    state.targetSize = (targetPixels.cx > 0 && targetPixels.cy > 0) ? targetPixels : SIZE{content.right - content.left, content.bottom - content.top};
+    _raisedOverlay   = state;
     return (! _suspended && _width != 0 && _height != 0) ? UpdateCachedViewports() : S_OK;
 }
 
 void Renderer::ClearRaisedOverlay() noexcept
 {
-    _raisedOverlayActive = false;
-    _raisedOverlayIndex  = SIZE_MAX;
-    _raisedContent       = {};
-    _raisedTargetSize    = {};
-    _raisedViewport      = {};
+    _raisedOverlay.reset();
     if (! _suspended && _dashboardHost && _width != 0 && _height != 0)
     {
         (void)UpdateCachedViewports();
@@ -405,6 +396,14 @@ HRESULT Renderer::CreateDeviceResources() noexcept
     const bool primaryVisible    = _dashboardHost && _dashboardHost->WidgetsVisible();
     const bool transitionVisible = _transitionDashboardHost && _transitionDashboardHost->WidgetsVisible();
     ReleaseDeviceResources();
+    bool committed              = false;
+    const auto cleanupOnFailure = wil::scope_exit([this, &committed]() noexcept
+    {
+        if (! committed)
+        {
+            ReleaseDeviceResources();
+        }
+    });
 
     const bool software = _forceWarp || _recoveryWarp;
     HRESULT result      = CreateDevice(software);
@@ -453,6 +452,7 @@ HRESULT Renderer::CreateDeviceResources() noexcept
     if (width == 0 || height == 0)
     {
         _suspended = true;
+        committed  = true;
         return S_OK;
     }
 
@@ -464,6 +464,10 @@ HRESULT Renderer::CreateDeviceResources() noexcept
     if (SUCCEEDED(result) && _transitionDashboardHost)
     {
         result = _transitionDashboardHost->SetWidgetsVisible(transitionVisible);
+    }
+    if (SUCCEEDED(result))
+    {
+        committed = true;
     }
     return result;
 }
@@ -885,12 +889,14 @@ void Renderer::NotifyTargetSizes(RuntimePageCallbackContext* callbacks) noexcept
             SIZE size{static_cast<LONG>(viewport.Width + 0.5f), static_cast<LONG>(viewport.Height + 0.5f)};
             // A raised widget is drawn at its tile and again at the overlay slice in the same frame, so report the
             // larger of the two: the smaller draw is a minification the sampler already handles well.
-            if (includeRaised && _raisedOverlayActive && index == _raisedOverlayIndex)
+            if (includeRaised && _raisedOverlay && index == _raisedOverlay->index)
             {
-                const LONG raisedWidth  = _raisedTargetSize.cx > 0 ? _raisedTargetSize.cx : static_cast<LONG>(_raisedViewport.Width + 0.5f);
-                const LONG raisedHeight = _raisedTargetSize.cy > 0 ? _raisedTargetSize.cy : static_cast<LONG>(_raisedViewport.Height + 0.5f);
-                size.cx                 = std::max(size.cx, raisedWidth);
-                size.cy                 = std::max(size.cy, raisedHeight);
+                const LONG raisedWidth =
+                    _raisedOverlay->targetSize.cx > 0 ? _raisedOverlay->targetSize.cx : static_cast<LONG>(_raisedOverlay->viewport.Width + 0.5f);
+                const LONG raisedHeight =
+                    _raisedOverlay->targetSize.cy > 0 ? _raisedOverlay->targetSize.cy : static_cast<LONG>(_raisedOverlay->viewport.Height + 0.5f);
+                size.cx = std::max(size.cx, raisedWidth);
+                size.cy = std::max(size.cy, raisedHeight);
             }
             if (size.cx <= 0 || size.cy <= 0 || (size.cx == reported[index].cx && size.cy == reported[index].cy && _dpi == reported[index].dpi))
             {
@@ -960,16 +966,19 @@ HRESULT Renderer::UpdateCachedViewports(RuntimePageCallbackContext* callbacks) n
         viewport.MinDepth = 0.0f;
         viewport.MaxDepth = 1.0f;
     }
-    _raisedViewport = {};
-    if (_raisedOverlayActive && _raisedOverlayIndex < _dashboardHost->WidgetCount() && _raisedContent.right > _raisedContent.left &&
-        _raisedContent.bottom > _raisedContent.top)
+    if (_raisedOverlay)
     {
-        _raisedViewport.TopLeftX = static_cast<float>(_raisedContent.left);
-        _raisedViewport.TopLeftY = static_cast<float>(_raisedContent.top);
-        _raisedViewport.Width    = static_cast<float>(_raisedContent.right - _raisedContent.left);
-        _raisedViewport.Height   = static_cast<float>(_raisedContent.bottom - _raisedContent.top);
-        _raisedViewport.MinDepth = 0.0f;
-        _raisedViewport.MaxDepth = 1.0f;
+        _raisedOverlay->viewport = {};
+        if (_raisedOverlay->index < _dashboardHost->WidgetCount() && _raisedOverlay->content.right > _raisedOverlay->content.left &&
+            _raisedOverlay->content.bottom > _raisedOverlay->content.top)
+        {
+            _raisedOverlay->viewport.TopLeftX = static_cast<float>(_raisedOverlay->content.left);
+            _raisedOverlay->viewport.TopLeftY = static_cast<float>(_raisedOverlay->content.top);
+            _raisedOverlay->viewport.Width    = static_cast<float>(_raisedOverlay->content.right - _raisedOverlay->content.left);
+            _raisedOverlay->viewport.Height   = static_cast<float>(_raisedOverlay->content.bottom - _raisedOverlay->content.top);
+            _raisedOverlay->viewport.MinDepth = 0.0f;
+            _raisedOverlay->viewport.MaxDepth = 1.0f;
+        }
     }
     if (_transitionDashboardHost)
     {
@@ -1043,8 +1052,13 @@ HRESULT Renderer::NotifyDeviceCreated() noexcept
     ResetTargetSizes();
     if (_transitionDashboardHost)
     {
-        _transitionWidgetsDeviceReady = false;
-        return SetTransitionDashboard(_transitionDashboardHost);
+        _transitionWidgetsDeviceReady  = false;
+        const HRESULT transitionResult = SetTransitionDashboard(_transitionDashboardHost);
+        if (FAILED(transitionResult))
+        {
+            NotifyDeviceLost();
+            return transitionResult;
+        }
     }
     return S_OK;
 }
@@ -1166,15 +1180,15 @@ HRESULT Renderer::PrepareWidgets(size_t observedWidget, bool* observedChanged, u
                 _context->OMSetRenderTargets(0, nullptr, nullptr);
                 unbound = true;
             }
-            const bool raised          = includeRaised && _raisedOverlayActive && index == _raisedOverlayIndex;
+            const bool raised          = includeRaised && _raisedOverlay && index == _raisedOverlay->index;
             const D3D11_VIEWPORT& tile = viewports[index];
             const RedXeGpuPreparationContext context{
                 sizeof(RedXeGpuPreparationContext),
                 _dpi,
                 static_cast<uint32_t>(std::max(0.0f, tile.Width) + 0.5f),
                 static_cast<uint32_t>(std::max(0.0f, tile.Height) + 0.5f),
-                raised ? static_cast<uint32_t>(_raisedTargetSize.cx > 0 ? _raisedTargetSize.cx : _raisedViewport.Width + 0.5f) : 0U,
-                raised ? static_cast<uint32_t>(_raisedTargetSize.cy > 0 ? _raisedTargetSize.cy : _raisedViewport.Height + 0.5f) : 0U,
+                raised ? static_cast<uint32_t>(_raisedOverlay->targetSize.cx > 0 ? _raisedOverlay->targetSize.cx : _raisedOverlay->viewport.Width + 0.5f) : 0U,
+                raised ? static_cast<uint32_t>(_raisedOverlay->targetSize.cy > 0 ? _raisedOverlay->targetSize.cy : _raisedOverlay->viewport.Height + 0.5f) : 0U,
                 _appearance};
             RuntimePageCallbackContext* const probeContext =
                 _pagePreparationProbe && ! constructionPending ? _pagePreparationProbe->Take(dashboard, static_cast<uint32_t>(index)) : nullptr;
@@ -1207,7 +1221,7 @@ HRESULT Renderer::PrepareWidgets(size_t observedWidget, bool* observedChanged, u
         return S_OK;
     };
     HRESULT result = prepare(_dashboardHost, _widgetViewports, true);
-    if (SUCCEEDED(result) && ! _raisedOverlayActive && _transitionWidgetsDeviceReady)
+    if (SUCCEEDED(result) && ! _raisedOverlay && _transitionWidgetsDeviceReady)
         result = prepare(_transitionDashboardHost, _transitionWidgetViewports, false);
     if (IsDeviceLost(result))
     {
@@ -1333,9 +1347,9 @@ HRESULT Renderer::Render(float elapsedSeconds, float deltaSeconds) noexcept
     {
         return RecoverFrame(chromeResult);
     }
-    if (_raisedOverlayActive && _raisedOverlayIndex < widgetCount && _raisedViewport.Width >= 1.0f && _raisedViewport.Height >= 1.0f)
+    if (_raisedOverlay && _raisedOverlay->index < widgetCount && _raisedOverlay->viewport.Width >= 1.0f && _raisedOverlay->viewport.Height >= 1.0f)
     {
-        const HRESULT raisedResult = drawWidget(_raisedOverlayIndex, _raisedViewport, 1);
+        const HRESULT raisedResult = drawWidget(_raisedOverlay->index, _raisedOverlay->viewport, 1);
         if (IsDeviceLost(raisedResult))
         {
             return RecoverFrame(raisedResult);
@@ -1358,7 +1372,7 @@ HRESULT Renderer::Render(float elapsedSeconds, float deltaSeconds) noexcept
     }
     _failedWidgetMask = failedWidgets;
 
-    if (! _raisedOverlayActive && _transitionDashboardHost && _transitionWidgetsDeviceReady)
+    if (! _raisedOverlay && _transitionDashboardHost && _transitionWidgetsDeviceReady)
     {
         for (size_t index = 0; index < _transitionDashboardHost->WidgetCount(); ++index)
         {
@@ -1416,23 +1430,23 @@ size_t Renderer::LastFrameSuccessfulWidgetCount() const noexcept
 
 bool Renderer::HasRaisedOverlay() const noexcept
 {
-    return _raisedOverlayActive;
+    return _raisedOverlay.has_value();
 }
 
 size_t Renderer::RaisedOverlayIndex() const noexcept
 {
-    return _raisedOverlayIndex;
+    return _raisedOverlay ? _raisedOverlay->index : SIZE_MAX;
 }
 
 RECT Renderer::RaisedContentRect() const noexcept
 {
-    return _raisedContent;
+    return _raisedOverlay ? _raisedOverlay->content : RECT{};
 }
 
 HRESULT Renderer::PresentFrame() noexcept
 {
     _lastPresentResult = _swapChain->Present(1, 0);
-    if (_lastPresentResult == S_OK)
+    if (SUCCEEDED(_lastPresentResult) && _lastPresentResult != S_FALSE)
         _recoveryAttempts = 0;
     return IsDeviceLost(_lastPresentResult) ? RecoverFrame(_lastPresentResult) : _lastPresentResult;
 }
