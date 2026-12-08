@@ -121,4 +121,51 @@ void TestContinuousFramePacing(bool& success) noexcept
     Check(WaitForSingleObject(waiter.Handle(), 0) == WAIT_TIMEOUT, L"the completed timer is auto-reset and has no periodic signal", success);
     waiter.Reset();
     Check(! waiter.Handle(), L"disabling the cap releases its timer", success);
+
+    // Explicit presentation outcomes separate completed, skipped (e.g. DXGI_STATUS_OCCLUDED), rebuilt, and failed frames.
+    const PresentationFollowUp completedThirty = EvaluatePresentationOutcome(PresentationOutcome::Completed, true, ContinuousFrameRate::Thirty, true);
+    const PresentationFollowUp completedStatic = EvaluatePresentationOutcome(PresentationOutcome::Completed, true, ContinuousFrameRate::Thirty, false);
+    const PresentationFollowUp rebuiltThirty   = EvaluatePresentationOutcome(PresentationOutcome::Rebuilt, false, ContinuousFrameRate::Thirty, true);
+    const PresentationFollowUp skippedDirty    = EvaluatePresentationOutcome(PresentationOutcome::Skipped, true, ContinuousFrameRate::Thirty, true);
+    const PresentationFollowUp skippedClean    = EvaluatePresentationOutcome(PresentationOutcome::Skipped, false, ContinuousFrameRate::Display, false);
+    const PresentationFollowUp failedFrame     = EvaluatePresentationOutcome(PresentationOutcome::Failed, true, ContinuousFrameRate::Thirty, true);
+    Check(! completedThirty.nextFrameInvalidated && completedThirty.refreshScheduledDeadline && completedThirty.advanceContinuousPacer &&
+              ! completedThirty.waitForMessageBeforeRetry && ! completedStatic.advanceContinuousPacer && rebuiltThirty.nextFrameInvalidated &&
+              ! rebuiltThirty.refreshScheduledDeadline && ! rebuiltThirty.advanceContinuousPacer && ! rebuiltThirty.waitForMessageBeforeRetry &&
+              skippedDirty.nextFrameInvalidated && ! skippedDirty.refreshScheduledDeadline && ! skippedDirty.advanceContinuousPacer &&
+              skippedDirty.waitForMessageBeforeRetry && ! skippedClean.nextFrameInvalidated && skippedClean.waitForMessageBeforeRetry &&
+              failedFrame.nextFrameInvalidated && ! failedFrame.refreshScheduledDeadline && ! failedFrame.advanceContinuousPacer &&
+              ! failedFrame.waitForMessageBeforeRetry,
+          L"presentation outcomes map completed, rebuilt, skipped, and failed follow-up actions explicitly",
+          success);
+
+    // Admission gating and skipped->resume->completed transitions preserve pending invalidation and never advance pacing prematurely.
+    ContinuousFramePacer sessionPacer;
+    const auto t0 = Clock::time_point{100ms};
+    HostFrameState sessionFrame{true, true, false, false, true, true, false, false, false, true};
+    Check(SelectHostFrameAction(HostFrameState{false, true, false, false, true, true, false, false, false, true}) == HostFrameAction::WaitForMessage &&
+              SelectHostFrameAction(HostFrameState{true, true, true, false, true, true, false, false, false, true}) == HostFrameAction::WaitForMessage &&
+              SelectHostFrameAction(HostFrameState{true, true, false, true, true, true, false, false, false, true}) == HostFrameAction::WaitForMessage &&
+              SelectHostFrameAction(HostFrameState{true, true, false, false, true, true, false, false, false, false}) == HostFrameAction::WaitForMessage,
+          L"hidden, suspended, cloaked, and unavailable session states block frame admission",
+          success);
+    const PresentationFollowUp occludedFollowUp = EvaluatePresentationOutcome(
+        PresentationOutcome::Skipped, sessionFrame.frameInvalidated, ContinuousFrameRate::Thirty, sessionFrame.continuousFramesRequired);
+    sessionFrame.frameInvalidated = occludedFollowUp.nextFrameInvalidated;
+    if (! occludedFollowUp.advanceContinuousPacer)
+    {
+        sessionPacer.Reset();
+    }
+    const bool afterSkipStillInvalidated = sessionFrame.frameInvalidated && sessionPacer.Remaining(t0) == 0ns && occludedFollowUp.waitForMessageBeforeRetry &&
+                                           SelectHostFrameAction(sessionFrame) == HostFrameAction::Render;
+    const PresentationFollowUp resumedFollowUp = EvaluatePresentationOutcome(
+        PresentationOutcome::Completed, sessionFrame.frameInvalidated, ContinuousFrameRate::Thirty, sessionFrame.continuousFramesRequired);
+    sessionFrame.frameInvalidated = resumedFollowUp.nextFrameInvalidated;
+    if (resumedFollowUp.advanceContinuousPacer)
+    {
+        sessionPacer.Presented(t0);
+    }
+    Check(afterSkipStillInvalidated && ! sessionFrame.frameInvalidated && resumedFollowUp.refreshScheduledDeadline && sessionPacer.Remaining(t0 + 10ms) > 0ns,
+          L"skipped presentation preserves pending invalidation without advancing pacing until a completed presentation",
+          success);
 }

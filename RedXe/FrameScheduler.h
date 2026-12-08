@@ -15,6 +15,61 @@ enum class HostFrameAction
     Render,
 };
 
+enum class PresentationOutcome : uint8_t
+{
+    Completed = 0,
+    Skipped,
+    Rebuilt,
+    Failed,
+};
+
+struct PresentationFollowUp final
+{
+    bool nextFrameInvalidated      = false;
+    bool refreshScheduledDeadline  = false;
+    bool advanceContinuousPacer    = false;
+    bool waitForMessageBeforeRetry = false;
+};
+
+[[nodiscard]] constexpr PresentationFollowUp EvaluatePresentationOutcome(PresentationOutcome outcome,
+                                                                         bool frameInvalidated,
+                                                                         ContinuousFrameRate rate,
+                                                                         bool continuousFramesRequired) noexcept
+{
+    switch (outcome)
+    {
+        case PresentationOutcome::Completed:
+            return {
+                .nextFrameInvalidated      = false,
+                .refreshScheduledDeadline  = true,
+                .advanceContinuousPacer    = (rate == ContinuousFrameRate::Thirty && continuousFramesRequired),
+                .waitForMessageBeforeRetry = false,
+            };
+        case PresentationOutcome::Rebuilt:
+            return {
+                .nextFrameInvalidated      = true,
+                .refreshScheduledDeadline  = false,
+                .advanceContinuousPacer    = false,
+                .waitForMessageBeforeRetry = false,
+            };
+        case PresentationOutcome::Skipped:
+            return {
+                .nextFrameInvalidated      = frameInvalidated,
+                .refreshScheduledDeadline  = false,
+                .advanceContinuousPacer    = false,
+                .waitForMessageBeforeRetry = true,
+            };
+        case PresentationOutcome::Failed:
+        default:
+            return {
+                .nextFrameInvalidated      = frameInvalidated,
+                .refreshScheduledDeadline  = false,
+                .advanceContinuousPacer    = false,
+                .waitForMessageBeforeRetry = false,
+            };
+    }
+}
+
 struct PresentationSession final
 {
     bool connected = true;

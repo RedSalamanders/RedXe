@@ -61,13 +61,17 @@ void Renderer::SetDockPresentation(bool enabled, UINT width, UINT height) noexce
 void Renderer::Shutdown() noexcept
 {
     ReleaseDeviceResources();
-    _window                         = nullptr;
-    _dashboardHost                  = nullptr;
-    _transitionDashboardHost        = nullptr;
-    _forceWarp                      = false;
-    _recoveryWarp                   = false;
-    _recoveryAttempts               = 0;
-    _lastPresentResult              = E_UNEXPECTED;
+    _window                  = nullptr;
+    _dashboardHost           = nullptr;
+    _transitionDashboardHost = nullptr;
+    _forceWarp               = false;
+    _recoveryWarp            = false;
+    _recoveryAttempts        = 0;
+    _lastPresentResult       = E_UNEXPECTED;
+    _lastPresentationOutcome = PresentationOutcome::Skipped;
+#if defined(REDXE_HOST_PLUGIN_TESTS)
+    _presentResultOverride.reset();
+#endif
     _dpi                            = USER_DEFAULT_SCREEN_DPI;
     _lastFrameWidgetCount           = 0;
     _lastFrameSuccessfulWidgetCount = 0;
@@ -1230,18 +1234,27 @@ HRESULT Renderer::PrepareWidgets(size_t observedWidget, bool* observedChanged, u
     return result;
 }
 
-HRESULT Renderer::Render(float elapsedSeconds, float deltaSeconds) noexcept
+HRESULT Renderer::Render(float elapsedSeconds, float deltaSeconds, PresentationOutcome* outcome) noexcept
 {
+    const auto publishOutcome       = wil::scope_exit([this, outcome]() noexcept
+    {
+        if (outcome)
+        {
+            *outcome = _lastPresentationOutcome;
+        }
+    });
     _lastFrameWidgetCount           = 0;
     _lastFrameSuccessfulWidgetCount = 0;
     _lastFrameChromeQuadCount       = 0;
     if (_suspended)
     {
+        _lastPresentationOutcome = PresentationOutcome::Skipped;
         return S_OK;
     }
     if (! _context || ! _swapChain || ! _renderTarget || ! _dashboardHost || ! _gpuWidgetsDeviceReady || ! std::isfinite(elapsedSeconds) ||
         ! std::isfinite(deltaSeconds) || elapsedSeconds < 0.0f || deltaSeconds < 0.0f)
     {
+        _lastPresentationOutcome = PresentationOutcome::Failed;
         return E_UNEXPECTED;
     }
 
@@ -1445,15 +1458,27 @@ RECT Renderer::RaisedContentRect() const noexcept
 
 HRESULT Renderer::PresentFrame() noexcept
 {
+#if defined(REDXE_HOST_PLUGIN_TESTS)
+    _lastPresentResult = _presentResultOverride ? *_presentResultOverride : _swapChain->Present(1, 0);
+#else
     _lastPresentResult = _swapChain->Present(1, 0);
-    if (SUCCEEDED(_lastPresentResult) && _lastPresentResult != S_FALSE)
+#endif
+    if (IsDeviceLost(_lastPresentResult))
+    {
+        return RecoverFrame(_lastPresentResult);
+    }
+    _lastPresentationOutcome = ClassifyPresentResult(_lastPresentResult);
+    if (_lastPresentationOutcome == PresentationOutcome::Completed)
+    {
         _recoveryAttempts = 0;
-    return IsDeviceLost(_lastPresentResult) ? RecoverFrame(_lastPresentResult) : _lastPresentResult;
+    }
+    return _lastPresentResult;
 }
 
 HRESULT Renderer::RecoverFrame(HRESULT cause) noexcept
 {
-    const HRESULT recovery = RecoverDevice(cause);
+    const HRESULT recovery   = RecoverDevice(cause);
+    _lastPresentationOutcome = SUCCEEDED(recovery) ? PresentationOutcome::Rebuilt : PresentationOutcome::Failed;
     return SUCCEEDED(recovery) ? S_FALSE : recovery;
 }
 

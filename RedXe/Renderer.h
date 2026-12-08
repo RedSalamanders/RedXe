@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AdapterSelection.h"
+#include "FrameScheduler.h"
 #include "HostChrome.h"
 #include "PlugInterfaces/Widget.h"
 #include "RuntimeProbe.h"
@@ -67,7 +68,23 @@ public:
     [[nodiscard]] const HostChromeState& HostChromeStateView() const noexcept;
     [[nodiscard]] const HostChromeResources& HostChrome() const noexcept;
     [[nodiscard]] size_t LastFrameChromeQuadCount() const noexcept;
-    HRESULT Render(float elapsedSeconds, float deltaSeconds) noexcept;
+    [[nodiscard]] static constexpr PresentationOutcome ClassifyPresentResult(HRESULT presentResult) noexcept
+    {
+        if (presentResult == S_OK)
+        {
+            return PresentationOutcome::Completed;
+        }
+        if (presentResult == S_FALSE)
+        {
+            return PresentationOutcome::Rebuilt;
+        }
+        return SUCCEEDED(presentResult) ? PresentationOutcome::Skipped : PresentationOutcome::Failed;
+    }
+    HRESULT Render(float elapsedSeconds, float deltaSeconds, PresentationOutcome* outcome = nullptr) noexcept;
+    [[nodiscard]] PresentationOutcome LastPresentationOutcome() const noexcept
+    {
+        return _lastPresentationOutcome;
+    }
     // Separate from Render: dirty retained controls may prepare their bounded resources here.
     HRESULT PrepareWidgets(size_t observedWidget = SIZE_MAX, bool* observedChanged = nullptr, uint64_t* changedWidgets = nullptr) noexcept;
     // UI-thread cached value supplied by Application; no registry/system-color queries in Prepare/Render.
@@ -150,10 +167,14 @@ private:
     DashboardHost* _dashboardHost           = nullptr;
     DashboardHost* _transitionDashboardHost = nullptr;
     std::unique_ptr<RuntimePagePreparationProbe> _pagePreparationProbe;
-    bool _forceWarp                    = false;
-    bool _recoveryWarp                 = false;
-    uint32_t _recoveryAttempts         = 0;
-    HRESULT _lastPresentResult         = E_UNEXPECTED;
+    bool _forceWarp                              = false;
+    bool _recoveryWarp                           = false;
+    uint32_t _recoveryAttempts                   = 0;
+    HRESULT _lastPresentResult                   = E_UNEXPECTED;
+    PresentationOutcome _lastPresentationOutcome = PresentationOutcome::Skipped;
+#if defined(REDXE_HOST_PLUGIN_TESTS)
+    std::optional<HRESULT> _presentResultOverride;
+#endif
     bool _dockPresentation             = false;
     UINT _dockWidth                    = 0;
     UINT _dockHeight                   = 0;

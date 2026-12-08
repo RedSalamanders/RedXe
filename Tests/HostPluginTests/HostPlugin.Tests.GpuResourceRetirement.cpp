@@ -7,6 +7,7 @@
 #include <atomic>
 #include <iostream>
 #include <new>
+#include <optional>
 
 struct RendererResourceTestAccess final
 {
@@ -33,6 +34,10 @@ struct RendererResourceTestAccess final
     static uint32_t RecoveryAttempts(const Renderer& renderer) noexcept
     {
         return renderer._recoveryAttempts;
+    }
+    static void SetPresentResultOverride(Renderer& renderer, std::optional<HRESULT> result) noexcept
+    {
+        renderer._presentResultOverride = result;
     }
 };
 
@@ -360,25 +365,69 @@ void TestRendererDeviceRecovery(bool& success) noexcept
         return;
     }
 
+    check(Renderer::ClassifyPresentResult(S_OK) == PresentationOutcome::Completed &&
+              Renderer::ClassifyPresentResult(DXGI_STATUS_OCCLUDED) == PresentationOutcome::Skipped &&
+              Renderer::ClassifyPresentResult(S_FALSE) == PresentationOutcome::Rebuilt &&
+              Renderer::ClassifyPresentResult(DXGI_ERROR_DEVICE_REMOVED) == PresentationOutcome::Failed,
+          L"ClassifyPresentResult separates completed, occluded/skipped, rebuilt, and failed status codes");
+
     fault->prepareResult  = DXGI_ERROR_DEVICE_REMOVED;
     fault->failNextCreate = true;
-    check(renderer.PrepareWidgets() == S_FALSE && RendererResourceTestAccess::RecoveryAttempts(renderer) == 2,
-          L"a lost preparation and failed rebuild share one budget");
-    fault->prepareResult           = S_FALSE;
-    const HRESULT recoveredPrepare = renderer.PrepareWidgets();
-    const HRESULT recoveredRender  = renderer.Render(0.1f, 0.0f);
-    check(recoveredPrepare == S_OK && (recoveredRender == S_OK || recoveredRender == DXGI_STATUS_OCCLUDED) && renderer.LastFrameSuccessfulWidgetCount() == 1 &&
-              RendererResourceTestAccess::RecoveryAttempts(renderer) == 0,
-          L"the rebuilt plugin draws, and a successful present renews the budget");
+    check(renderer.PrepareWidgets() == S_FALSE && RendererResourceTestAccess::RecoveryAttempts(renderer) == 2 &&
+              renderer.LastPresentationOutcome() == PresentationOutcome::Rebuilt,
+          L"a lost preparation and failed rebuild share one budget and report a rebuilt outcome");
+    fault->prepareResult = S_FALSE;
 
-    fault->prepareResult = DXGI_ERROR_DEVICE_REMOVED;
-    fault->renderResult  = DXGI_ERROR_DEVICE_RESET;
-    check(renderer.PrepareWidgets() == S_FALSE && renderer.Render(0.2f, 0.1f) == S_FALSE && renderer.PrepareWidgets() == S_FALSE &&
-              RendererResourceTestAccess::RecoveryAttempts(renderer) == 3,
+    {
+        const auto resetPresentOverride = wil::scope_exit([&]() noexcept { RendererResourceTestAccess::SetPresentResultOverride(renderer, std::nullopt); });
+        RendererResourceTestAccess::SetPresentResultOverride(renderer, DXGI_STATUS_OCCLUDED);
+        PresentationOutcome occludedOutcome = PresentationOutcome::Completed;
+        const HRESULT occludedPrepare       = renderer.PrepareWidgets();
+        const HRESULT occludedRender        = renderer.Render(0.1f, 0.0f, &occludedOutcome);
+        check(occludedPrepare == S_OK && occludedRender == DXGI_STATUS_OCCLUDED && occludedOutcome == PresentationOutcome::Skipped &&
+                  renderer.LastPresentationOutcome() == PresentationOutcome::Skipped &&
+                  renderer.QueryProbeGraphics().lastPresentResult == DXGI_STATUS_OCCLUDED && renderer.LastFrameSuccessfulWidgetCount() == 1 &&
+                  RendererResourceTestAccess::RecoveryAttempts(renderer) == 2,
+              L"DXGI_STATUS_OCCLUDED reports Skipped and retains recovery attempts without falsely resetting recovery bookkeeping");
+
+        RendererResourceTestAccess::SetPresentResultOverride(renderer, std::nullopt);
+        PresentationOutcome recoveredOutcome = PresentationOutcome::Failed;
+        const HRESULT recoveredRender        = renderer.Render(0.1f, 0.0f, &recoveredOutcome);
+        if (recoveredRender == DXGI_STATUS_OCCLUDED)
+        {
+            check(recoveredOutcome == PresentationOutcome::Skipped && RendererResourceTestAccess::RecoveryAttempts(renderer) == 2,
+                  L"a naturally occluded swap chain preserves skipped outcome and recovery attempts");
+            RendererResourceTestAccess::SetPresentResultOverride(renderer, S_OK);
+            const HRESULT completedRender = renderer.Render(0.1f, 0.0f, &recoveredOutcome);
+            check(completedRender == S_OK && recoveredOutcome == PresentationOutcome::Completed &&
+                      renderer.LastPresentationOutcome() == PresentationOutcome::Completed && RendererResourceTestAccess::RecoveryAttempts(renderer) == 0,
+                  L"the rebuilt plugin draws, and a completed present renews the budget");
+        }
+        else
+        {
+            check(recoveredRender == S_OK && recoveredOutcome == PresentationOutcome::Completed &&
+                      renderer.LastPresentationOutcome() == PresentationOutcome::Completed && renderer.LastFrameSuccessfulWidgetCount() == 1 &&
+                      RendererResourceTestAccess::RecoveryAttempts(renderer) == 0,
+                  L"the rebuilt plugin draws, and a completed present renews the budget");
+        }
+    }
+
+    fault->prepareResult               = DXGI_ERROR_DEVICE_REMOVED;
+    fault->renderResult                = DXGI_ERROR_DEVICE_RESET;
+    PresentationOutcome rebuiltOutcome = PresentationOutcome::Skipped;
+    check(renderer.PrepareWidgets() == S_FALSE && renderer.Render(0.2f, 0.1f, &rebuiltOutcome) == S_FALSE && rebuiltOutcome == PresentationOutcome::Rebuilt &&
+              renderer.PrepareWidgets() == S_FALSE && RendererResourceTestAccess::RecoveryAttempts(renderer) == 3,
           L"three successful rebuilds without a present exhaust the shared budget");
-    const auto generation = renderer.FrameLatencyGeneration();
-    check(renderer.Render(0.3f, 0.1f) == DXGI_ERROR_DEVICE_RESET && renderer.FrameLatencyGeneration() == generation,
-          L"a persistent loss reports the actual cause without another rebuild");
+    const auto generation             = renderer.FrameLatencyGeneration();
+    PresentationOutcome failedOutcome = PresentationOutcome::Completed;
+    check(renderer.Render(0.3f, 0.1f, &failedOutcome) == DXGI_ERROR_DEVICE_RESET && failedOutcome == PresentationOutcome::Failed &&
+              renderer.LastPresentationOutcome() == PresentationOutcome::Failed && renderer.FrameLatencyGeneration() == generation,
+          L"a persistent loss reports the actual cause and Failed outcome without another rebuild");
+
+    PresentationOutcome suspendedOutcome = PresentationOutcome::Completed;
+    check(renderer.Resize(0, 0) == S_OK && renderer.Render(0.4f, 0.0f, &suspendedOutcome) == S_OK && suspendedOutcome == PresentationOutcome::Skipped &&
+              renderer.LastPresentationOutcome() == PresentationOutcome::Skipped && RendererResourceTestAccess::RecoveryAttempts(renderer) == 3,
+          L"a suspended render reports Skipped without clearing recovery bookkeeping");
 }
 
 void TestGpuResourceRetirement(bool& success) noexcept
