@@ -8,6 +8,11 @@ DxUi `f2e328a0a26a18ca66bf4b2aea77bf010c9515e1` at API 4, and CI engine
 `d8ace2938e23e4a325b235bb0e567d34b255af68`. This record accompanies the
 [remediation plan](../../Specs/Plans/WIP/TenDayCodeReviewRemediation_2026-12-08.md).
 
+The local validation worktree archive is `.build/remediation-review-2026-12-09/` in the primary RedXe
+checkout. For a path below attributed to the validation worktree, use the same path under that archive
+in place of its `.build/` prefix. The archive retains the ZIPs, receipts, logs, checksum inventory, and
+branch recovery bundle.
+
 ## Focused validation
 
 | Profile and scope | Receipt |
