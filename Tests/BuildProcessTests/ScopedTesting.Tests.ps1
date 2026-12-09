@@ -107,14 +107,14 @@ try {
         foreach ($path in $telemetryCases) {
             $plan = Get-ScopedTestPlan $manifest @($path)
             Assert-Scope (-not $plan.full) "ProcessViewer input reached the full fallback: $path"
-            foreach ($suite in @('Logicon', 'HostPlugin', 'HostSmoke', 'Settings', 'Packaging', 'PluginContract')) {
+            foreach ($suite in @('LauncherAlias', 'Logicon', 'HostPlugin', 'HostSmoke', 'Settings', 'Packaging', 'PluginContract')) {
                 Assert-Scope ($suite -in $plan.scopes) "ProcessViewer input omitted ${suite}: $path"
             }
         }
         foreach ($path in @('Common/Actions/ActionTargets.cpp', 'Common/Actions/FluentGlyphNames.h')) {
             $plan = Get-ScopedTestPlan $manifest @($path)
             Assert-Scope (-not $plan.full) "Shared actions input reached the full fallback: $path"
-            foreach ($suite in @('Launcher', 'Logicon', 'Zoom', 'Settings', 'HostPlugin', 'HostSmoke', 'Packaging', 'PluginContract')) {
+            foreach ($suite in @('LauncherAlias', 'Launcher', 'Logicon', 'Zoom', 'Settings', 'HostPlugin', 'HostSmoke', 'Packaging', 'PluginContract')) {
                 Assert-Scope ($suite -in $plan.scopes) "Shared actions input omitted ${suite}: $path"
             }
         }
