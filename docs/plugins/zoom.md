@@ -54,9 +54,9 @@ sequence, wait delays, or target window selector (`@<window>`, for example `@tit
 | `zoom.view` | `Alt+F1@exe:Zoom.exe` | Same |
 | `zoom.leave` | `Alt+Q@exe:Zoom.exe` | Same |
 
-Keystroke injection is governed by standard Windows UIPI and focus rules: if no window matches `@<window>` (or the
-matched window runs elevated while RedXe runs standard-user), the keystroke does not run and is never sprayed into an
-unrelated window. See [Actions](../actions.md) for the full key-sequence (`keys.press`) and `@<window>` syntax.
+RedXe checks the selected window before each shortcut batch. The shortcut stops if the window is missing or loses
+the foreground. Windows also blocks standard-user input injection into elevated windows.
+[Key sequence and window selector syntax](../actions.md#keys).
 
 Example Logicon bindings:
 

@@ -2,14 +2,27 @@
 
 #include <array>
 #include <chrono>
+#include <cstdio>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <wil/resource.h>
 
 bool TestCrashReportStore(const wchar_t* directory)
 {
+    // The test runner launches this store check in its own process.
+    PROCESS_MITIGATION_STRICT_HANDLE_CHECK_POLICY strictHandles{};
+    strictHandles.RaiseExceptionOnInvalidHandleReference = 1;
+    strictHandles.HandleExceptionsPermanentlyEnabled     = 1;
+    if (! SetProcessMitigationPolicy(ProcessStrictHandleCheckPolicy, &strictHandles, sizeof(strictHandles)))
+    {
+        std::fwprintf(stderr, L"Could not enable strict crash-store handle checks (%lu).\n", GetLastError());
+        return false;
+    }
+
     if (FAILED(CrashHandler::SetCrashDirectoryForTesting(directory)))
         return false;
     const std::filesystem::path root(directory);
@@ -78,6 +91,28 @@ bool TestCrashReportStore(const wchar_t* directory)
     wchar_t reported[CrashHandler::kCrashNoticePathCapacity]{};
     if (CrashHandler::TakePendingNotice(false, reported) || ! std::filesystem::exists(marker))
         return false;
-    return CrashHandler::TakePendingNotice(true, reported) && std::filesystem::path(reported) == dumps.back() && ! std::filesystem::exists(marker) &&
-           ! CrashHandler::TakePendingNotice(true, reported);
+    if (! CrashHandler::TakePendingNotice(true, reported) || std::filesystem::path(reported) != dumps.back() || std::filesystem::exists(marker) ||
+        CrashHandler::TakePendingNotice(true, reported))
+        return false;
+
+    const auto pending = std::filesystem::path(dumps.back().native() + L".pending");
+    if (! write(pending, "existing", 8))
+        return false;
+    CrashHandler::WritePendingMarkerForTesting(dumps.back().c_str());
+    std::ifstream pendingFile(pending, std::ios::binary);
+    std::array<char, 8> existing{};
+    if (! pendingFile.read(existing.data(), static_cast<std::streamsize>(existing.size())) ||
+        std::string_view(existing.data(), existing.size()) != "existing" || std::filesystem::exists(marker))
+        return false;
+
+    // RV-03: Unpaired .dmp without a .txt sidecar must be pruned when retention exceeds 10 reports.
+    const auto orphanDump = root / L"RedXe-report-orphan.dmp";
+    if (! write(orphanDump, "orphan", 6))
+        return false;
+    std::error_code orphanError;
+    std::filesystem::last_write_time(orphanDump, firstWrite - std::chrono::hours(1), orphanError);
+    if (orphanError)
+        return false;
+    CrashHandler::RetainRecentReports(root.c_str());
+    return ! std::filesystem::exists(orphanDump);
 }

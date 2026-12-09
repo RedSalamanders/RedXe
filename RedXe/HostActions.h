@@ -13,6 +13,7 @@
 #include "PlugInterfaces/Host.h"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <string_view>
 #include <windows.h>
@@ -78,7 +79,7 @@ struct MonitorSearch final
 // An `up` matching a hold the deadline already released injects nothing and returns S_FALSE.
 void ReleaseHeld() noexcept;
 void OnHeldTimer() noexcept;
-void OnSequenceTimer() noexcept;
+void OnSequenceTimer(HWND timerWindow) noexcept;
 // UI thread: true when `action` is keys.up or mouse.up and `target` names the chord or button of the hold keys.down or
 // mouse.down made, still held or already released by its deadline (that up then injects nothing). Executing it lifts
 // only what RedXe pressed. Any other up is a stand-alone release of whatever is down, and false.
@@ -122,5 +123,17 @@ struct InjectionLog final
     uint32_t count = 0;
 };
 [[nodiscard]] InjectionLog CopyInjectionLogForTesting() noexcept;
+
+struct TestSeam final
+{
+    HWND (*getForeground)() noexcept                                          = nullptr;
+    bool (*setForeground)(HWND) noexcept                                      = nullptr;
+    DWORD (*windowThreadProcessId)(HWND, DWORD*) noexcept                     = nullptr;
+    bool (*selectWindow)(const RedXeActions::WindowSelector&, HWND&) noexcept = nullptr;
+    UINT (*sendInput)(UINT count, const INPUT* inputs) noexcept               = nullptr;
+    std::chrono::steady_clock::time_point (*sequenceNow)() noexcept           = nullptr;
+    bool (*setSequenceTimer)(HWND, UINT) noexcept                             = nullptr;
+};
+void SetTestSeamForTesting(const TestSeam* seam) noexcept;
 #endif
 } // namespace HostActions

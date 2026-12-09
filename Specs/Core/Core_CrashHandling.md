@@ -67,7 +67,8 @@ publishes `RedXe-<version>-<platform>-Symbols.zip` with the exact PDBs of its sh
 
 Crash artifacts remain local. On a healthy interactive start, retain the newest ten post-adoption dumps by write
 time and their matching call-stack reports. Retention preserves a pair if either existing file is in use, unreadable
-or unsafe to remove. A writer holds the dump until it finishes publishing the report and marker. Keep pre-adoption
+or unsafe to remove. A completed dump whose sidecar was never created is eligible for pruning. A writer holds the
+dump until it finishes publishing the report and marker. Keep pre-adoption
 dumps, their reports and unrelated diagnostic files.
 RedXe MUST NOT upload or transmit crash artifacts. A minidump can contain fragments of process memory, while a report contains executable addresses and local
 source paths when symbols are available; both MUST be treated as potentially sensitive diagnostic data.
@@ -125,8 +126,10 @@ The normal mode report MUST contain `0xE000CAFE`. The stack-exhaustion report MU
 MUST use process launch and filesystem inspection only. It MUST NOT require interactive desktop control or touch the
 normal `%LOCALAPPDATA%\RedXe\Crashes` directory. The dump, report and marker remain in local build evidence outside runner artifact uploads.
 
-The console store control exercises retention at zero, ten and eleven owned dumps with matching call-stack reports,
-preserves legacy and unrelated files, and verifies a headless check followed by two ordinary notice claims.
+The isolated console store control enables strict handle checks. It exercises retention at zero, ten and eleven
+owned dumps with matching reports and prunes a dump whose sidecar is missing. It preserves legacy and unrelated
+files and verifies headless inspection, notice consumption, absent markers, and failed creation of an already
+present temporary marker.
 
 ## Performance and resources
 
