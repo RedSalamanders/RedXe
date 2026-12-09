@@ -68,12 +68,16 @@ evidence at the supported row cap before it changes that behavior.
 
 ## Execution evidence
 
+The [December 9 evidence packet](../../../Measurements/RemediationReview_2026-12-09/README.md) records the
+candidate source, paired Release workload, window checks, and retained run locations.
+
 | Work | Evidence |
 | --- | --- |
 | Dock readiness and renderer rollback (`5feee66`, `9e35386`) | x64 Debug `LauncherAlias`, `Zoom`, `Settings`, `HostPlugin`, and `HostSmoke` passed in `20261209T162327405Z-35184-335a6f52a9304752bd8da52e7f802ae2`. This covers grip-frame and waitable decisions, failed `ResizeBuffers`, resource retirement, and retry after partial initialization. |
 | SystemData cancellation and power telemetry (`1bd7c00`) | x64 Release `SystemData` and `SystemDataPhase0` passed in `20261209T163254950Z-74764-251b12ec424f4ec5993d11423b5f6ff1`. The fixture covers failed waits, late completion, and source teardown. The EMI tests cover an unaligned second record, truncation, and rejected package subdomains. |
 | Settings, launcher aliases, and process-wide error routing (`65a64cb`) | x64 Release `LauncherAlias`, `Settings`, and `HostSmoke` passed in `20261209T165421672Z-58376-a4a20cb0de6449c58ed478ea0f78b700`. This includes the missing-target stderr check, strict decimal input, stray and duplicate overrides, and hidden crash probes. |
 | ProcessViewer and timer integration | The focused x64 Debug `--viewer-scheduling` WARP fixture and hidden `--self-test --warp` passed on the local candidate. The WARP fixture checked a dual-series 1,800-second history and graph peak expiry. The actual main window dispatched both the dock resize and input sequence timers with device access disabled. |
+| Energy-meter fixtures and batch rollback | x64 Release `SystemData` and `SystemDataPhase0` passed in `20261209T172133291Z-54100-5f13aac75e164b67bb772b070a02a3f8`. The cases cover EMI v1/v2 bounds, selection and cooldown, PDH priming, non-finite readings and oversized arrays, and aborted disk/EMI/PDH baselines. |
 | Paired worktree cleanup | `PairedWorktree.Tests.ps1` passed with `HEAD`, branch, dirty nested engine, ownership, retention, and locked-worktree cases. |
 
 The focused receipts cover the listed slices. Full-profile, physical XENEON, actual session transition, and delivery
@@ -86,7 +90,10 @@ qualification remain under `RV-50`.
 ### Slice 1A Host windowing and crash handling
 
 The candidate implements the launch, restyle, and crash-owner changes for RV-02, RV-04, and RV-28.
-Their physical XENEON acceptance remains open and shares the session-transition gate in RV-50.
+The physical XENEON passes covered hide/show, minimize/restore with resumed presentation, live isolation
+toggles, dock transitions, and display-message placement correction using an offset owned window. Debug
+launched with isolated chrome at the native XENEON size. Keep physical topology changes and crash-notice
+ordering in the remaining acceptance.
 
 - [x] **RV-01**: Fix autohide dock hide-slide final-frame `WaitForFrameLatency()` deadlock (`RedXe/Application.cpp:1087-1161`, `RedXe/Renderer.cpp:1142-1143`)
   - `WaitForFrameLatency()` acquires readiness before `TickDockSlide()` settles the hidden state. Preparation
@@ -99,7 +106,7 @@ Their physical XENEON acceptance remains open and shares the session-transition 
     exactly one grip frame, then enter message-blocked idle. A reveal must present again on the same swap chain.
     Cover both display-rate and 30 fps policy, including a skipped attempt and swap-chain replacement.
 
-- [ ] **RV-02**: Fix `ApplyXeneonWindowChrome` re-entrancy on `WM_SIZE(SIZE_MINIMIZED)` and `WM_SHOWWINDOW(FALSE)` (`RedXe/Application.cpp:3162-3219, 6676-6686, 7101-7165`)
+- [x] **RV-02**: Fix `ApplyXeneonWindowChrome` re-entrancy on `WM_SIZE(SIZE_MINIMIZED)` and `WM_SHOWWINDOW(FALSE)` (`RedXe/Application.cpp:3162-3219, 6676-6686, 7101-7165`)
   - **Trigger / Impact**: Minimizing an isolated XENEON window calls `ApplyXeneonIsolationSettings()` -> `ApplyXeneonWindowChrome(false)`. Because a minimized window retains `WS_VISIBLE`, `wasVisible` is `true`, so `ApplyXeneonWindowChrome` hides the window, strips `WS_MINIMIZE` via `SetWindowLongPtrW(GWL_STYLE, ...)`, calls `PlaceStandardWindow(...)`, and calls `ShowWindow(SW_SHOWNOACTIVATE)` (`L3204`). That un-minimizes the window and synchronously dispatches a re-entrant `WM_SIZE(SIZE_RESTORED)`; returning to the outer `OnSize(..., minimized = true)` (`L7144-L7150`) resizes `_dashboardHost` and `_renderer` to `0x0`, leaving a visible window with a permanently suspended renderer. External `WM_SHOWWINDOW(FALSE)` hits the same `wasVisible` branch and immediately re-shows the window.
   - Determine the intended chrome from the setting, launch eligibility, dock mode, and XENEON presence. Preserve
     the hidden and minimized state across style changes and let the normal restore/show path resume rendering.
@@ -174,7 +181,8 @@ Their physical XENEON acceptance remains open and shares the session-transition 
 
 - [x] **RV-09**: Fix misaligned `cpuPowerPdhBuffer` (`8k + 2`) and unaligned `EMI_CHANNEL_V2` / `emiIoBuffer` / `detailBytes` casts (`Plugins/SystemData/PowerSensors.h:161-170`, `Plugins/SystemData/PowerSensors.cpp:257-291, 402, 483-488, 713-715`)
   - **Trigger / Impact**: Two `bool` fields precede `std::array<std::byte, 8192> cpuPowerPdhBuffer`, placing it at an `8k + 2` offset before casting to `PDH_FMT_COUNTERVALUE_ITEM_W*` (8-byte alignment); `emiIoBuffer` and `detailBytes` also have alignment 1. In EMI v2 parsing (`L273-L288`), `EMI_CHANNEL_V2_LENGTH(ChannelNameSize) = 6 + ChannelNameSize` advances `cursor` by 2-byte increments (or odd if driver-supplied), causing unaligned `MeasurementUnit` reads (ARM64/UBSan UB) and UB pointer arithmetic `cursor + stepSize > end`.
-  - **Repair**: Add `alignas(std::max_align_t)` to `emiIoBuffer`, `cpuPowerPdhBuffer`, and `detailBytes`; copy `EMI_CHANNEL_V2` fields via `std::memcpy`; check bounds via subtraction (`static_cast<size_t>(end - cursor) < stepSize`).
+  - Use naturally aligned storage for typed EMI and PDH reads. Copy packed EMI v2 channel fields with
+    `std::memcpy` and check the remaining span before advancing to each record.
   - In `SystemData`, parse EMI v2 metadata with a valid channel starting at a misaligned offset and verify the
     decoded name and measurement unit.
 
@@ -285,7 +293,7 @@ Their physical XENEON acceptance remains open and shares the session-transition 
 - [x] **RV-47** Map ProcessViewer and shared action inputs to their consumer suites.
   [The scope planner fixture](../../../Tests/BuildProcessTests/ScopedTesting.Tests.ps1) passed 14 cases,
   including native project inputs, the Logicon consumer of shared rendering code, representative shaders,
-  and conservative fallback for unmapped executable inputs.
+  the LauncherAlias suite's real host and plugin inputs, and fallback for unmapped executable inputs.
 
 ---
 
@@ -293,7 +301,7 @@ Their physical XENEON acceptance remains open and shares the session-transition 
 
 ### Host lifecycle follow-up
 
-- [ ] **RV-26** Complete presentation-outcome coverage across session transitions.
+- [x] **RV-26** Complete presentation-outcome coverage across session transitions.
   - [PR #225](https://github.com/RedSalamanders/RedXe/pull/225) gave completed, skipped, rebuilt, and failed
     presentations explicit outcomes. Tie pacing and recovery bookkeeping to those outcomes when fixing frame
     readiness in `RV-01`.
@@ -301,7 +309,9 @@ Their physical XENEON acceptance remains open and shares the session-transition 
     `Present` results from the live session checks in `RV-50`. The
     [December 4 pacing receipt](../../../Measurements/EcosystemAuditRemediation_2026-12-01/README.md#live-frame-pacing-on-windows-x64)
     held `DXGI_STATUS_OCCLUDED` as the prior result during lock and recorded `S_OK` under ordinary overlap and
-    after unlock. Treat those observations as historical evidence.
+    after unlock. Treat those observations as historical evidence. The December 9 x64 Release console run
+    recorded 54 complete zero-present intervals while locked and 30 presents with `S_OK` in the first
+    post-unlock sample. The live RDP and compositor checks remain with the delivery plan under RV-50.
 
 - [x] **RV-27** Make renderer teardown, partial creation, and resize failure transactional
   (`Renderer::ReleaseDeviceResources`, `CreateDeviceResources`, `Resize`).
