@@ -335,6 +335,37 @@ bool TestPlugin() noexcept
     success &= Check(pack->Execute(&request) == S_FALSE && std::strcmp(host.action.data(), "keys.press") == 0 &&
                          std::strcmp(host.target.data(), "Ctrl+Shift+A@title:Zoom") == 0,
                      L"zoom.mute honors custom keystroke and window overrides");
+    struct ZoomVerbExpectation final
+    {
+        const char* action;
+        const char* defaultTarget;
+        const char* customTarget;
+    };
+    constexpr std::array<ZoomVerbExpectation, 9> kRemainingZoomVerbs{{
+        {"zoom.video", "Alt+V@exe:Zoom.exe", "Ctrl+Shift+V@title:Zoom"},
+        {"zoom.share", "Alt+S@exe:Zoom.exe", "Ctrl+Shift+S@title:Zoom"},
+        {"zoom.share.pause", "Alt+T@exe:Zoom.exe", "Ctrl+Shift+T@title:Zoom"},
+        {"zoom.record", "Alt+R@exe:Zoom.exe", "Ctrl+Shift+R@title:Zoom"},
+        {"zoom.raiseHand", "Alt+Y@exe:Zoom.exe", "Ctrl+Shift+Y@title:Zoom"},
+        {"zoom.chat", "Alt+H@exe:Zoom.exe", "Ctrl+Shift+H@title:Zoom"},
+        {"zoom.participants", "Alt+U@exe:Zoom.exe", "Ctrl+Shift+U@title:Zoom"},
+        {"zoom.view", "Alt+F1@exe:Zoom.exe", "Ctrl+Shift+F1@title:Zoom"},
+        {"zoom.leave", "Alt+Q@exe:Zoom.exe", "Ctrl+Shift+Q@title:Zoom"},
+    }};
+    for (const ZoomVerbExpectation& verb : kRemainingZoomVerbs)
+    {
+        request.actionUtf8 = verb.action;
+        request.targetUtf8 = nullptr;
+        success &= Check(pack->Execute(&request) == S_FALSE && std::strcmp(host.action.data(), "keys.press") == 0 &&
+                             std::strcmp(host.target.data(), verb.defaultTarget) == 0,
+                         L"zoom verb forwards its default target via keys.press");
+        request.targetUtf8 = verb.customTarget;
+        success &= Check(pack->Execute(&request) == S_FALSE && std::strcmp(host.action.data(), "keys.press") == 0 &&
+                             std::strcmp(host.target.data(), verb.customTarget) == 0,
+                         L"zoom verb forwards custom keystroke and window override via keys.press");
+    }
+    request.actionUtf8 = "zoom.open";
+    request.targetUtf8 = nullptr;
     host.requestResult = S_FALSE;
     success &= Check(pack->Execute(&request) == S_FALSE, L"a coalesced launch is still deferred");
     host.requestResult = HRESULT_FROM_WIN32(ERROR_BUSY);

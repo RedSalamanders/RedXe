@@ -5,6 +5,7 @@
 #include "HostActionCatalog.h"
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cstdio>
 #include <cstring>
@@ -65,12 +66,24 @@ enum class PendingSequencePhase : uint8_t
     WaitingTimer,
 };
 
+struct WindowTarget final
+{
+    HWND window     = nullptr;
+    DWORD threadId  = 0;
+    DWORD processId = 0;
+
+    [[nodiscard]] bool operator==(const WindowTarget&) const noexcept = default;
+};
+
 struct PendingSequence final
 {
     ChordSequence sequence{};
+    WindowTarget target{};
+    std::chrono::steady_clock::time_point deadline{};
     uint32_t nextIndex         = 0;
     PendingSequencePhase phase = PendingSequencePhase::Idle;
     bool deviceAccess          = false;
+    HWND armedWindow           = nullptr;
 };
 
 PendingSequence g_sequence{};
@@ -78,7 +91,101 @@ PendingSequence g_sequence{};
 #if defined(REDXE_HOST_PLUGIN_TESTS)
 HRESULT g_injectionFailure = S_OK;
 InjectionLog g_injectionLog{};
+TestSeam g_testSeam{};
+bool g_hasTestSeam = false;
 #endif
+
+[[nodiscard]] HWND GetCurrentForegroundWindow() noexcept
+{
+#if defined(REDXE_HOST_PLUGIN_TESTS)
+    if (g_hasTestSeam && g_testSeam.getForeground)
+    {
+        return g_testSeam.getForeground();
+    }
+#endif
+    return ::GetForegroundWindow();
+}
+
+[[nodiscard]] WindowTarget ReadWindowTarget(HWND window) noexcept
+{
+    if (! window)
+    {
+        return {};
+    }
+    DWORD processId = 0;
+    DWORD threadId  = 0;
+#if defined(REDXE_HOST_PLUGIN_TESTS)
+    if (g_hasTestSeam && g_testSeam.windowThreadProcessId)
+    {
+        threadId = g_testSeam.windowThreadProcessId(window, &processId);
+    }
+    else
+#endif
+    {
+        threadId = GetWindowThreadProcessId(window, &processId);
+    }
+    return threadId != 0 && processId != 0 ? WindowTarget{window, threadId, processId} : WindowTarget{};
+}
+
+[[nodiscard]] bool IsTargetForeground(const WindowTarget& target) noexcept
+{
+    return target.window && GetCurrentForegroundWindow() == target.window && ReadWindowTarget(target.window) == target;
+}
+
+[[nodiscard]] std::chrono::steady_clock::time_point SequenceNow() noexcept
+{
+#if defined(REDXE_HOST_PLUGIN_TESTS)
+    if (g_hasTestSeam && g_testSeam.sequenceNow)
+    {
+        return g_testSeam.sequenceNow();
+    }
+#endif
+    return std::chrono::steady_clock::now();
+}
+
+[[nodiscard]] bool StartSequenceTimer(HWND window, UINT delay) noexcept
+{
+#if defined(REDXE_HOST_PLUGIN_TESTS)
+    if (g_hasTestSeam && g_testSeam.setSequenceTimer)
+    {
+        return g_testSeam.setSequenceTimer(window, delay);
+    }
+#endif
+    return SetTimer(window, kSequenceTimerId, delay, nullptr) != 0;
+}
+
+[[nodiscard]] bool RequestForegroundWindow(HWND window) noexcept
+{
+#if defined(REDXE_HOST_PLUGIN_TESTS)
+    if (g_hasTestSeam && g_testSeam.setForeground)
+    {
+        return g_testSeam.setForeground(window);
+    }
+#endif
+    if (IsIconic(window) != FALSE)
+    {
+        (void)ShowWindow(window, SW_RESTORE);
+    }
+    return ::SetForegroundWindow(window) != FALSE;
+}
+
+[[nodiscard]] bool SelectFirstWindow(const WindowSelector& selector, HWND& outWindow) noexcept
+{
+#if defined(REDXE_HOST_PLUGIN_TESTS)
+    if (g_hasTestSeam && g_testSeam.selectWindow)
+    {
+        return g_testSeam.selectWindow(selector, outWindow) && outWindow != nullptr;
+    }
+#endif
+    SelectedWindows selected{};
+    if (! SelectWindows(selector, false, selected) || selected.count == 0)
+    {
+        outWindow = nullptr;
+        return false;
+    }
+    outWindow = selected.windows[0];
+    return outWindow != nullptr;
+}
 
 void CountExecution(const RedXeActionDescriptor& descriptor) noexcept
 {
@@ -124,8 +231,97 @@ void CountExecution(const RedXeActionDescriptor& descriptor) noexcept
     return true;
 }
 
+[[nodiscard]] UINT DispatchSendInput(uint32_t count, const INPUT* inputs) noexcept
+{
+#if defined(REDXE_HOST_PLUGIN_TESTS)
+    if (g_hasTestSeam && g_testSeam.sendInput)
+    {
+        return g_testSeam.sendInput(count, inputs);
+    }
+#endif
+    return ::SendInput(count, const_cast<INPUT*>(inputs), sizeof(INPUT));
+}
+
+void ReleasePartiallySentKeys(const INPUT* sentInputs, uint32_t sentCount) noexcept
+{
+    std::array<INPUT, kMaximumInputBatch> pressed{};
+    uint32_t pressedCount = 0;
+    for (uint32_t i = 0; i < sentCount; ++i)
+    {
+        const INPUT& item = sentInputs[i];
+        if (item.type != INPUT_KEYBOARD)
+        {
+            continue;
+        }
+        const bool isKeyUp    = (item.ki.dwFlags & KEYEVENTF_KEYUP) != 0;
+        const bool isExtended = (item.ki.dwFlags & KEYEVENTF_EXTENDEDKEY) != 0;
+        if (! isKeyUp)
+        {
+            bool alreadyPressed = false;
+            for (uint32_t j = 0; j < pressedCount; ++j)
+            {
+                const bool pExt = (pressed[j].ki.dwFlags & KEYEVENTF_EXTENDEDKEY) != 0;
+                if (pressed[j].ki.wVk == item.ki.wVk && pressed[j].ki.wScan == item.ki.wScan && pExt == isExtended)
+                {
+                    alreadyPressed = true;
+                    break;
+                }
+            }
+            if (! alreadyPressed && pressedCount < pressed.size())
+            {
+                pressed[pressedCount++] = item;
+            }
+        }
+        else
+        {
+            for (uint32_t j = pressedCount; j > 0; --j)
+            {
+                const uint32_t idx = j - 1;
+                const bool pExt    = (pressed[idx].ki.dwFlags & KEYEVENTF_EXTENDEDKEY) != 0;
+                if (pressed[idx].ki.wVk == item.ki.wVk && pressed[idx].ki.wScan == item.ki.wScan && pExt == isExtended)
+                {
+                    for (uint32_t k = idx + 1; k < pressedCount; ++k)
+                    {
+                        pressed[k - 1] = pressed[k];
+                    }
+                    --pressedCount;
+                    break;
+                }
+            }
+        }
+    }
+    if (pressedCount == 0)
+    {
+        return;
+    }
+    std::array<INPUT, kMaximumInputBatch> releases{};
+    for (uint32_t i = 0; i < pressedCount; ++i)
+    {
+        INPUT release = pressed[pressedCount - 1 - i];
+        release.ki.dwFlags |= KEYEVENTF_KEYUP;
+        releases[i] = release;
+    }
+    g_counters.injectedInputs += pressedCount;
+#if defined(REDXE_HOST_PLUGIN_TESTS)
+    for (uint32_t index = 0; index < pressedCount; ++index, ++g_injectionLog.count)
+    {
+        if (g_injectionLog.count < g_injectionLog.records.size())
+        {
+            g_injectionLog.records[g_injectionLog.count] = releases[index];
+        }
+    }
+#endif
+    (void)DispatchSendInput(pressedCount, releases.data());
+}
+
+enum class PartialKeyCleanup : uint8_t
+{
+    None = 0,
+    Release,
+};
+
 // Sends at most kMaximumInputBatch records per call and never sleeps between batches.
-[[nodiscard]] HRESULT Inject(const INPUT* inputs, uint32_t count, bool deviceAccess) noexcept
+[[nodiscard]] HRESULT Inject(const INPUT* inputs, uint32_t count, bool deviceAccess, PartialKeyCleanup cleanup = PartialKeyCleanup::None) noexcept
 {
     g_counters.injectedInputs += count;
 #if defined(REDXE_HOST_PLUGIN_TESTS)
@@ -149,14 +345,29 @@ void CountExecution(const RedXeActionDescriptor& descriptor) noexcept
     while (offset < count)
     {
         const uint32_t batch = std::min(kMaximumInputBatch, count - offset);
-        const UINT sent      = SendInput(batch, const_cast<INPUT*>(inputs + offset), sizeof(INPUT));
+        SetLastError(ERROR_SUCCESS);
+        const UINT sent = DispatchSendInput(batch, inputs + offset);
         if (sent != batch)
         {
-            return HRESULT_FROM_WIN32(GetLastError() == 0 ? ERROR_ACCESS_DENIED : GetLastError());
+            const DWORD error = GetLastError();
+            if (cleanup == PartialKeyCleanup::Release && sent > 0 && sent < batch)
+            {
+                ReleasePartiallySentKeys(inputs + offset, static_cast<uint32_t>(sent));
+            }
+            return HRESULT_FROM_WIN32(error == 0 ? ERROR_ACCESS_DENIED : error);
         }
         offset += batch;
     }
     return S_OK;
+}
+
+[[nodiscard]] HRESULT InjectKeyBatch(const INPUT* inputs, uint32_t count, bool deviceAccess, const WindowTarget& target) noexcept
+{
+    if (target.window && ! IsTargetForeground(target))
+    {
+        return E_ACCESSDENIED;
+    }
+    return Inject(inputs, count, deviceAccess, PartialKeyCleanup::Release);
 }
 
 void FillKey(INPUT& input, uint16_t virtualKey, bool extended, bool up) noexcept
@@ -331,11 +542,41 @@ void ExpireHeld() noexcept
 
 void CancelPendingSequence() noexcept
 {
-    g_sequence = PendingSequence{};
-    if (g_hostWindow)
+    const HWND armedWindow = g_sequence.armedWindow;
+    g_sequence             = PendingSequence{};
+    if (armedWindow)
     {
-        (void)KillTimer(g_hostWindow, kSequenceTimerId);
+        (void)KillTimer(armedWindow, kSequenceTimerId);
     }
+}
+
+[[nodiscard]] bool HasRemainingChords(const ChordSequence& sequence, uint32_t startIndex) noexcept
+{
+    for (uint32_t i = startIndex; i < sequence.count; ++i)
+    {
+        if (! sequence.chords[i].isWait)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool HasNonTrailingWait(const ChordSequence& sequence) noexcept
+{
+    bool sawWait = false;
+    for (uint32_t i = 0; i < sequence.count; ++i)
+    {
+        if (sequence.chords[i].isWait)
+        {
+            sawWait = true;
+        }
+        else if (sawWait)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 [[nodiscard]] HRESULT DrainSequenceSegment() noexcept
@@ -351,53 +592,98 @@ void CancelPendingSequence() noexcept
         {
             const uint32_t delay = current.waitMilliseconds;
             ++g_sequence.nextIndex;
-            if (g_hostWindow)
+            if (! HasRemainingChords(g_sequence.sequence, g_sequence.nextIndex))
             {
-                if (SetTimer(g_hostWindow, kSequenceTimerId, delay, nullptr) != 0)
-                {
-                    g_sequence.phase = PendingSequencePhase::WaitingTimer;
-                    return S_FALSE;
-                }
+                continue;
             }
-            continue;
+            if (! g_hostWindow)
+            {
+                CancelPendingSequence();
+                return HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE);
+            }
+            const auto deadline = SequenceNow() + std::chrono::milliseconds{delay};
+            SetLastError(ERROR_SUCCESS);
+            if (! StartSequenceTimer(g_hostWindow, delay))
+            {
+                const DWORD error = GetLastError();
+                CancelPendingSequence();
+                return error != 0 ? HRESULT_FROM_WIN32(error) : E_FAIL;
+            }
+            g_sequence.phase       = PendingSequencePhase::WaitingTimer;
+            g_sequence.armedWindow = g_hostWindow;
+            g_sequence.deadline    = deadline;
+            return S_FALSE;
         }
-        std::array<INPUT, kMaximumChords * 10> inputs{};
+        std::array<INPUT, kMaximumInputBatch> inputs{};
         uint32_t inputCount = 0;
         while (g_sequence.nextIndex < g_sequence.sequence.count && ! g_sequence.sequence.chords[g_sequence.nextIndex].isWait)
         {
             const KeyChord& chord = g_sequence.sequence.chords[g_sequence.nextIndex];
-            inputCount += FillChord(chord, false, inputs.data() + inputCount);
-            inputCount += FillChord(chord, true, inputs.data() + inputCount);
+            std::array<INPUT, 10> chordInputs{};
+            uint32_t chordCount = FillChord(chord, false, chordInputs.data());
+            chordCount += FillChord(chord, true, chordInputs.data() + chordCount);
+            if (inputCount + chordCount > kMaximumInputBatch)
+            {
+                const HRESULT injected = InjectKeyBatch(inputs.data(), inputCount, g_sequence.deviceAccess, g_sequence.target);
+                if (FAILED(injected))
+                {
+                    CancelPendingSequence();
+                    return injected;
+                }
+                inputCount = 0;
+            }
+            for (uint32_t i = 0; i < chordCount; ++i)
+            {
+                inputs[inputCount++] = chordInputs[i];
+            }
             ++g_sequence.nextIndex;
         }
-        const HRESULT injected = Inject(inputs.data(), inputCount, g_sequence.deviceAccess);
-        if (FAILED(injected))
+        if (inputCount > 0)
         {
-            CancelPendingSequence();
-            return injected;
+            const HRESULT injected = InjectKeyBatch(inputs.data(), inputCount, g_sequence.deviceAccess, g_sequence.target);
+            if (FAILED(injected))
+            {
+                CancelPendingSequence();
+                return injected;
+            }
         }
     }
     CancelPendingSequence();
     return S_OK;
 }
 
-[[nodiscard]] HRESULT FocusWindow(const WindowSelector& selector, bool deviceAccess) noexcept
+[[nodiscard]] HRESULT FocusWindow(const WindowSelector& selector, bool deviceAccess, WindowTarget* target = nullptr) noexcept
 {
-    if (! deviceAccess || selector.kind == WindowSelector::Kind::Foreground)
+    if (! deviceAccess)
     {
         return S_OK;
     }
-    SelectedWindows selected{};
-    if (! SelectWindows(selector, false, selected) || selected.count == 0)
+    HWND window = nullptr;
+    if (selector.kind == WindowSelector::Kind::Foreground)
+    {
+        window = GetCurrentForegroundWindow();
+    }
+    else if (! SelectFirstWindow(selector, window))
     {
         return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
     }
-    const HWND targetWindow = selected.windows[0];
-    if (IsIconic(targetWindow) != FALSE)
+    const WindowTarget selected = ReadWindowTarget(window);
+    if (! selected.window)
     {
-        (void)ShowWindow(targetWindow, SW_RESTORE);
+        return E_ACCESSDENIED;
     }
-    (void)SetForegroundWindow(targetWindow);
+    if (selector.kind != WindowSelector::Kind::Foreground && GetCurrentForegroundWindow() != window && ! RequestForegroundWindow(window))
+    {
+        return E_ACCESSDENIED;
+    }
+    if (! IsTargetForeground(selected))
+    {
+        return E_ACCESSDENIED;
+    }
+    if (target)
+    {
+        *target = selected;
+    }
     return S_OK;
 }
 
@@ -416,9 +702,15 @@ void CancelPendingSequence() noexcept
     {
         return E_INVALIDARG;
     }
-    if (hasAt)
+    const bool timed = HasNonTrailingWait(sequence);
+    if (timed && ! g_hostWindow)
     {
-        const HRESULT focused = FocusWindow(windowSelector, deviceAccess);
+        return HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE);
+    }
+    WindowTarget windowTarget{};
+    if (hasAt || timed)
+    {
+        const HRESULT focused = FocusWindow(windowSelector, deviceAccess, &windowTarget);
         if (FAILED(focused))
         {
             return focused;
@@ -426,13 +718,13 @@ void CancelPendingSequence() noexcept
     }
     CancelPendingSequence();
     g_sequence.sequence     = sequence;
-    g_sequence.nextIndex    = 0;
+    g_sequence.target       = windowTarget;
     g_sequence.phase        = PendingSequencePhase::Draining;
     g_sequence.deviceAccess = deviceAccess;
     return DrainSequenceSegment();
 }
 
-[[nodiscard]] HRESULT TypeText(std::string_view text, bool deviceAccess) noexcept
+[[nodiscard]] HRESULT TypeText(std::string_view text, bool deviceAccess, const WindowTarget& target = {}) noexcept
 {
     std::array<wchar_t, kRedXeMaximumActionTargetBytes + 1> wide{};
     if (! Utf8ToWide(text, wide.data(), static_cast<int>(wide.size())))
@@ -454,13 +746,13 @@ void CancelPendingSequence() noexcept
         }
         if (count == inputs.size())
         {
-            result = Inject(inputs.data(), count, deviceAccess);
+            result = InjectKeyBatch(inputs.data(), count, deviceAccess, target);
             count  = 0;
         }
     }
     if (SUCCEEDED(result) && count != 0)
     {
-        result = Inject(inputs.data(), count, deviceAccess);
+        result = InjectKeyBatch(inputs.data(), count, deviceAccess, target);
     }
     return result;
 }
@@ -478,12 +770,13 @@ void CancelPendingSequence() noexcept
             {
                 return E_INVALIDARG;
             }
-            const HRESULT focused = FocusWindow(windowSelector, deviceAccess);
+            WindowTarget windowTarget{};
+            const HRESULT focused = FocusWindow(windowSelector, deviceAccess, &windowTarget);
             if (FAILED(focused))
             {
                 return focused;
             }
-            return TypeText(bare, deviceAccess);
+            return TypeText(bare, deviceAccess, windowTarget);
         }
     }
     return TypeText(target, deviceAccess);
@@ -1230,7 +1523,6 @@ void SetHostWindow(HWND window, IRedXeHost* log) noexcept
     if (g_hostWindow)
     {
         (void)KillTimer(g_hostWindow, kHeldInputTimerId);
-        (void)KillTimer(g_hostWindow, kSequenceTimerId);
     }
     g_hostWindow = window;
     g_log        = log;
@@ -1327,18 +1619,21 @@ void OnHeldTimer() noexcept
     ExpireHeld();
 }
 
-void OnSequenceTimer() noexcept
+void OnSequenceTimer(HWND timerWindow) noexcept
 {
-    if (g_hostWindow)
-    {
-        (void)KillTimer(g_hostWindow, kSequenceTimerId);
-    }
-    if (g_sequence.phase != PendingSequencePhase::WaitingTimer)
+    // KillTimer leaves queued messages behind, including messages for the same HWND and timer ID.
+    if (g_sequence.phase != PendingSequencePhase::WaitingTimer || timerWindow != g_sequence.armedWindow || SequenceNow() < g_sequence.deadline)
     {
         return;
     }
-    g_sequence.phase = PendingSequencePhase::Draining;
-    (void)DrainSequenceSegment();
+    (void)KillTimer(timerWindow, kSequenceTimerId);
+    g_sequence.armedWindow = nullptr;
+    g_sequence.phase       = PendingSequencePhase::Draining;
+    const HRESULT result   = DrainSequenceSegment();
+    if (FAILED(result))
+    {
+        (void)RedXeHostLog(g_log, RedXeLogLevelDebug, "host", nullptr, "action-failed", "a deferred key sequence failed.", result);
+    }
 }
 
 bool ReleasesTrackedHold(std::string_view action, std::string_view target) noexcept
@@ -1409,6 +1704,20 @@ void FailInjectionForTesting(HRESULT failure) noexcept
 InjectionLog CopyInjectionLogForTesting() noexcept
 {
     return g_injectionLog;
+}
+
+void SetTestSeamForTesting(const TestSeam* seam) noexcept
+{
+    if (seam)
+    {
+        g_testSeam    = *seam;
+        g_hasTestSeam = true;
+    }
+    else
+    {
+        g_testSeam    = TestSeam{};
+        g_hasTestSeam = false;
+    }
 }
 #endif
 } // namespace HostActions

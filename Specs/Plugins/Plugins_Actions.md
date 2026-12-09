@@ -152,7 +152,7 @@ the full bar, never on the strip (`Specs/UI/UI_Windowing.md` "Autohide"). It pin
 | `system.shutdown`, `system.restart` | NowOrSeconds 0–3600, **X** | `InitiateSystemShutdownExW` under `SE_SHUTDOWN_NAME` with the countdown; `now` is 0 s. |
 | `system.shutdown.cancel` | None | `AbortSystemShutdownW`. |
 | `system.process.close` | Window selector | `WM_CLOSE` to the selected window, or to every window an `exe:` selector matches (at most 16); never terminates a process. |
-| `system.window.focus` | Window selector | Restores a matching window if iconic and brings it to the foreground; non-elevated UIPI bounds apply. |
+| `system.window.focus` | Window selector | Restores a matching window if minimized and verifies it acquired the foreground. An unmatched selector returns `ERROR_NOT_FOUND`. Failed activation or lost foreground returns `E_ACCESSDENIED`. |
 | `system.power.plan` | Text: `balanced`, `highPerformance`, `powerSaver`, or a GUID | `PowerSetActiveScheme`. |
 | `system.theme` | Enum `light` / `dark` / `toggle` | `AppsUseLightTheme` and `SystemUsesLightTheme` under `HKCU\...\Themes\Personalize`, then `WM_SETTINGCHANGE` `ImmersiveColorSet`. |
 | `system.taskManager` | None, **D** | Launches `Taskmgr.exe` on the launch worker. |
@@ -161,12 +161,23 @@ the full bar, never on the strip (`Specs/UI/UI_Windowing.md` "Autohide"). It pin
 
 | Action | Target | Behavior |
 | --- | --- | --- |
-| `keys.press` | Chords (`1–16` steps of chords or `wait:<ms>`) optionally `@<window>` | If `@<window>` is present, focus that window first (fails `ERROR_NOT_FOUND` without injecting if absent), then inject each chord (`modifiers` down, `key` down/up, `modifiers` up) and `Sleep` any `wait:<ms>` delay (`10–2000` ms per wait, `5000` ms total wait budget) in order. |
+| `keys.press` | Chords (`1–16` steps of chords or `wait:<ms>`) optionally `@<window>` | Press and release whole chords in batches of at most 32 input records. With a target or a wait before another chord, bind to one foreground window as described below. A wait with chords remaining defers via `kSequenceTimerId` and returns `S_FALSE`. |
 | `keys.down`, `keys.up` | One chord | Hold / release; the host tracks one held chord. |
-| `keys.type` | Text optionally `@<window>` | If `@<window>` is present, focus that window first, then `KEYEVENTF_UNICODE` per UTF-16 unit. |
+| `keys.type` | Text optionally `@<window>` | Sends `KEYEVENTF_UNICODE` per UTF-16 unit. A window suffix requires a successful foreground check before each batch. |
 | `keys.media` | Enum `play-pause`, `stop`, `next-track`, `previous-track`, `volume-up`, `volume-down`, `mute` | The matching `VK_MEDIA_*` / `VK_VOLUME_*` tap. |
 | `keys.lock` | Enum `caps`, `num`, `scroll` | Tap of the lock key. |
 | `keys.layout` | Text: a language tag or an 8-digit KLID (not **I**) | `LoadKeyboardLayoutW` and `WM_INPUTLANGCHANGEREQUEST` to the foreground window. |
+
+Targeted `keys.press` and `keys.type` bind the selected HWND and its owning thread and process before sending.
+A timed `keys.press` without a suffix binds the window already in the foreground. A missing selector match returns
+`ERROR_NOT_FOUND`. If the bound window cannot be acquired or its foreground identity changes before a batch, the
+action stops with `E_ACCESSDENIED`. A short send cancels the rest of the action after a bounded attempt to release the
+keys pressed in that partial batch.
+
+A newly accepted `keys.press` sequence cancels earlier pending chords. Waits are 10–2000 ms with a 5000 ms total
+budget. The host skips trailing waits. A required timer that cannot be armed stops the remaining sequence. A timer
+notification resumes the active sequence only on its armed HWND once its deadline has elapsed. Host-window
+replacement cancels the waiting sequence. Deferred failures log `action-failed`.
 
 Chords are injected as scan codes (`MapVirtualKeyW`, extended flag for the navigation cluster) in batches of at most
 `kMaximumInputBatch` (32) `INPUT`s per `SendInput`, never sleeping between batches. Anything held by `keys.down` or

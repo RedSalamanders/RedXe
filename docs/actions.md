@@ -74,6 +74,10 @@ On an auto-hiding [dock](usage.md#dock) that is collapsed, these actions bring t
 | `keys.lock` | `caps`, `num`, `scroll` | Toggle that lock key |
 | `keys.layout` | `en-US`, `fr-FR`, … or an 8-digit keyboard layout id | Switch the foreground window's keyboard layout |
 
+A timed sequence uses the selected window, or the window in the foreground when the sequence starts if you omit
+the suffix. It stops before the next batch if that window loses the foreground. A wait after the last chord is
+skipped. Targeted `keys.type` also stops before a batch if Windows denies activation or the focus changes.
+
 Chord modifiers are `Ctrl`, `Shift`, `Alt`, `Win`; keys are letters, digits, `F1`–`F24`, `Enter`, `Esc`, `Tab`, `Space`, `Backspace`,
 `Delete`, `Insert`, `Home`, `End`, `PageUp`, `PageDown`, `Left`, `Right`, `Up`, `Down`, `PrintScreen`, `Pause`, `CapsLock`, `NumLock`,
 `ScrollLock`, `Apps`, `Num0`–`Num9`, `NumAdd`, `NumSub`, `NumMul`, `NumDiv`, `NumDot`, `Plus`, `Minus`, `Comma`, `Period`,

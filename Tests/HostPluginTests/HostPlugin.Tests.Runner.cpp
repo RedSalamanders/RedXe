@@ -6913,6 +6913,9 @@ void TestActionValidation(bool& success) noexcept
     request.actionUtf8 = "system.window.focus";
     request.targetUtf8 = "exe:Zoom.exe";
     Check(host.ValidateAction(&request, nullptr) == S_OK, L"system.window.focus validates a window selector", success);
+    request.actionUtf8 = "keys.press";
+    request.targetUtf8 = "Ctrl+Shift+Q";
+    Check(host.ValidateAction(&request, nullptr) == S_OK, L"a valid chord through keys.press validates", success);
     request.targetUtf8 = "Hyper+Q";
     Check(host.ValidateAction(&request, nullptr) == E_INVALIDARG, L"an unknown modifier is invalid", success);
     request.actionUtf8 = "keys.down";
@@ -7426,6 +7429,7 @@ void TestHeldInputTimer(bool& success) noexcept
         Check(seqResult == S_FALSE && InjectedSince(0, {KeyInput(VK_CONTROL, false), KeyInput('A', false), KeyInput('A', true), KeyInput(VK_CONTROL, true)}),
               L"timed sequence injects first segment immediately and defers post-wait chords",
               success);
+        HostActions::SetHostWindow(window.get(), logHost.Interface());
         bool seqTimerDelivered      = false;
         const ULONGLONG seqDeadline = GetTickCount64() + 1000;
         while (GetTickCount64() < seqDeadline && ! seqTimerDelivered)
@@ -7436,8 +7440,8 @@ void TestHeldInputTimer(bool& success) noexcept
             {
                 if (message.wParam == HostActions::kSequenceTimerId)
                 {
-                    seqTimerDelivered = true;
-                    HostActions::OnSequenceTimer();
+                    HostActions::OnSequenceTimer(message.hwnd);
+                    seqTimerDelivered = HostActions::CopyCounters().injectedInputs == 8;
                 }
             }
         }
@@ -7450,12 +7454,233 @@ void TestHeldInputTimer(bool& success) noexcept
         const uint32_t injectedBeforeSwitch = HostActions::CopyCounters().injectedInputs;
         HostActions::SetHostWindow(secondWindow.get(), nullptr);
         const bool timerClearedOnSwitch = KillTimer(window.get(), HostActions::kSequenceTimerId) == FALSE;
-        HostActions::OnSequenceTimer();
+        HostActions::OnSequenceTimer(window.get());
         const bool noStaleInjectionAfterSwitch = HostActions::CopyCounters().injectedInputs == injectedBeforeSwitch;
         Check(startedPending && secondWindow && timerClearedOnSwitch && noStaleInjectionAfterSwitch,
               L"SetHostWindow cancels an active waiting sequence timer when switching host windows",
               success);
         HostActions::SetHostWindow(nullptr, nullptr);
+    }
+    // RV-05, RV-06, RV-07: controllable foreground/input sink for focus refusal, focus loss, batch boundaries, short SendInput, and sequence timer hardening.
+    if (keyPress)
+    {
+        const RedXeActionDescriptor* keyType     = findDescriptor("keys.type", "hello");
+        const RedXeActionDescriptor* windowFocus = findDescriptor("system.window.focus", "exe:Target.exe");
+        Check(keyType != nullptr && windowFocus != nullptr, L"keys.type and system.window.focus descriptors are available", success);
+        if (keyType && windowFocus)
+        {
+            struct SinkState final
+            {
+                HWND targetWindow     = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1111));
+                HWND otherWindow      = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x2222));
+                HWND foregroundWindow = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x2222));
+                bool targetFound      = true;
+                bool allowFocus       = true;
+                bool applyFocus       = true;
+                bool allowTimer       = true;
+                bool flipFgAfterBatch = false;
+                DWORD targetProcessId = 37;
+                std::chrono::steady_clock::time_point now{};
+                uint32_t shortLimit = UINT32_MAX;
+                uint32_t sendCalls  = 0;
+                std::array<uint32_t, 16> batchSizes{};
+                std::array<INPUT, 64> sentInputs{};
+                uint32_t sentTotal = 0;
+            };
+            static SinkState s_sink{};
+            s_sink = SinkState{};
+            HostActions::TestSeam seam{};
+            seam.getForeground = []() noexcept -> HWND { return s_sink.foregroundWindow; };
+            seam.setForeground = [](HWND target) noexcept -> bool
+            {
+                if (! s_sink.allowFocus)
+                {
+                    return false;
+                }
+                if (s_sink.applyFocus)
+                {
+                    s_sink.foregroundWindow = target;
+                }
+                return true;
+            };
+            seam.windowThreadProcessId = [](HWND window, DWORD* processId) noexcept -> DWORD
+            {
+                if (window == s_sink.targetWindow)
+                {
+                    *processId = s_sink.targetProcessId;
+                    return 11;
+                }
+                if (window == s_sink.otherWindow)
+                {
+                    *processId = 37;
+                    return 11;
+                }
+                return 0;
+            };
+            seam.selectWindow = [](const RedXeActions::WindowSelector&, HWND& out) noexcept -> bool
+            {
+                if (! s_sink.targetFound)
+                {
+                    out = nullptr;
+                    return false;
+                }
+                out = s_sink.targetWindow;
+                return true;
+            };
+            seam.sendInput = [](UINT count, const INPUT* inputs) noexcept -> UINT
+            {
+                if (s_sink.sendCalls < s_sink.batchSizes.size())
+                {
+                    s_sink.batchSizes[s_sink.sendCalls] = count;
+                }
+                ++s_sink.sendCalls;
+                const UINT sent = count > s_sink.shortLimit ? s_sink.shortLimit : count;
+                for (UINT i = 0; i < sent && s_sink.sentTotal < s_sink.sentInputs.size(); ++i)
+                {
+                    s_sink.sentInputs[s_sink.sentTotal++] = inputs[i];
+                }
+                if (s_sink.flipFgAfterBatch)
+                {
+                    s_sink.foregroundWindow = s_sink.otherWindow;
+                }
+                if (sent < count)
+                {
+                    SetLastError(ERROR_ACCESS_DENIED);
+                }
+                return sent;
+            };
+            seam.sequenceNow      = []() noexcept { return s_sink.now; };
+            seam.setSequenceTimer = [](HWND, UINT) noexcept
+            {
+                if (! s_sink.allowTimer)
+                {
+                    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+                    return false;
+                }
+                return true;
+            };
+            HostActions::SetTestSeamForTesting(&seam);
+            const auto clearSeam = wil::scope_exit([]() noexcept { HostActions::SetTestSeamForTesting(nullptr); });
+
+            // 1. Focus refusal -> E_ACCESSDENIED and zero input, including system.window.focus.
+            s_sink.allowFocus       = false;
+            s_sink.foregroundWindow = s_sink.otherWindow;
+            Check(HostActions::Execute(*windowFocus, "exe:Target.exe", true, nullptr) == E_ACCESSDENIED &&
+                      HostActions::Execute(*keyPress, "Ctrl+A@exe:Target.exe", true, nullptr) == E_ACCESSDENIED &&
+                      HostActions::Execute(*keyType, "hi@exe:Target.exe", true, nullptr) == E_ACCESSDENIED && s_sink.sendCalls == 0,
+                  L"RV-05: refused SetForegroundWindow fails with E_ACCESSDENIED and injects zero input",
+                  success);
+
+            s_sink.allowFocus = true;
+            s_sink.applyFocus = false;
+            Check(HostActions::Execute(*keyPress, "Ctrl+A@exe:Target.exe", true, nullptr) == E_ACCESSDENIED && s_sink.sendCalls == 0,
+                  L"RV-05: a reported activation cannot substitute a different foreground window from the same process",
+                  success);
+
+            // 2. Missing target -> ERROR_NOT_FOUND and zero input.
+            s_sink.applyFocus  = true;
+            s_sink.targetFound = false;
+            Check(HostActions::Execute(*keyPress, "Ctrl+A@exe:Missing.exe", true, nullptr) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) && s_sink.sendCalls == 0,
+                  L"RV-05: missing target window fails with ERROR_NOT_FOUND and zero input",
+                  success);
+
+            // 3. Focus loss between keys.type batches (20 chars = 40 INPUTs -> batch 1 of 32, batch 2 blocked).
+            s_sink.targetFound      = true;
+            s_sink.foregroundWindow = s_sink.targetWindow;
+            s_sink.flipFgAfterBatch = true;
+            Check(HostActions::Execute(*keyType, "12345678901234567890@exe:Target.exe", true, nullptr) == E_ACCESSDENIED && s_sink.sendCalls == 1 &&
+                      s_sink.batchSizes[0] == 32,
+                  L"RV-05: keys.type aborts second batch with E_ACCESSDENIED when foreground ownership is lost",
+                  success);
+
+            // 4. RV-07: Six Ctrl+Shift+<key> chords (6 * 6 = 36 INPUTs) must flush at 30 + 6 without splitting a chord.
+            s_sink                  = SinkState{};
+            s_sink.foregroundWindow = s_sink.targetWindow;
+            Check(HostActions::Execute(
+                      *keyPress, "Ctrl+Shift+A,Ctrl+Shift+B,Ctrl+Shift+C,Ctrl+Shift+D,Ctrl+Shift+E,Ctrl+Shift+F@exe:Target.exe", true, nullptr) == S_OK &&
+                      s_sink.sendCalls == 2 && s_sink.batchSizes[0] == 30 && s_sink.batchSizes[1] == 6,
+                  L"RV-07: six Ctrl+Shift+<key> chords flush at 30+6 so no chord splits across the 32-INPUT batch boundary",
+                  success);
+
+            // 5. RV-07: Short SendInput (2 of 4 in Ctrl+A) fails and releases pressed Ctrl and A in reverse order.
+            s_sink                  = SinkState{};
+            s_sink.foregroundWindow = s_sink.targetWindow;
+            s_sink.shortLimit       = 2;
+            const HRESULT shortRes  = HostActions::Execute(*keyPress, "Ctrl+A@exe:Target.exe", true, nullptr);
+            Check(shortRes == E_ACCESSDENIED && s_sink.sendCalls == 2 && s_sink.sentTotal == 4 && (s_sink.sentInputs[2].ki.dwFlags & KEYEVENTF_KEYUP) != 0 &&
+                      (s_sink.sentInputs[3].ki.dwFlags & KEYEVENTF_KEYUP) != 0 && s_sink.sentInputs[2].ki.wScan == s_sink.sentInputs[1].ki.wScan &&
+                      s_sink.sentInputs[3].ki.wScan == s_sink.sentInputs[0].ki.wScan,
+                  L"RV-07: short SendInput releases only the accepted keys in reverse order",
+                  success);
+
+            // 6. RV-06: Arm failure without host window fails non-trailing wait, while trailing wait is omitted.
+            s_sink                  = SinkState{};
+            s_sink.foregroundWindow = s_sink.targetWindow;
+            HostActions::SetHostWindow(nullptr, nullptr);
+            Check(HostActions::Execute(*keyPress, "Ctrl+A,wait:25,Ctrl+B@exe:Target.exe", true, nullptr) == HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE) &&
+                      s_sink.sendCalls == 0,
+                  L"RV-06: missing host window refuses a timed sequence before dispatch",
+                  success);
+            Check(HostActions::Execute(*keyPress, "Ctrl+A,wait:25@exe:Target.exe", true, nullptr) == S_OK && s_sink.sendCalls == 1,
+                  L"RV-06: a trailing wait needs no timer",
+                  success);
+
+            HostActions::SetHostWindow(window.get(), logHost.Interface());
+            s_sink                  = SinkState{};
+            s_sink.foregroundWindow = nullptr;
+            Check(HostActions::Execute(*keyPress, "wait:25,Ctrl+B", true, nullptr) == E_ACCESSDENIED && s_sink.sendCalls == 0,
+                  L"RV-06: a bare timed sequence requires a starting foreground window",
+                  success);
+
+            s_sink.foregroundWindow = s_sink.targetWindow;
+            s_sink.allowTimer       = false;
+            const HRESULT armError  = HostActions::Execute(*keyPress, "Ctrl+A,wait:25,Ctrl+B", true, nullptr);
+            Check(armError == HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_MEMORY) && s_sink.sendCalls == 1,
+                  L"RV-06: timer creation failure stops the sequence after its already sent segment",
+                  success);
+            s_sink.now += std::chrono::milliseconds{25};
+            HostActions::OnSequenceTimer(window.get());
+            Check(s_sink.sendCalls == 1, L"RV-06: a failed timer arm leaves nothing to resume", success);
+
+            s_sink                  = SinkState{};
+            s_sink.foregroundWindow = s_sink.targetWindow;
+            Check(HostActions::Execute(*keyPress, "Ctrl+A,wait:25,Ctrl+B@foreground", true, nullptr) == S_FALSE && s_sink.sendCalls == 1,
+                  L"RV-06: @foreground timed sequence arms timer after first segment",
+                  success);
+            s_sink.foregroundWindow = s_sink.otherWindow;
+            s_sink.now += std::chrono::milliseconds{25};
+            HostActions::OnSequenceTimer(s_sink.otherWindow);
+            Check(s_sink.sendCalls == 1, L"RV-06: stale OnSequenceTimer for wrong HWND is ignored", success);
+            HostActions::OnSequenceTimer(window.get());
+            Check(s_sink.sendCalls == 1, L"RV-06: post-wait focus loss cancels remaining segment", success);
+
+            s_sink                  = SinkState{};
+            s_sink.foregroundWindow = s_sink.targetWindow;
+            Check(HostActions::Execute(*keyPress, "wait:25,Ctrl+A", true, nullptr) == S_FALSE,
+                  L"RV-06: a bare timed sequence binds the initial foreground identity",
+                  success);
+            ++s_sink.targetProcessId;
+            s_sink.now += std::chrono::milliseconds{25};
+            HostActions::OnSequenceTimer(window.get());
+            Check(s_sink.sendCalls == 0, L"RV-06: a reused foreground handle with a different owner receives zero input", success);
+
+            s_sink                  = SinkState{};
+            s_sink.foregroundWindow = s_sink.targetWindow;
+            Check(HostActions::Execute(*keyPress, "wait:25,Ctrl+A", true, nullptr) == S_FALSE, L"RV-06: initial sequence waits before dispatch", success);
+            s_sink.now += std::chrono::milliseconds{10};
+            Check(
+                HostActions::Execute(*keyPress, "wait:100,Ctrl+B", true, nullptr) == S_FALSE, L"RV-06: a replacement sequence arms its own deadline", success);
+            s_sink.now += std::chrono::milliseconds{15};
+            HostActions::OnSequenceTimer(window.get());
+            Check(s_sink.sendCalls == 0, L"RV-06: a stale timer on the same host respects the replacement deadline", success);
+            HostActions::SetHostWindow(window.get(), logHost.Interface());
+            s_sink.now += std::chrono::milliseconds{85};
+            HostActions::OnSequenceTimer(window.get());
+            Check(s_sink.sendCalls == 1 && s_sink.sentTotal == 4,
+                  L"RV-06: the replacement sends its chord at its deadline after the host log is refreshed",
+                  success);
+            HostActions::SetHostWindow(nullptr, nullptr);
+        }
     }
     Check(SUCCEEDED(logHost.FlushLog(10'000)), L"the held-input log drains", success);
     const std::string bytes = ReadTodayLog(root);

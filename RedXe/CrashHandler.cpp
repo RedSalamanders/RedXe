@@ -271,7 +271,7 @@ void WriteMarkerFile(const wchar_t* dumpPath) noexcept
     {
         return;
     }
-    wil::unique_handle marker(CreateFileW(g_markerTemporaryPath, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+    wil::unique_hfile marker(CreateFileW(g_markerTemporaryPath, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
     if (! marker)
     {
         return;
@@ -441,12 +441,12 @@ void RemoveReportPair(const wchar_t* directory, const WIN32_FIND_DATAW& report) 
     {
         return;
     }
-    wil::unique_handle dump(CreateFileW(path, DELETE | FILE_READ_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    wil::unique_hfile dump(CreateFileW(path, DELETE | FILE_READ_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (! dump || ! ReplacePathExtension(path, L".txt"))
     {
         return;
     }
-    wil::unique_handle sidecar(CreateFileW(path, DELETE | FILE_READ_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    wil::unique_hfile sidecar(CreateFileW(path, DELETE | FILE_READ_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (! sidecar && GetLastError() != ERROR_FILE_NOT_FOUND)
         return;
     if (! MarkOwnedFileForRemoval(dump.get(), &report.ftLastWriteTime))
@@ -530,6 +530,13 @@ void EnableReports() noexcept
     ConfigureDefaultCrashDirectory();
 }
 
+#if defined(REDXE_HOST_PLUGIN_TESTS)
+void WritePendingMarkerForTesting(const wchar_t* dumpPath) noexcept
+{
+    WriteMarkerFile(dumpPath);
+}
+#endif
+
 bool TakePendingNotice(bool interactive, wchar_t (&dumpPath)[kCrashNoticePathCapacity]) noexcept
 {
     dumpPath[0] = L'\0';
@@ -537,7 +544,7 @@ bool TakePendingNotice(bool interactive, wchar_t (&dumpPath)[kCrashNoticePathCap
     {
         return false;
     }
-    wil::unique_handle marker(CreateFileW(g_markerPath, GENERIC_READ | DELETE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    wil::unique_hfile marker(CreateFileW(g_markerPath, GENERIC_READ | DELETE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (! marker || ! MarkOwnedFileForRemoval(marker.get()))
     {
         return false;

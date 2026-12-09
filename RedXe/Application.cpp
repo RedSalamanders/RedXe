@@ -6517,7 +6517,7 @@ LRESULT Application::HandleMessage(HWND window, UINT message, WPARAM wParam, LPA
             }
             if (wParam == HostActions::kSequenceTimerId)
             {
-                HostActions::OnSequenceTimer();
+                HostActions::OnSequenceTimer(window);
                 return 0;
             }
             if (wParam == kDockDashboardResizeTimerId)
