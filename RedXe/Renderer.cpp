@@ -44,10 +44,10 @@ HRESULT Renderer::Initialize(HWND window, bool forceWarp, DashboardHost& dashboa
         return HRESULT_FROM_WIN32(GetLastError());
     }
 
-    _window        = window;
-    _forceWarp     = forceWarp;
-    _dashboardHost = &dashboardHost;
-    _dpi           = dpi;
+    _window              = window;
+    _forceWarp           = forceWarp;
+    _dashboardHost       = &dashboardHost;
+    _dpi                 = dpi;
     const HRESULT result = CreateDeviceResources();
     if (FAILED(result))
         Shutdown();
