@@ -4,8 +4,9 @@ Status: ACTIVE
 Created: 2026-12-08
 Review scope: `682b1e5ba759562c4a4123665a63ce3825dddfe0` (`2026-11-28`) -> `0f5b3d0cae0cdcc99c289a6311e7146ffe2f7cdb` (`2026-12-04`) plus the December 7–8 changes (subsequently merged into `main` as PR #219, `0a8f0c4`).
 
-Execution baseline reviewed on 2026-12-08 at `17b9380eaceb339330e3b18409fc2243e03e863f`, including the shared
-metric history rings from PR #221. Before each slice, compare its source paths and tests with current `origin/main`
+Execution reviewed on 2026-12-09 at `644b4cae18b5843792d8c1cf2b2698e40aca37eb`. This includes the shared metric
+history rings from PR #221, the first state-machine and presentation fixes from PRs #224–225, and the input and
+crash-store fixes from PR #226. Before each slice, compare its source paths and tests with current `origin/main`
 and inspect staged, unstaged, and untracked work on those paths.
 
 Expected domain specs to update:
@@ -27,10 +28,10 @@ The original `RV-01` through `RV-50` IDs record the review findings and their cu
 
 ## Execution order and ownership
 
-1. Start with [input actions](#slice-1b-input-actions-and-zoom). Land `RV-05` through `RV-08` with `RV-46` and the
-   input tests in that slice.
-2. Land `RV-01` and `RV-03` as independent fixes. Group the XENEON transitions (`RV-02`, `RV-04`, `RV-28`).
-   Review `RV-26` against the lock/resume evidence and pair its regression coverage with any change to presentation outcomes.
+1. Keep the merged input and crash fixes as the baseline. Add the remaining timer-dispatch coverage and map
+   affected suites before relying on narrow test selection.
+2. Land `RV-01` independently. Group the XENEON transitions (`RV-02`, `RV-04`, `RV-28`). Check the presentation
+   changes from PR #225 and record the remaining live qualification under `RV-50`.
 3. Treat the `RV-32` driver I/O lifetime fix as Phase 1 work. Land it before adding EMI retry or backoff behavior and
    before consolidating the I/O helpers in `RV-44`.
 4. Land the remaining correctness and tooling fixes with their regressions. Use the current shared-ring design for the
@@ -46,6 +47,14 @@ The [shared work ownership table](ExplicitStateMachines_2026-11-10.md#shared-wor
 tests, and receipts for both plans. This plan owns the shared defect fixes. State-machine slices use those fixes
 and their evidence as inputs to the broader controller changes. Update both plan records from the same receipt
 when a shared acceptance case passes.
+
+## Proposals removed during review
+
+| Proposal | Disposition |
+| --- | --- |
+| Renormalize the 17 files in `RV-25` | `git ls-files --eol` at `644b4ca` reports LF in the index and the checkout endings required by `.gitattributes`. |
+| Add a cursor fence or a full-monitor AppBar for XENEON isolation | [Core_Settings.md](../../Core/Core_Settings.md) defines isolation as topmost tool-window chrome with native touch. Remove the obsolete wording and unused fence helpers under `RV-24` and `RV-41`. |
+| Force the same Windows floor for ZIP and WinGet delivery | The portable app and the WinGet distribution have separate contracts. [Build_Packaging.md](../../Build/Build_Packaging.md#winget-manifest-winget-manifestps1-buildwingetpsm1) and the manifest fixture deliberately require `10.0.22000.2600` for WinGet. Document both floors where users choose a delivery channel. |
 
 ---
 
@@ -72,12 +81,10 @@ when a shared acceptance case passes.
     hide/show, and dock ↔ isolated transitions on an owned window. Verify each final window and renderer state
     and verify a valid frame after restore.
 
-- [ ] **RV-03**: Replace 4 `wil::unique_handle` wrappers on `CreateFileW` with `wil::unique_hfile` (`RedXe/CrashHandler.cpp:274, 444, 449, 540`)
-  - **Trigger / Impact**: `CreateFileW` returns `INVALID_HANDLE_VALUE` (`-1`), which `wil::unique_handle` treats as truthy (`operator bool() == true`). In `TakePendingNotice` (`L540`), every normal startup without `last_crash.txt` passes `INVALID_HANDLE_VALUE` to `MarkOwnedFileForRemoval` and calls `CloseHandle(INVALID_HANDLE_VALUE)` (faulting under strict handle checks / AppVerifier). In `RemoveReportPair` (`L444, L449`), a `.dmp` without a `.txt` sidecar fails `MarkOwnedFileForRemoval(INVALID_HANDLE_VALUE)` and rolls back `dump`'s `FileDispositionInfo`, preventing orphan `.dmp` retention pruning. In `WriteMarkerFile` (`L274`, fault path), a failed `CREATE_NEW` writes to and closes `INVALID_HANDLE_VALUE` and deletes `g_markerTemporaryPath`.
-  - **Repair**: Change all four handles to `wil::unique_hfile` (matching `L228` and `L316`).
-  - In [HostPlugin crash tests](../../../Tests/HostPluginTests/HostPlugin.Tests.CrashReports.cpp), verify unpaired
-    `.dmp` retention pruning and normal startup with a missing marker. Use the isolated crash harness for the
-    strict-handle check and verify a failed marker creation leaves an existing temporary marker intact.
+- [x] **RV-03** Use `wil::unique_hfile` for the four crash-store `CreateFileW` owners.
+  [PR #226](https://github.com/RedSalamanders/RedXe/pull/226) covers orphan retention, an absent marker,
+  and preservation of an occupied temporary marker under strict handle checking. The isolated crash-store
+  and fatal-process suites passed in all three x64 profiles at `950a3bd`.
 
 - [ ] **RV-04**: Reposition already-isolated XENEON window when `_xeneonBounds` changes on `WM_DISPLAYCHANGE` (`RedXe/Application.cpp:3209-3219, 6581-6586`)
   - If the bounds change while isolation stays enabled, `ApplyXeneonIsolationSettings` skips placement. The
@@ -95,50 +102,32 @@ when a shared acceptance case passes.
 
 ### Slice 1B Input actions and Zoom
 
-- [ ] **RV-05**: Fix `FocusWindow` ignoring `SetForegroundWindow` failure (`RedXe/HostActions.cpp:362-404, 459-464`)
-  - `FocusWindow` returns `S_OK` after a refused `SetForegroundWindow`. Targeted actions can then send input
-    to the window that still owns the foreground.
-  - Require the selected top-level window to be foreground before each targeted `keys.press` or `keys.type`
-    injection batch. When a focus request is necessary, check its result and verify foreground identity before
-    sending. Return `E_ACCESSDENIED` if the request is refused or foreground ownership has changed.
-  - In `HostPlugin`, use a controllable foreground and input sink. Verify zero input for focus refusal, a missing
-    target, and a different foreground window owned by the same process. Exercise focus loss between text batches.
-    Verify `system.window.focus` reports refusal through the same path.
+- [x] **RV-05** Verify the selected window and its owner before targeted input.
+  [PR #226](https://github.com/RedSalamanders/RedXe/pull/226) uses a controlled foreground and input sink to cover
+  focus refusal, a missing window, a different foreground window in the same process, and focus loss between
+  batches. The same guard handles `system.window.focus`.
 
 - [ ] **RV-06**: Harden timed `keys.press` sequences (`wait:<ms>`) (`RedXe/HostActions.cpp:320-360, 1193-1211, 1303-1310`)
-  - Pending sequences lose target identity across waits. The resume path can skip a wait when no host window
-    exists or timer creation fails, strand a sequence on host replacement, and discard deferred errors. The
-    sequence and dock-resize preview also both use timer ID `0x5C8` on the same HWND, and the sequence wins
-    dispatch ([Application.cpp](../../../RedXe/Application.cpp#L6658),
-    [Application.h](../../../RedXe/Application.h#L504), [HostActions.h](../../../RedXe/HostActions.h#L93)).
-  - Keep the selected window identity through each wait, including explicit `@foreground`, and cancel if it is
-    gone or has lost foreground ownership. Resolve the foreground contract for unsuffixed timed sequences in
-    `RV-08`. Fail if a required timer cannot be armed, omit trailing waits, cancel or safely re-arm on host
-    replacement, and log deferred failures as `action-failed`. Give the two timers distinct IDs and guard the
-    armed sequence so a stale `WM_TIMER` cannot advance or cancel its replacement.
-  - In `HostPlugin`, cover per-wait and total wait bounds, ordered delivery, post-wait focus loss, arm failure,
-    trailing waits, overlap cancellation, stale timer delivery, and host-window replacement. Exercise the
-    actual dispatch for both timers and verify dock resize and chord delivery proceed independently.
+  - [PR #224](https://github.com/RedSalamanders/RedXe/pull/224) assigned distinct timer IDs with compile-time
+    assertions. [PR #226](https://github.com/RedSalamanders/RedXe/pull/226) keeps the target through waits,
+    checks the armed window and deadline, handles arming failures and trailing waits, and logs deferred errors.
+    Its HostPlugin tests cover ordered delivery, focus loss, bounds on each injection batch, failed arming,
+    stale timer delivery, disappearing or recycled targets, and host-window replacement.
+  - Verify individual and cumulative wait bounds through action validation. Exercise production dispatch
+    for both the dock resize preview and chord timer on the same owned window.
 
-- [ ] **RV-07**: Prevent `DrainSequenceSegment` from splitting a chord across the 32-`INPUT` `SendInput` batch boundary (`RedXe/HostActions.cpp:128-139, 342-356`)
-  - **Trigger / Impact**: `DrainSequenceSegment` fills up to `16 * 10 = 160` `INPUT`s into one buffer and `Inject` chunks strictly at `kMaximumInputBatch` (32). Six `Ctrl+Shift+<key>` chords split `Ctrl DOWN, Shift DOWN` (batch 1) from `UP`s (batch 2); if batch 2 fails (UIPI/UAC), modifiers remain stuck down OS-wide with no hold timer tracking them.
-  - Flush the current batch before adding a chord that exceeds the remaining capacity. Handle a short
-    `SendInput` count as a failure and account for any down events already sent.
-  - In `HostPlugin`, record individual injection calls using a test sink. Verify at least six modifier chords
-    cross the batch limit with each chord intact. Simulate a short send and verify sequence cancellation and
-    bounded cleanup of input the action actually pressed.
+- [x] **RV-07** Keep each chord whole across the 32-event injection limit and release accepted downs on a short send.
+  [PR #226](https://github.com/RedSalamanders/RedXe/pull/226) proves the 30-plus-6 split for six modifier chords
+  and verifies reverse-order cleanup of the keys the test sink accepted.
 
-- [ ] **RV-08**: Reconcile `Specs/Plugins/Plugins_Actions.md:164` with non-blocking `keys.press` timer deferral (`RedXe/HostActions.cpp:335-338`)
-  - **Trigger / Impact**: [Plugins_Actions.md](../../Plugins/Plugins_Actions.md) specifies `Sleep` for `wait:<ms>` (violating the 20 ms UI-thread budget), whereas the implementation uses `kSequenceTimerId` deferral returning `S_FALSE` and cancelling any prior pending sequence.
-  - Update [Plugins_Actions.md](../../Plugins/Plugins_Actions.md), [Plugins_Zoom.md](../../Plugins/Plugins_Zoom.md),
-    and the affected user examples to describe timer deferral, `S_FALSE`, foreground checks, and overlap and
-    failure handling. Record the intended bare timed-sequence behavior. The proposed default is to bind the
-    foreground present at the start of the sequence and cancel on a focus change.
-  - Extend `Zoom` with default and custom target forwarding for the nine uncovered verbs using the fake host.
+- [x] **RV-08** Document nonblocking deferral and initial foreground binding, including Zoom overrides.
+  [PR #226](https://github.com/RedSalamanders/RedXe/pull/226) updated the action contract, implemented the
+  starting-window policy, and passed default and custom target forwarding for all nine verbs through the fake host.
+  [Plugins_Zoom.md](../../Plugins/Plugins_Zoom.md) records the host's later timer and execution result.
 
-- [ ] **RV-46** Restore `request.actionUtf8 = "keys.press"` before the invalid `"Hyper+Q"` validation in
-  [HostPlugin.Tests.Runner.cpp](../../../Tests/HostPluginTests/HostPlugin.Tests.Runner.cpp#L6773). Include a
-  valid chord through the same action to show the negative case reaches the chord parser.
+- [x] **RV-46** Restore `keys.press` before the unknown-modifier validation.
+  [PR #226](https://github.com/RedSalamanders/RedXe/pull/226) validates `Ctrl+Shift+Q` and then refuses
+  `Hyper+Q` through the same descriptor.
 
 ### Slice 1C SystemData and PowerSensors
 
@@ -245,20 +234,17 @@ when a shared acceptance case passes.
 
 ### Slice 1E Build CI and documentation
 
-- [ ] **RV-21**: Enforce Allowed Write Locations (Fail Closed) in `measure-av-views.ps1:33-34, 117` and `Build/Package.psm1:272-273, 557-558`
-  - **Trigger / Impact**: Arbitrary `-OutputPath` / `-OutputDirectory` inputs create directories and write artifacts without `Assert-CiContainedPath` containment or reparse-point checks.
-  - **Repair**: Validate via `Assert-CiContainedPath` against `.build` (or an explicit authorized parent root) before creating directories or writing files.
-  - In `BuildProcess`, verify the default and an approved contained destination. Exercise refusal of an
-    out-of-root destination and a reparse ancestor before directory creation or artifact removal.
+- [x] **RV-21** Check AV measurement and package paths beneath their checkout's `.build` before writing.
+  The hosted adapter and packaging fixtures passed ordinary, out-of-root and reparse-path controls. The paired
+  runner measures into the measured checkout, then copies the raw receipt into the study's evidence directory.
 
-- [ ] **RV-22**: Give `measure-av-views.ps1` a unique per-run output path in `Tools/Invoke-ProjectCi.ps1:85` and remove duplicate `GITHUB_OUTPUT` append at `L96`
-  - **Trigger / Impact**: `L85` passes static `.build/reports/av-native-views.json`, causing `measure-av-views.ps1:34` to throw on reruns or multi-configuration qualification in one workspace; `L54` and `L96` append `evidence_directory=` twice.
-  - **Repair**: Use a per-run filename (`av-native-views-<platform>-<config>-<guid>.json`) and remove the duplicate `L96` write.
-  - Verify two consecutive runs for one profile keep distinct receipts and write the `evidence_directory` output once each.
+- [x] **RV-22** Give each hosted AV measurement a unique receipt and emit `evidence_directory` once.
+  The adapter fixture passed two same-profile invocations, a different platform and profile, and the ASan
+  no-measurement case.
 
-- [ ] **RV-23**: Make `test.ps1:270, 749` locale-safe on `fr-FR` Windows hosts
-  - **Trigger / Impact**: Embedded `RedXe/Lang/fr-FR/Strings.rc:10` localizes `IDS_COMMAND_UNKNOWN_ARGUMENT` via `LoadStringW`, causing `test.ps1`'s hardcoded English `-notmatch 'Unknown argument "--no-such-switch"'` to fail `LauncherAlias` and `HostSmoke` on French Windows.
-  - **Repair**: Assert exit code `2` + presence of `--no-such-switch` (or locale-aware matching), or force neutral/English UI language in those test invocations.
+- [x] **RV-23** Match exit code 2 and the literal rejected switch through the application and its command alias.
+  `LauncherAlias` and `HostSmoke` passed on the existing x64 Debug build. The assertion accepts the same literal
+  from the embedded French resource, which uses translated wording and guillemets.
 
 - [ ] **RV-24**: Fix broken `docs/plugins/zoom.md:67-69` example and align `isolateXeneonDisplay` / `columnMode` descriptions
   - **Trigger / Impact**: `docs/plugins/zoom.md:67-69` uses invalid glyph names `"MicOff"` and `"Contact"` (`Common/Actions/FluentGlyphNames.h:20-37`) and bare `"target": "exe:msedge.exe"` on `zoom.raiseHand` (rejected by `ValidateTarget`; requires `"Alt+Y@exe:msedge.exe"`). `Specs/SettingsStore.schema.json:38-41`, `RedXe/Settings.h:22-23, 46, 334`, and `RedXe/XeneonIsolation.h:9-11` claim mouse fencing (`WH_MOUSE_LL`) and AppBar reservation contrary to `Application.cpp`, [Core_Settings.md](../../Core/Core_Settings.md), and [UI_Windowing.md](../../UI/UI_Windowing.md). [Core_Settings.md](../../Core/Core_Settings.md) (`L315`) and `ProcessMonitorWidget.h:12` state `columnMode: "auto"` uses 2 columns at >= 560 DIP rather than dynamic 1–6 columns (`ProcessMonitorWidget.cpp:304-308`), and `Specs/SettingsStore.schema.json:159-163` lacks a `description` for `columnMode`.
@@ -270,10 +256,10 @@ when a shared acceptance case passes.
   `TracePixel.hlsl`, `TraceVertex.hlsl`, and `RedXe/XeneonIsolation.h`. LF applies to `docs/actions.md`,
   `docs/plugins/README.md`, `docs/plugins/zoom.md`, and `Specs/Plugins/Plugins_Zoom.md`.
 
-- [ ] **RV-47** Map `Plugins/ProcessViewer/**` and `Common/Actions/**` in
-  [Tests/test-scopes.json](../../../Tests/test-scopes.json) before relying on affected coverage for those paths.
-  In `BuildProcess` or a scoped planner fixture, show that representative C++, header, and shader inputs select
-  their consumer suites and that an unknown input retains the conservative fallback.
+- [x] **RV-47** Map ProcessViewer and shared action inputs to their consumer suites.
+  [The scope planner fixture](../../../Tests/BuildProcessTests/ScopedTesting.Tests.ps1) passed 14 cases,
+  including native project inputs, the Logicon consumer of shared rendering code, representative shaders,
+  and conservative fallback for unmapped executable inputs.
 
 ---
 
@@ -281,17 +267,15 @@ when a shared acceptance case passes.
 
 ### Host lifecycle follow-up
 
-- [ ] **RV-26** Confirm and handle presentation outcomes across session transitions.
-  - The [December 4 pacing receipt](../../../Measurements/EcosystemAuditRemediation_2026-12-01/README.md#live-frame-pacing-on-windows-x64)
-    held `DXGI_STATUS_OCCLUDED` as the prior result during lock and recorded `S_OK` under ordinary window overlap
-    and after unlock. Confirm the result and scheduler behavior on the current swap chain, including the reported
-    locked-session renderer test failure.
-  - Give completed presentation, skipped presentation, and rebuilt resources explicit outcomes. Preserve
-    inactive message waits and allow a fresh frame on resume. Advance pacing and clear recovery bookkeeping
-    only on a completed presentation. Use the same readiness handling as `RV-01`.
-  - In `HostPlugin`, exercise each applicable outcome and show lock/minimize/cloak admission blocks waits,
-    a rebuild schedules a fresh frame, and the next eligible frame presents once. Retain the actual `Present`
-    results from the applicable live session checks in `RV-50`.
+- [ ] **RV-26** Complete presentation-outcome coverage across session transitions.
+  - [PR #225](https://github.com/RedSalamanders/RedXe/pull/225) gave completed, skipped, rebuilt, and failed
+    presentations explicit outcomes. Tie pacing and recovery bookkeeping to those outcomes when fixing frame
+    readiness in `RV-01`.
+  - Use the automated lifecycle tests for each outcome and lock/minimize/cloak admission. Retain actual
+    `Present` results from the live session checks in `RV-50`. The
+    [December 4 pacing receipt](../../../Measurements/EcosystemAuditRemediation_2026-12-01/README.md#live-frame-pacing-on-windows-x64)
+    held `DXGI_STATUS_OCCLUDED` as the prior result during lock and recorded `S_OK` under ordinary overlap and
+    after unlock. Treat those observations as historical evidence.
 
 - [ ] **RV-27** Make renderer teardown, partial creation, and resize failure transactional
   (`Renderer::ReleaseDeviceResources`, `CreateDeviceResources`, `Resize`).

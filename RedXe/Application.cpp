@@ -984,25 +984,22 @@ int Application::Run(int showCommand, std::wstring_view settingsPath) noexcept
     PublishHostState();
     ShowActionNotices();
 
-    // A dock's previous-crash notice comes before the bar is shown and has no owner: under an owned notice the bar
-    // would be a topmost window with no presented frame, and closing the notice would activate it, which breaks
-    // show-without-focus and holds an autohide bar open (Core_CrashHandling.md "Previous-crash notice"). An unattended
-    // run shows none and leaves the marker for the next interactive start.
-    const bool noticeBeforeShow = _dockActive;
+    // The independently shown crash notice keeps a dock or isolated tool window from taking focus on dismissal.
+    _xeneonIsolationAllowed     = ! _unattended;
+    const bool isolateLaunch    = XeneonIsolationActive(_settings->isolateXeneonDisplay, _xeneonIsolationAllowed, _dockActive, _xeneonFound, true);
+    const bool noticeBeforeShow = _dockActive || isolateLaunch;
     const bool showCrashNotice  = ! _unattended && showCommand != SW_HIDE;
     if (noticeBeforeShow && showCrashNotice)
     {
         CrashHandler::ShowPreviousCrashUiIfPresent(nullptr);
     }
     // A dock (or an isolated XENEON display) is shown without taking the focus: the user's current window keeps focus.
-    _xeneonIsolationAllowed  = ! _unattended;
-    const bool isolateLaunch = _settings && XeneonIsolationActive(_settings->isolateXeneonDisplay, _xeneonIsolationAllowed, _dockActive, _xeneonFound, true);
     if (isolateLaunch)
     {
         ApplyXeneonWindowChrome(true);
         _xeneonIsolated = true;
     }
-    ShowWindow(_window.get(), (_dockActive || isolateLaunch) ? SW_SHOWNOACTIVATE : showCommand);
+    ShowWindow(_window.get(), XeneonStartupShowCommand(showCommand, noticeBeforeShow));
     UpdateWindow(_window.get());
     _windowVisible = IsWindowVisible(_window.get()) != FALSE;
     if (! noticeBeforeShow && showCrashNotice)
@@ -1127,11 +1124,18 @@ int Application::Run(int showCommand, std::wstring_view settingsPath) noexcept
             // Input arrived while a back buffer was still in flight: dispatch it before building the frame.
             continue;
         }
+        const uint64_t waitedGeneration = _renderer.FrameLatencyGeneration();
         if (_dockSlideActive)
         {
             // The slide steps here, after the wait and right before the frame that shows the step, so the window size
             // and the top or left translation reach DWM with that frame's Present rather than one composition early.
             TickDockSlide();
+        }
+        if (_renderer.FrameLatencyGeneration() != waitedGeneration)
+        {
+            // A sent window message during the slide moved the host to another swap chain.
+            _continuousFramePacer.ConsumeFrameLatency();
+            continue;
         }
 
         const std::chrono::duration<float> elapsed = std::chrono::steady_clock::now() - startTime;
@@ -1144,11 +1148,18 @@ int Application::Run(int showCommand, std::wstring_view settingsPath) noexcept
         if (focusedViewPrepared || result == S_FALSE)
             RefreshTextServices(focusedViewPrepared);
         RefreshAccessibility(preparedWidgets);
-        PresentationOutcome outcome =
-            result == S_FALSE ? PresentationOutcome::Rebuilt : (FAILED(result) ? PresentationOutcome::Failed : PresentationOutcome::Skipped);
-        if (result == S_OK || (result == S_FALSE && frameState.dockHidden))
-            result = _renderer.Render(elapsedSeconds, deltaSeconds, &outcome);
-        _continuousFramePacer.ConsumeFrameLatency();
+        PresentationOutcome outcome = FAILED(result) ? PresentationOutcome::Failed : PresentationOutcome::Skipped;
+        bool presentAttempted       = false;
+        if (result == S_OK)
+        {
+            result           = _renderer.Render(elapsedSeconds, deltaSeconds, &outcome);
+            presentAttempted = _renderer.LastFramePresentAttempted();
+        }
+        else if (result == S_FALSE && _renderer.FrameLatencyGeneration() != waitedGeneration)
+        {
+            outcome = PresentationOutcome::Rebuilt;
+        }
+        _continuousFramePacer.FinishFrame(_renderer.FrameLatencyGeneration(), presentAttempted);
         if (FAILED(result))
         {
             RecordRuntimeFailure(result, "render-failed");
@@ -1167,7 +1178,7 @@ int Application::Run(int showCommand, std::wstring_view settingsPath) noexcept
         {
             ClearScheduledFrameDeadline();
         }
-        if (followUp.advanceContinuousPacer)
+        if (followUp.advanceContinuousPacer && ! DockHidden())
         {
             _continuousFramePacer.Presented(ContinuousFramePacer::Clock::now());
         }
@@ -2264,7 +2275,7 @@ HRESULT Application::ResizeDockDashboard() noexcept
     return result;
 }
 
-HRESULT Application::ApplyDockSettings(const DockSettings& documentDock) noexcept
+HRESULT Application::ApplyDockSettings(const DockSettings& documentDock, bool isolateXeneon) noexcept
 {
     const DockSettings next = EffectiveDockSettings(documentDock, _dockOverrides);
     if (next == _dock)
@@ -2277,13 +2288,13 @@ HRESULT Application::ApplyDockSettings(const DockSettings& documentDock) noexcep
         // back to the kind the window had, like a failed combined reload, and the caller rejects the reload.
         const DockSettings previous = _dock;
         StandardPlacement placement{};
-        const HRESULT result = SwitchWindowKind(next, false, placement);
+        const HRESULT result = SwitchWindowKind(next, isolateXeneon, false, placement);
         if (SUCCEEDED(result))
         {
             return S_OK;
         }
         LogWindowKindSwitchFailed(result);
-        const HRESULT restored = SwitchWindowKind(previous, true, placement);
+        const HRESULT restored = SwitchWindowKind(previous, _settings->isolateXeneonDisplay, true, placement);
         return FAILED(restored) ? restored : result;
     }
     const DockMode previousMode = _dock.mode;
@@ -2346,9 +2357,9 @@ void Application::ResetDockPlacementState() noexcept
     _dockPinnedByAction      = false;
 }
 
-HRESULT Application::SwitchWindowKind(const DockSettings& next, bool rollback, StandardPlacement& placement) noexcept
+HRESULT Application::SwitchWindowKind(const DockSettings& next, bool isolateXeneon, bool rollback, StandardPlacement& placement) noexcept
 {
-    HRESULT result = RestyleWindowKind(next, rollback, placement);
+    HRESULT result = RestyleWindowKind(next, isolateXeneon, rollback, placement);
     if (SUCCEEDED(result))
     {
         result = RebuildPresentation();
@@ -2360,14 +2371,16 @@ HRESULT Application::SwitchWindowKind(const DockSettings& next, bool rollback, S
     return result;
 }
 
-HRESULT Application::RestyleWindowKind(const DockSettings& next, bool rollback, StandardPlacement& placement) noexcept
+HRESULT Application::RestyleWindowKind(const DockSettings& next, bool isolateXeneon, bool rollback, StandardPlacement& placement) noexcept
 {
     if (! _window || ! _dashboardHost)
     {
         return E_UNEXPECTED;
     }
-    const HWND window = _window.get();
-    const bool toDock = next.edge != DockEdge::None;
+    const HWND window       = _window.get();
+    _xeneonChromeTransition = true;
+    const auto finishChrome = wil::scope_exit([this]() noexcept { _xeneonChromeTransition = false; });
+    const bool toDock       = next.edge != DockEdge::None;
     // Without a XENEON the standard window lands on the monitor the dock was on, where the person is looking. A
     // rollback keeps the monitor the forward switch recorded: the window has been moved to the other kind's place, and
     // the forward switch has hidden it.
@@ -2395,10 +2408,6 @@ HRESULT Application::RestyleWindowKind(const DockSettings& next, bool rollback, 
     _rendererReady     = false;
     const bool wasDock = _dockActive;
     _dockActive        = false;
-    if (toDock && _xeneonIsolated)
-    {
-        _xeneonIsolated = false;
-    }
     if (wasDock)
     {
         // ABM_REMOVE: the shell gives a reserved work area back before the standard window is placed.
@@ -2413,7 +2422,9 @@ HRESULT Application::RestyleWindowKind(const DockSettings& next, bool rollback, 
 #else
     constexpr bool releaseBuild = true;
 #endif
-    const bool fullscreen = ! toDock && releaseBuild && _xeneonFound;
+    const bool isolated   = XeneonIsolationActive(isolateXeneon, _xeneonIsolationAllowed, toDock, _xeneonFound, true);
+    const bool topmost    = toDock || isolated;
+    const bool fullscreen = isolated || (! toDock && releaseBuild && _xeneonFound);
     placement.fullscreen  = fullscreen;
 
     // The taskbar adds or drops the button (WS_EX_APPWINDOW, WS_EX_TOOLWINDOW) only for a window shown after the
@@ -2428,13 +2439,14 @@ HRESULT Application::RestyleWindowKind(const DockSettings& next, bool rollback, 
     const LONG_PTR keptExtendedStyle = GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST;
     (void)SetWindowLongPtrW(window, GWL_STYLE, keptStyle | static_cast<LONG_PTR>(toDock || fullscreen ? kPopupWindowStyle : kTitledWindowStyle));
     (void)SetWindowLongPtrW(
-        window, GWL_EXSTYLE, keptExtendedStyle | static_cast<LONG_PTR>((toDock ? kDockExtendedStyle : kStandardExtendedStyle) & ~DWORD{WS_EX_TOPMOST}));
-    if (! SetWindowPos(window, toDock ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED))
+        window, GWL_EXSTYLE, keptExtendedStyle | static_cast<LONG_PTR>((topmost ? kDockExtendedStyle : kStandardExtendedStyle) & ~DWORD{WS_EX_TOPMOST}));
+    if (! SetWindowPos(window, topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED))
     {
         return HRESULT_FROM_WIN32(GetLastError());
     }
 
-    _dockActive = toDock;
+    _dockActive     = toDock;
+    _xeneonIsolated = isolated;
     return toDock ? PlaceDock(false) : PlaceStandardWindow(fullscreen, placement.fallbackMonitor);
 }
 
@@ -2444,7 +2456,9 @@ HRESULT Application::FinishWindowKindSwitch(bool rollback, const StandardPlaceme
     {
         return E_UNEXPECTED;
     }
-    const HWND window = _window.get();
+    const HWND window       = _window.get();
+    _xeneonChromeTransition = true;
+    const auto finishChrome = wil::scope_exit([this]() noexcept { _xeneonChromeTransition = false; });
     // Shown again only when it was visible before the switch: the self-test's hidden window stays hidden.
     if (placement.visible)
     {
@@ -2462,7 +2476,6 @@ HRESULT Application::FinishWindowKindSwitch(bool rollback, const StandardPlaceme
         }
     }
     EvaluateDockHolds();
-    ApplyXeneonIsolationSettings();
     PushHostChrome();
     PublishHostState();
     _frameInvalidated = true;
@@ -3088,7 +3101,7 @@ HRESULT Application::ApplySettings(std::unique_ptr<AppSettings> settings) noexce
     {
         // The dock goes first: a window-kind switch that fails is rolled back before anything is committed, so the
         // rejected reload leaves the previous document, services, and log retention active.
-        if (const HRESULT result = ApplyDockSettings(settings->dock); FAILED(result))
+        if (const HRESULT result = ApplyDockSettings(settings->dock, settings->isolateXeneonDisplay); FAILED(result))
         {
             return result;
         }
@@ -3114,7 +3127,7 @@ HRESULT Application::ApplySettings(std::unique_ptr<AppSettings> settings) noexce
     const DockSettings nextDock     = EffectiveDockSettings(settings->dock, _dockOverrides);
     const bool switchKind           = (nextDock.edge != DockEdge::None) != _dockActive;
     StandardPlacement placement{};
-    HRESULT applyResult = switchKind ? RestyleWindowKind(nextDock, false, placement) : S_OK;
+    HRESULT applyResult = switchKind ? RestyleWindowKind(nextDock, settings->isolateXeneonDisplay, false, placement) : S_OK;
     if (SUCCEEDED(applyResult))
     {
         applyResult = _pluginManager->Reconfigure(*settings);
@@ -3135,7 +3148,7 @@ HRESULT Application::ApplySettings(std::unique_ptr<AppSettings> settings) noexce
         (void)PluginHost::Instance().SetLogRetentionDays(_settings->logRetentionDays);
         (void)PluginHost::Instance().ApplyServiceSettings(*_settings);
         // The window already has the candidate's kind, so only same-kind dock members remain, and they never fail.
-        (void)ApplyDockSettings(_settings->dock);
+        (void)ApplyDockSettings(_settings->dock, _settings->isolateXeneonDisplay);
         ApplyTrayIconSettings();
         ApplyXeneonIsolationSettings();
         PublishHostState();
@@ -3150,7 +3163,7 @@ HRESULT Application::ApplySettings(std::unique_ptr<AppSettings> settings) noexce
     {
         LogWindowKindSwitchFailed(applyResult);
     }
-    HRESULT rollbackResult = switchKind ? RestyleWindowKind(previousDock, true, placement) : S_OK;
+    HRESULT rollbackResult = switchKind ? RestyleWindowKind(previousDock, _settings->isolateXeneonDisplay, true, placement) : S_OK;
     if (SUCCEEDED(rollbackResult))
     {
         rollbackResult = _pluginManager->Reconfigure(*_settings);
@@ -3233,13 +3246,21 @@ void Application::ApplyXeneonWindowChrome(bool isolated) noexcept
 
 void Application::ApplyXeneonIsolationSettings() noexcept
 {
-    const bool wantIsolated =
-        _settings &&
-        XeneonIsolationActive(_settings->isolateXeneonDisplay, _xeneonIsolationAllowed, _dockActive, _xeneonFound, _windowVisible && ! _windowMinimized);
+    // Retain the current chrome until the window is shown and restored. Restyling during a hide or minimize
+    // can synchronously show it again and let an older WM_SIZE suspend the renderer after that show.
+    if (! _window || ! _settings || ! _windowVisible || _windowMinimized || _xeneonChromeTransition || IsIconic(_window.get()))
+        return;
+    const bool wantIsolated = XeneonIsolationActive(_settings->isolateXeneonDisplay, _xeneonIsolationAllowed, _dockActive, _xeneonFound, true);
     if (wantIsolated != _xeneonIsolated)
     {
         _xeneonIsolated = wantIsolated;
         ApplyXeneonWindowChrome(wantIsolated);
+    }
+    else if (wantIsolated)
+    {
+        RECT current{};
+        if (GetWindowRect(_window.get(), &current) && XeneonRectValid(_xeneonBounds) && ! EqualRect(&current, &_xeneonBounds))
+            (void)PlaceStandardWindow(true, nullptr);
     }
 }
 
@@ -6540,9 +6561,11 @@ LRESULT Application::HandleMessage(HWND window, UINT message, WPARAM wParam, LPA
             {
                 _frameInvalidated = true;
             }
-            if (! _xeneonChromeTransition)
+            if (_windowVisible && ! _xeneonChromeTransition)
             {
                 ApplyXeneonIsolationSettings();
+                // WM_SHOWWINDOW can arrive before Windows commits WS_VISIBLE.
+                _windowVisible = true;
             }
             if (const HRESULT result = UpdateDashboardVisibility(); FAILED(result))
             {
@@ -6966,9 +6989,15 @@ LRESULT Application::OnSize(HWND window, UINT width, UINT height, bool minimized
 {
     _reachableClientCacheValid = false;
     const bool wasMinimized    = std::exchange(_windowMinimized, minimized);
-    if (! _xeneonChromeTransition && wasMinimized != minimized)
+    if (! _xeneonChromeTransition && wasMinimized && ! minimized)
     {
         ApplyXeneonIsolationSettings();
+        RECT client{};
+        if (GetClientRect(window, &client))
+        {
+            width  = static_cast<UINT>(client.right - client.left);
+            height = static_cast<UINT>(client.bottom - client.top);
+        }
     }
     if (_dockActive)
     {

@@ -9,7 +9,7 @@
 
 inline constexpr char kProcessMonitorPluginId[]      = "builtin.process-monitor";
 inline constexpr wchar_t kProcessMonitorPluginName[] = L"Process Monitor";
-inline constexpr wchar_t kProcessMonitorPluginDesc[] = L"Dense 2-column grouped process monitor with parent-child rollup and appear/exit fades.";
+inline constexpr wchar_t kProcessMonitorPluginDesc[] = L"Grouped process monitor with adaptive columns, parent-child rollup, and appear/exit fades.";
 inline constexpr char kProcessMonitorTypeId[]        = "process-monitor";
 inline constexpr wchar_t kProcessMonitorTypeName[]   = L"Process Monitor";
 inline constexpr wchar_t kProcessMonitorTypeDesc[]   = L"Grouped live process monitor with green appear, red disappear, and child-count trend animations.";

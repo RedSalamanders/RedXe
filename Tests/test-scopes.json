@@ -217,6 +217,18 @@
       "reason": "plugin contracts, host integration and deployment"
     },
     {
+      "pattern": "Plugins/ProcessViewer/**",
+      "scopes": [
+        "Logicon",
+        "PluginContract",
+        "HostPlugin",
+        "HostSmoke",
+        "Packaging",
+        "Settings"
+      ],
+      "reason": "ProcessViewer models, settings and rendering, including the shared GPU code in LogiconTests"
+    },
+    {
       "pattern": "Plugins/StudioClock/**",
       "scopes": [
         "StudioClock",
@@ -285,6 +297,20 @@
         "Settings"
       ],
       "reason": "plugin contracts, shared host-settings consumers, host integration and deployment"
+    },
+    {
+      "pattern": "Common/Actions/**",
+      "scopes": [
+        "Launcher",
+        "Logicon",
+        "Zoom",
+        "Settings",
+        "HostPlugin",
+        "HostSmoke",
+        "PluginContract",
+        "Packaging"
+      ],
+      "reason": "shared action and glyph code in the host, Launcher, Logicon and Zoom"
     },
     {
       "pattern": "Tests/PluginContractTests/**",

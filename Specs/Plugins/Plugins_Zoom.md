@@ -70,6 +70,10 @@ drops), an unmatched window selector (`ERROR_NOT_FOUND` on keystroke/focus actio
 (`launch-failed`, a Warning) happen after the pack has returned, so they are never this action's result. An unpublished
 name, or an authored target that fails the descriptor grammar, returns `E_INVALIDARG` without requesting a host action.
 
+The host verifies foreground ownership before each targeted keyboard batch, including after a custom chord's
+`wait:<ms>` step. A refused foreground request or lost target stops the remaining input. The pack's initial
+`S_FALSE` records queue acceptance. The host owns the later timer and execution result.
+
 The namespace deliberately omits SDK/account/stateful controls (`zoom.signIn`, `zoom.signOut`, `zoom.start`, `zoom.end`,
 `zoom.audio`, `zoom.reaction`, `zoom.chat.send`, `zoom.captions`, `zoom.participants.*`), and neither shipped template
 binds them. Because document validation does not check a published namespace's verbs (`Plugins_Actions.md`), an existing

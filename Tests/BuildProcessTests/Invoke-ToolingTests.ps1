@@ -10,8 +10,11 @@ $ErrorActionPreference='Stop'
 $repository=Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $changesScratch = Join-Path $repository '.build/changelog-fixtures'
 [void][IO.Directory]::CreateDirectory($changesScratch)
+$global:LASTEXITCODE=0
 & (Join-Path $repository 'Tools/Test-ChangelogWorkflow.ps1') -ScratchRoot $changesScratch
+if ($LASTEXITCODE) {throw "Changelog workflow tests failed (exit $LASTEXITCODE)."}
 & (Join-Path $PSScriptRoot 'PairedWorktree.Tests.ps1')
+if ($LASTEXITCODE) {throw "Paired worktree tests failed (exit $LASTEXITCODE)."}
 # The restore contract checks the pinned source's VisualStudio helper. Independent
 # tooling runs before a product build too, so establish that source-only prerequisite.
 Import-Module (Join-Path $repository 'Build/DxUiRestore.psm1') -Force

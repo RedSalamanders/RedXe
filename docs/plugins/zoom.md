@@ -64,8 +64,8 @@ Example Logicon bindings:
 "keys": [
   { "slot": 0, "action": "zoom.open", "label": "Zoom web", "icon": "Video" },
   { "slot": 1, "action": "zoom.join", "target": "https://team.zoom.us/j/1234567890?pwd=abc", "label": "Standup", "icon": "Video" },
-  { "slot": 2, "action": "zoom.mute", "label": "Mute", "icon": "MicOff" },
+  { "slot": 2, "action": "zoom.mute", "label": "Mute", "icon": "Mute" },
   { "slot": 3, "action": "zoom.video", "target": "Alt+V@title:Zoom", "label": "Web Cam", "icon": "Video" },
-  { "slot": 4, "action": "zoom.raiseHand", "target": "exe:msedge.exe" /* or override Alt+Y@exe:msedge.exe */, "label": "Hand", "icon": "Contact" }
+  { "slot": 4, "action": "zoom.raiseHand", "target": "Alt+Y@exe:msedge.exe", "label": "Hand", "icon": "Add" }
 ]
 ```

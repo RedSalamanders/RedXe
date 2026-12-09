@@ -23,6 +23,10 @@ struct RendererResourceTestAccess final
     {
         return renderer._renderTarget.get();
     }
+    static IDXGISwapChain1* SwapChain(const Renderer& renderer) noexcept
+    {
+        return renderer._swapChain.get();
+    }
     static bool HasTransition(const Renderer& renderer) noexcept
     {
         return renderer._transitionDashboardHost != nullptr;
@@ -358,11 +362,31 @@ void TestRendererDeviceRecovery(bool& success) noexcept
     }
     PluginManagerGpuResourceTestAccess::Replace(plugins, fault.get());
     PluginManagerGpuResourceTestAccess::ReplacePreparation(plugins, fault.get());
+    fault->failNextCreate = true;
+    result                = renderer.Initialize(window.get(), true, dashboard);
+    check(result == DXGI_ERROR_DEVICE_RESET && ! RendererResourceTestAccess::Device(renderer) && ! RendererResourceTestAccess::Target(renderer) &&
+              ! renderer.FrameLatencyWaitableObject() && renderer.IsSuspended(),
+          L"partial creation releases the device, target and waitable before retry");
     result = renderer.Initialize(window.get(), true, dashboard);
     if (FAILED(result))
     {
         check(false, L"WARP swap chain initialization");
         return;
+    }
+    {
+        wil::com_ptr_nothrow<ID3D11Texture2D> pinnedBuffer;
+        const HRESULT pinned     = RendererResourceTestAccess::SwapChain(renderer)->GetBuffer(0, IID_PPV_ARGS(pinnedBuffer.put()));
+        constexpr UINT nextWidth = kWidth + 32;
+        const HRESULT rejected   = SUCCEEDED(pinned) ? renderer.Resize(nextWidth, kHeight) : pinned;
+        DXGI_SWAP_CHAIN_DESC1 previous{};
+        check(pinned == S_OK && rejected == DXGI_ERROR_INVALID_CALL && renderer.GetSwapChainDescription(previous) == S_OK && previous.Width == kWidth &&
+                  RendererResourceTestAccess::Target(renderer) && ! renderer.IsSuspended(),
+              L"failed ResizeBuffers restores the previous drawable back buffer");
+        pinnedBuffer.reset();
+        DXGI_SWAP_CHAIN_DESC1 resized{};
+        check(renderer.Resize(nextWidth, kHeight) == S_OK && renderer.GetSwapChainDescription(resized) == S_OK && resized.Width == nextWidth &&
+                  renderer.Render(0.0f, 0.0f) == S_OK && renderer.LastFramePresentAttempted(),
+              L"the next resize draws and presents successfully");
     }
 
     check(Renderer::ClassifyPresentResult(S_OK) == PresentationOutcome::Completed &&

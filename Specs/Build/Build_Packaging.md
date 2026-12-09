@@ -69,6 +69,9 @@ that link resolves app-local DLLs and `GetModuleFileNameW` against the link's di
 one space, `*`, the file name, and a line feed, UTF-8 without a byte order mark). It then writes the
 [symbols ZIP](#symbols-zip) beside it.
 
+Portable and symbols archive writers validate any explicit output beneath the checkout's `.build` directory before
+creating it or replacing an archive or sidecar. A reparse point at the destination or inside its path refuses the run.
+
 The package MUST contain, with forward-slash entry names and no directory entries outside these roots:
 
 | Entry | Source |

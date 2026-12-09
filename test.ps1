@@ -267,8 +267,8 @@ if ($launcherHelpExit -ne 0 -or (Get-Content -LiteralPath $launcherHelpLog -Raw)
 $launcherUnknownLog = Join-Path $evidence.Path "RedXeLauncher.unknown.log"
 $launcherUnknownExit = Invoke-RedXeStreamingProcess -FilePath $launcher -Arguments @('--no-such-switch') -WorkingDirectory $repoRoot `
     -TimeoutSeconds 120 -LogPath $launcherUnknownLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 -OutputLineCallback { param([string] $Line, [bool] $IsError) }
-if ($launcherUnknownExit -ne 2 -or (Get-Content -LiteralPath $launcherUnknownLog -Raw) -notmatch 'Unknown argument "--no-such-switch"') {
-    throw "RedXeLauncher.exe did not await and propagate the unknown-switch exit code 2 (got $launcherUnknownExit): $launcherUnknownLog"
+if ($launcherUnknownExit -ne 2 -or -not ([IO.File]::ReadAllText($launcherUnknownLog)).Contains('--no-such-switch', [StringComparison]::Ordinal)) {
+    throw "RedXeLauncher.exe did not relay the unknown switch and exit code 2 (got $launcherUnknownExit): $launcherUnknownLog"
 }
 
 
@@ -370,7 +370,9 @@ $watchdogText = Get-Content -LiteralPath $watchdogLog -Raw
 if ($watchdogExit -ne 10 -or $watchdogText -notmatch "stage 'watchdog fixture' did not finish within") {
     throw "The AV Control stage watchdog did not end a hung stage (exit $watchdogExit): $watchdogText"
 }
+$global:LASTEXITCODE = 0
 & (Join-Path $repoRoot 'Tests/AVControlTests/CameraPackageTests.ps1') -Configuration $Configuration -Platform $Platform
+if ($LASTEXITCODE -ne 0) { throw "Camera package tests failed with exit code $LASTEXITCODE." }
 
 
 }
@@ -628,7 +630,7 @@ try {
     try {
         $unmappedExit = Invoke-RedXeStreamingProcess -FilePath (Join-Path $unmappedDirectory 'RedXe.exe') `
             -Arguments @('--self-test', '--warp') -WorkingDirectory $unmappedDirectory -TimeoutSeconds 120 `
-            -LogPath $unmappedLog -StandardErrorEncoding $utf8 -OutputLineCallback { param([string] $Line, [bool] $IsError) }
+            -LogPath $unmappedLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 -OutputLineCallback { param([string] $Line, [bool] $IsError) }
     }
     catch { $unmappedRun = $_ }
 }
@@ -672,7 +674,7 @@ function Invoke-RedXeCaptureRun([string] $Name, [string[]] $Extra, [string] $Cap
     $arguments = @('--warp', '--settings', $settingsPath, '--dock', 'bottom@primary', '--dock-mode', 'fixed',
         '--dock-reserve', 'off', '--dock-thickness', '32', $CaptureSwitch, $png, '--after', '1250', '--probe=1') + $Extra
     $exit = Invoke-RedXeStreamingProcess -FilePath $executable -Arguments $arguments -WorkingDirectory $repoRoot `
-        -TimeoutSeconds 120 -LogPath $log -StandardErrorEncoding $utf8 -OutputLineCallback { param([string] $Line, [bool] $IsError) }
+        -TimeoutSeconds 120 -LogPath $log -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 -OutputLineCallback { param([string] $Line, [bool] $IsError) }
     $jsonl = (@(Get-ChildItem -LiteralPath $runRoot -Recurse -Filter '*.jsonl' -File) |
         ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join ''
     [pscustomobject]@{ Exit = $exit; Png = $png; Log = $log; Jsonl = $jsonl }
@@ -746,7 +748,7 @@ foreach ($switch in @('--help', '--redmonitor', '--settings', '--warp', '--dock'
 $unknownLog = Join-Path $evidence.Path "RedXe.unknown-switch.log"
 $unknownExit = Invoke-RedXeStreamingProcess -FilePath $executable -Arguments @('--self-test', '--warp', '--no-such-switch') `
     -WorkingDirectory $repoRoot -TimeoutSeconds 120 -LogPath $unknownLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 -OutputLineCallback { param([string] $Line, [bool] $IsError) }
-if ($unknownExit -ne 2 -or (Get-Content -LiteralPath $unknownLog -Raw) -notmatch 'Unknown argument "--no-such-switch"') {
+if ($unknownExit -ne 2 -or -not ([IO.File]::ReadAllText($unknownLog)).Contains('--no-such-switch', [StringComparison]::Ordinal)) {
     throw "An unknown switch exited with code $unknownExit instead of 2, or its log does not name it: $unknownLog"
 }
 # An unattended run (--self-test, --screenshot) never waits on a message box: a switch with a missing or invalid value

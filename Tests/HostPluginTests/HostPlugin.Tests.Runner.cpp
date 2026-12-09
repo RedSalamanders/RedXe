@@ -1812,44 +1812,19 @@ void TestTrayIconPolicy(bool& success) noexcept
 
 void TestXeneonIsolation(bool& success) noexcept
 {
-    std::wcout << L"[ RUN      ] XENEON isolation policy and mouse fence\n";
+    std::wcout << L"[ RUN      ] XENEON isolation activation and startup show policy\n";
     Check(XeneonIsolationActive(true, true, false, true, true), L"isolation activates only when all guards hold", success);
     Check(! XeneonIsolationActive(false, true, false, true, true) && ! XeneonIsolationActive(true, false, false, true, true) &&
               ! XeneonIsolationActive(true, true, true, true, true) && ! XeneonIsolationActive(true, true, false, false, true) &&
               ! XeneonIsolationActive(true, true, false, true, false),
           L"isolation refuses setting off, unattended, dock mode, missing XENEON, or hidden window",
           success);
-    Check(! XeneonMouseFenceActive(true, 0) && XeneonMouseFenceActive(true, 1) && ! XeneonMouseFenceActive(false, 2),
-          L"mouse fence never engages when XENEON is the sole display",
+    Check(XeneonStartupShowCommand(SW_HIDE, true) == SW_HIDE && XeneonStartupShowCommand(SW_SHOWMAXIMIZED, false) == SW_SHOWMAXIMIZED &&
+              XeneonStartupShowCommand(SW_MINIMIZE, true) == SW_SHOWMINNOACTIVE && XeneonStartupShowCommand(SW_SHOW, true) == SW_SHOWNOACTIVATE,
+          L"hidden and minimized requests are preserved and tool windows show without taking focus",
           success);
-    Check(XeneonIsTouchOrPenExtraInfo(0xFF515700ULL) && XeneonIsTouchOrPenExtraInfo(0xFF515780ULL) && ! XeneonIsTouchOrPenExtraInfo(0ULL) &&
-              ! XeneonIsTouchOrPenExtraInfo(0x12345678ULL),
-          L"MI_WP_SIGNATURE distinguishes touch/pen events from physical mouse input",
-          success);
-
-    const RECT primary{0, 0, 1920, 1080};
-    const RECT secondary{-1920, 0, 0, 1080};
-    const RECT xeneon{0, 1080, 2560, 1800};
-    const std::array<RECT, 3> all{secondary, primary, xeneon};
-    std::array<RECT, 4> allowed{};
-    const size_t allowedCount = XeneonCollectAllowedMonitorRects(all.data(), all.size(), xeneon, allowed.data(), allowed.size());
-    Check(allowedCount == 2 && XeneonRectsEqual(allowed[0], secondary) && XeneonRectsEqual(allowed[1], primary),
-          L"allowed monitor list excludes only the XENEON display",
-          success);
-
-    POINT clamped{};
-    Check(! XeneonFencePoint(POINT{500, 1079}, xeneon, allowed.data(), allowedCount, clamped), L"points on primary stay untouched", success);
-    Check(! XeneonFencePoint(POINT{-500, 500}, xeneon, allowed.data(), allowedCount, clamped), L"points on secondary stay untouched", success);
-    Check(! XeneonFencePoint(POINT{500, 1120}, xeneon, allowed.data(), 0, clamped), L"fence returns false without allowed monitors", success);
-
-    Check(XeneonFencePoint(POINT{500, 1120}, xeneon, &primary, 1, clamped) && clamped.x == 500 && clamped.y == 1079,
-          L"physical mouse entering XENEON clamps vertically onto adjacent primary edge",
-          success);
-    Check(XeneonFencePoint(POINT{2100, 1120}, xeneon, &primary, 1, clamped) && clamped.x == 1919 && clamped.y == 1079,
-          L"physical mouse past primary overhang clamps to nearest corner",
-          success);
-    Check(XeneonFencePoint(POINT{100, 1100}, xeneon, allowed.data(), allowedCount, clamped) && clamped.x == 100 && clamped.y == 1079,
-          L"multi-monitor setup projects to nearest non-XENEON monitor edge",
+    Check(XeneonRectValid(RECT{-2560, 0, 0, 720}) && ! XeneonRectValid(RECT{0, 0, 0, 720}),
+          L"isolation accepts a monitor on the left and rejects empty bounds",
           success);
 }
 
@@ -2345,10 +2320,16 @@ void TestDockPresentation(bool& success) noexcept
     grip.dockGrip       = DockGripRect(barWidth, barHeight, DockEdge::Bottom, 4);
     grip.dockGripAccent = DockGripAccentRect(grip.dockGrip, DockEdge::Bottom, 1);
     Check(renderer.SetHostChrome(grip), L"the grip state is one chrome change", success);
-    Check(renderer.PrepareWidgets() == S_FALSE, L"a hidden dock prepares no widget", success);
-    result = renderer.Render(0.1f, 1.0f / 60.0f);
-    Check(SUCCEEDED(result) && renderer.LastFrameWidgetCount() == 0 && renderer.LastFrameChromeQuadCount() == 2 &&
-              HostChromeQuadCount(grip, barWidth, barHeight, false) == 2,
+    const uint64_t dockGeneration = renderer.FrameLatencyGeneration();
+    const HANDLE dockWaitable     = renderer.FrameLatencyWaitableObject();
+    const DWORD gripReady         = WaitForSingleObject(dockWaitable, 5'000);
+    uint64_t preparedWidgets      = UINT64_MAX;
+    result                        = renderer.PrepareWidgets(SIZE_MAX, nullptr, &preparedWidgets);
+    Check(gripReady == WAIT_OBJECT_0 && result == S_OK && preparedWidgets == 0, L"the prepared grip needs no widget work", success);
+    if (gripReady == WAIT_OBJECT_0 && result == S_OK)
+        result = renderer.Render(0.1f, 1.0f / 60.0f);
+    Check(gripReady == WAIT_OBJECT_0 && SUCCEEDED(result) && renderer.LastFramePresentAttempted() && renderer.LastFrameWidgetCount() == 0 &&
+              renderer.LastFrameChromeQuadCount() == 2 && HostChromeQuadCount(grip, barWidth, barHeight, false) == 2,
           L"the grip frame draws the wash and accent and no widget, at a client smaller than the buffer",
           success);
     Check(SetWindowPos(window.Get(), nullptr, 0, 0, static_cast<int>(barWidth), static_cast<int>(barHeight), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) !=
@@ -2356,8 +2337,11 @@ void TestDockPresentation(bool& success) noexcept
               SUCCEEDED(dashboard.SetWidgetsVisible(true)) && renderer.SetHostChrome(HostChromeState{}),
           L"the dock test reveals again",
           success);
-    result = renderer.Render(0.2f, 1.0f / 60.0f);
-    Check(SUCCEEDED(result) && renderer.LastFrameWidgetCount() == 2 && renderer.LastFrameChromeQuadCount() == 0,
+    const DWORD revealReady = WaitForSingleObject(dockWaitable, 5'000);
+    if (revealReady == WAIT_OBJECT_0)
+        result = renderer.Render(0.2f, 1.0f / 60.0f);
+    Check(revealReady == WAIT_OBJECT_0 && renderer.FrameLatencyGeneration() == dockGeneration && SUCCEEDED(result) && renderer.LastFrameWidgetCount() == 2 &&
+              renderer.LastFrameChromeQuadCount() == 0,
           L"a reveal presents the tiles again without ResizeBuffers",
           success);
 
@@ -6903,6 +6887,13 @@ void TestActionValidation(bool& success) noexcept
     Check(host.ValidateAction(&request, nullptr) == S_OK, L"a key sequence with wait and window target validates", success);
     request.targetUtf8 = "wait:150";
     Check(host.ValidateAction(&request, nullptr) == E_INVALIDARG, L"a wait-only sequence with no chord is invalid", success);
+    request.targetUtf8 = "wait:10,wait:2000,wait:2000,wait:990,Enter";
+    Check(host.ValidateAction(&request, nullptr) == S_OK, L"the minimum, maximum, and total wait bounds are inclusive", success);
+    for (const char* tooLong : {"wait:9,Enter", "wait:2001,Enter", "wait:2000,wait:2000,wait:1001,Enter"})
+    {
+        request.targetUtf8 = tooLong;
+        Check(host.ValidateAction(&request, nullptr) == E_INVALIDARG, L"waits outside an individual or cumulative bound are refused", success);
+    }
     request.targetUtf8 = "Alt+A@badselector";
     Check(host.ValidateAction(&request, nullptr) == E_INVALIDARG, L"an invalid window suffix on keys.press is invalid", success);
     request.actionUtf8 = "keys.type";

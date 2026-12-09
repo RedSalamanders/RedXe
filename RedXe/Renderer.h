@@ -85,6 +85,10 @@ public:
     {
         return _lastPresentationOutcome;
     }
+    [[nodiscard]] bool LastFramePresentAttempted() const noexcept
+    {
+        return _lastFramePresentAttempted;
+    }
     // Separate from Render: dirty retained controls may prepare their bounded resources here.
     HRESULT PrepareWidgets(size_t observedWidget = SIZE_MAX, bool* observedChanged = nullptr, uint64_t* changedWidgets = nullptr) noexcept;
     // UI-thread cached value supplied by Application; no registry/system-color queries in Prepare/Render.
@@ -172,6 +176,7 @@ private:
     uint32_t _recoveryAttempts                   = 0;
     HRESULT _lastPresentResult                   = E_UNEXPECTED;
     PresentationOutcome _lastPresentationOutcome = PresentationOutcome::Skipped;
+    bool _lastFramePresentAttempted              = false;
 #if defined(REDXE_HOST_PLUGIN_TESTS)
     std::optional<HRESULT> _presentResultOverride;
 #endif

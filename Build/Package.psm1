@@ -8,6 +8,8 @@ Import-Module (Join-Path $PSScriptRoot "CameraPackage.psm1") -Force
 Import-Module (Join-Path $PSScriptRoot "StreamingProcess.psm1")
 # The MSBuild the build runs, its Visual Studio installation and the required MSVC family, for the CRT the package ships.
 Import-Module (Join-Path $PSScriptRoot "DxUiRestore.psm1")
+Import-Module (Join-Path $PSScriptRoot '../.ci-engine/Tools/Modules/Ci.EngineBinding.psm1') -Scope Local
+Import-Module (Resolve-CiPinnedEngineModule -ProjectRoot (Split-Path -Parent $PSScriptRoot) -Name 'Policy.psm1') -Scope Local
 
 # Portable ZIP packaging. See Specs/Build/Build_Packaging.md for the contract this module implements.
 
@@ -43,6 +45,11 @@ $script:RedMonitorMitSectionPattern =
 function Get-RedXePackageName {
     param([Parameter(Mandatory)][string] $Version, [Parameter(Mandatory)][ValidateSet('x64', 'ARM64')][string] $Platform)
     "$script:PackageProduct-$Version-$Platform-Portable.zip"
+}
+
+function Get-RedXePackageOutputDirectory([string] $RepoRoot, [string] $OutputDirectory) {
+    if (-not $OutputDirectory) { $OutputDirectory = Join-Path $RepoRoot '.build/packages' }
+    Assert-CiContainedPath -Root (Join-Path $RepoRoot '.build') -Path $OutputDirectory
 }
 
 <#
@@ -255,6 +262,7 @@ function New-RedXePortablePackage {
         [switch] $SkipExecution,
         $DxUiSdkInput=$null
     )
+    $OutputDirectory = Get-RedXePackageOutputDirectory $RepoRoot $OutputDirectory
     Import-Module (Join-Path $RepoRoot 'Build\Versioning.psm1') -Force
     $BuildNumber = Resolve-RedXeBuildNumber -RepoRoot $RepoRoot -Requested $BuildNumber
     $version = (Get-RedXeVersion -RepoRoot $RepoRoot -BuildNumber $BuildNumber).Version
@@ -269,10 +277,10 @@ function New-RedXePortablePackage {
             throw "$binary reports version '$($info.FileVersion)' (debug=$($info.IsDebug)); the package needs a Release build stamped $expectedFileVersion. Rebuild with -BuildNumber $BuildNumber."
         }
     }
-    if (-not $OutputDirectory) { $OutputDirectory = Join-Path $RepoRoot '.build\packages' }
-    [void](New-Item -ItemType Directory -Path $OutputDirectory -Force)
     $zipName = Get-RedXePackageName -Version $version -Platform $Platform
-    $zipPath = Join-Path $OutputDirectory $zipName
+    $zipPath = Assert-CiContainedPath -Root $OutputDirectory -Path (Join-Path $OutputDirectory $zipName)
+    [void](Assert-CiContainedPath -Root $OutputDirectory -Path "$zipPath.sha256")
+    [void](New-Item -ItemType Directory -Path $OutputDirectory -Force)
     $staging = Join-Path $OutputDirectory ('stage-' + [guid]::NewGuid().ToString('N'))
     [void](New-Item -ItemType Directory -Path $staging)
     try {
@@ -554,9 +562,10 @@ function New-RedXeSymbolArchive {
         [string] $OutputDirectory
     )
     if (-not $BuildOutput) { $BuildOutput = Join-Path $RepoRoot ".build\$Platform\Release" }
-    if (-not $OutputDirectory) { $OutputDirectory = Join-Path $RepoRoot '.build\packages' }
+    $OutputDirectory = Get-RedXePackageOutputDirectory $RepoRoot $OutputDirectory
+    $zipPath = Assert-CiContainedPath -Root $OutputDirectory -Path (Join-Path $OutputDirectory (Get-RedXeSymbolArchiveName -Version $Version -Platform $Platform))
+    [void](Assert-CiContainedPath -Root $OutputDirectory -Path "$zipPath.sha256")
     [void](New-Item -ItemType Directory -Path $OutputDirectory -Force)
-    $zipPath = Join-Path $OutputDirectory (Get-RedXeSymbolArchiveName -Version $Version -Platform $Platform)
     Remove-Item -LiteralPath $zipPath, "$zipPath.sha256" -Force -ErrorAction SilentlyContinue
     $selection = Get-RedXeSymbolFiles -RepoRoot $RepoRoot -BuildOutput $BuildOutput -PackageEntries $PackageEntries
     if ($selection.Files.Count -eq 0) { throw "The package lists no executable or DLL with a PDB in $BuildOutput; there is nothing to archive." }

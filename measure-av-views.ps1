@@ -10,7 +10,7 @@ Product checkout containing the measured build and fixture sources.
 .PARAMETER Configuration
 Native Debug or Release profile; SDK inputs require Release.
 .PARAMETER OutputPath
-New receipt path. Existing measurements are never overwritten.
+New receipt path beneath the measured checkout's .build directory.
 .PARAMETER SkipBuild
 Measure an existing test-enabled profile after checking its provenance.
 .PARAMETER DxUiSdkInputDescriptor
@@ -30,7 +30,10 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
-$OutputPath = [IO.Path]::GetFullPath($OutputPath)
+Import-Module (Join-Path $RepoRoot '.ci-engine/Tools/Modules/Ci.EngineBinding.psm1') -Scope Local
+Import-Module (Resolve-CiPinnedEngineModule -ProjectRoot $RepoRoot -Name 'Policy.psm1') -Scope Local
+$OutputPath = [IO.Path]::GetFullPath($OutputPath, $RepoRoot)
+$OutputPath = Assert-CiContainedPath -Root (Join-Path $RepoRoot '.build') -Path $OutputPath
 if (Test-Path -LiteralPath $OutputPath) { throw "Keep prior measurements; output already exists: $OutputPath" }
 function Get-InputHashes([string[]] $Paths) {
     $result = [ordered] @{}
@@ -114,6 +117,8 @@ $os = Get-CimInstance Win32_OperatingSystem | Select-Object Version, BuildNumber
 $powerPolicy = (& powercfg /getactivescheme | Out-String).Trim()
 if ($LASTEXITCODE -ne 0) { throw 'Cannot record the active power policy.' }
 $warp = (Get-Item -LiteralPath (Join-Path $env:SystemRoot 'System32/d3d10warp.dll')).VersionInfo.FileVersion
+[void](Assert-CiContainedPath -Root (Join-Path $RepoRoot '.build') -Path $OutputPath)
+if (Test-Path -LiteralPath $OutputPath) { throw "Keep prior measurements; output already exists: $OutputPath" }
 [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($OutputPath)) | Out-Null
 $started = [DateTime]::UtcNow.ToString('o')
 Push-Location $RepoRoot

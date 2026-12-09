@@ -196,10 +196,35 @@ try {
         return $output
     }
     $symbolOutput = New-SymbolOutput 'symbol-output'
-    $symbolPackages = Join-Path $fixture 'symbol-packages'
-    $symbols = New-RedXeSymbolArchive -RepoRoot $symbolRepo -Version '1.0.42' -Platform x64 -PackageEntries $symbolListing -BuildOutput $symbolOutput -OutputDirectory $symbolPackages
+    $symbolPackages = Join-Path $symbolRepo '.build/packages'
+    $symbols = New-RedXeSymbolArchive -RepoRoot $symbolRepo -Version '1.0.42' -Platform x64 -PackageEntries $symbolListing -BuildOutput $symbolOutput
     if ((Get-RedXeSymbolArchiveName -Version '1.0.42' -Platform ARM64) -cne 'RedXe-1.0.42-ARM64-Symbols.zip') { throw 'Symbols ZIP name (ARM64).' }
     if ($symbols.ZipPath -cne (Join-Path $symbolPackages 'RedXe-1.0.42-x64-Symbols.zip') -or -not (Test-Path -LiteralPath $symbols.ZipPath -PathType Leaf)) { throw "Symbols ZIP name or location: $($symbols.ZipPath)" }
+    $outside = Join-Path $symbolRepo 'must-not-be-created'
+    Reject 'a portable ZIP output outside its build directory' {
+        New-RedXePortablePackage -RepoRoot $symbolRepo -Platform x64 -OutputDirectory $outside
+    } -Naming 'contained repository/sandbox child'
+    Reject 'a symbols ZIP output outside its build directory' {
+        New-RedXeSymbolArchive -RepoRoot $symbolRepo -Version '1.0.42' -Platform x64 -PackageEntries $symbolListing -BuildOutput $symbolOutput -OutputDirectory $outside
+    } -Naming 'contained repository/sandbox child'
+    if (Test-Path -LiteralPath $outside) { throw 'Refusing package output created a directory.' }
+
+    $linkedOutput = Join-Path $symbolRepo '.build/linked-output'
+    $linkedZip = Join-Path $symbolOutput 'RedXe-1.0.42-x64-Symbols.zip'
+    [IO.File]::WriteAllText($linkedZip, 'preserve this file')
+    [void](New-Item -ItemType Junction -Path $linkedOutput -Target $symbolOutput)
+    try {
+        Reject 'a reparse ancestor of a package child' {
+            New-RedXePortablePackage -RepoRoot $symbolRepo -Platform x64 -OutputDirectory (Join-Path $linkedOutput 'must-not-be-created')
+        } -Naming 'Reparse path refused'
+        Reject 'a reparse symbols output before deleting an earlier package' {
+            New-RedXeSymbolArchive -RepoRoot $symbolRepo -Version '1.0.42' -Platform x64 -PackageEntries $symbolListing -BuildOutput $symbolOutput -OutputDirectory $linkedOutput
+        } -Naming 'Reparse path refused'
+        if ([IO.File]::ReadAllText($linkedZip) -cne 'preserve this file' -or
+            [IO.Directory]::Exists((Join-Path $symbolOutput 'must-not-be-created'))) {
+            throw 'A path refusal modified its junction target.'
+        }
+    } finally { [IO.Directory]::Delete($linkedOutput) }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $symbolZip = [IO.Compression.ZipFile]::OpenRead($symbols.ZipPath)
     try {
@@ -241,7 +266,7 @@ try {
         $tag = $victim -replace '[^A-Za-z]', ''
         $brokenOutput = New-SymbolOutput "symbol-output-missing-$tag"
         Remove-Item -LiteralPath ([IO.Path]::ChangeExtension((Join-Path $brokenOutput $victim.Replace('/', '\')), '.pdb'))
-        $failedPackages = Join-Path $fixture "symbol-packages-missing-$tag"
+        $failedPackages = Join-Path $symbolPackages "missing-$tag"
         [void](New-Item -ItemType Directory -Path $failedPackages)
         $earlierZip = Join-Path $failedPackages 'RedXe-1.0.42-x64-Symbols.zip'
         [IO.File]::WriteAllText($earlierZip, 'left by an earlier run')
@@ -255,15 +280,15 @@ try {
     # has a PDB and, like any other binary without one, left out when it has none.
     $probeOutput = New-SymbolOutput 'symbol-output-probe'
     Remove-Item -LiteralPath (Join-Path $probeOutput 'Plugins\LogiconProbe.pdb')
-    $withoutProbe = New-RedXeSymbolArchive -RepoRoot $symbolRepo -Version '1.0.42' -Platform x64 -PackageEntries $symbolListing -BuildOutput $probeOutput -OutputDirectory (Join-Path $fixture 'symbol-packages-probe')
+    $withoutProbe = New-RedXeSymbolArchive -RepoRoot $symbolRepo -Version '1.0.42' -Platform x64 -PackageEntries $symbolListing -BuildOutput $probeOutput -OutputDirectory (Join-Path $symbolPackages 'probe')
     if ($withoutProbe.Entries -ccontains 'Plugins/LogiconProbe.pdb' -or $withoutProbe.Excluded -cnotcontains 'Plugins/LogiconProbe.exe' -or $withoutProbe.Entries.Count -ne $expectedPdbs.Count - 1) { throw 'An unrequired binary without a PDB must be left out.' }
     $noBinary = New-SymbolOutput 'symbol-output-binary-missing'
     Remove-Item -LiteralPath (Join-Path $noBinary 'Plugins\Alpha.dll')
     Reject 'a PDB whose shipped binary is not in the output' {
-        New-RedXeSymbolArchive -RepoRoot $symbolRepo -Version '1.0.42' -Platform x64 -PackageEntries $symbolListing -BuildOutput $noBinary -OutputDirectory (Join-Path $fixture 'symbol-packages-binary-missing')
+        New-RedXeSymbolArchive -RepoRoot $symbolRepo -Version '1.0.42' -Platform x64 -PackageEntries $symbolListing -BuildOutput $noBinary -OutputDirectory (Join-Path $symbolPackages 'binary-missing')
     } -Naming @('Plugins/Alpha.dll', 'cannot be matched')
     Reject 'a package that lists no binary with a PDB' {
-        New-RedXeSymbolArchive -RepoRoot $symbolRepo -Version '1.0.42' -Platform x64 -PackageEntries @('LICENSE.txt', 'msvcp140.dll') -BuildOutput $symbolOutput -OutputDirectory (Join-Path $fixture 'symbol-packages-empty')
+        New-RedXeSymbolArchive -RepoRoot $symbolRepo -Version '1.0.42' -Platform x64 -PackageEntries @('LICENSE.txt', 'msvcp140.dll') -BuildOutput $symbolOutput -OutputDirectory (Join-Path $symbolPackages 'empty')
     } -Naming @('nothing to archive')
 
     # A PDB older than its binary is not the PDB of that link; one within the linker's own skew is.
@@ -271,10 +296,10 @@ try {
     $stalePdb = Join-Path $staleOutput 'Plugins\Alpha.pdb'
     [IO.File]::SetLastWriteTimeUtc($stalePdb, $linked.AddMinutes(-10))
     Reject 'a PDB older than its binary' {
-        New-RedXeSymbolArchive -RepoRoot $symbolRepo -Version '1.0.42' -Platform x64 -PackageEntries $symbolListing -BuildOutput $staleOutput -OutputDirectory (Join-Path $fixture 'symbol-packages-stale')
+        New-RedXeSymbolArchive -RepoRoot $symbolRepo -Version '1.0.42' -Platform x64 -PackageEntries $symbolListing -BuildOutput $staleOutput -OutputDirectory (Join-Path $symbolPackages 'stale')
     } -Naming @("'Plugins/Alpha.dll'", 'older than the binary')
     [IO.File]::SetLastWriteTimeUtc($stalePdb, $linked.AddSeconds(-1))
-    $skewed = New-RedXeSymbolArchive -RepoRoot $symbolRepo -Version '1.0.42' -Platform x64 -PackageEntries $symbolListing -BuildOutput $staleOutput -OutputDirectory (Join-Path $fixture 'symbol-packages-skew')
+    $skewed = New-RedXeSymbolArchive -RepoRoot $symbolRepo -Version '1.0.42' -Platform x64 -PackageEntries $symbolListing -BuildOutput $staleOutput -OutputDirectory (Join-Path $symbolPackages 'skew')
     if ($skewed.Entries -cnotcontains 'Plugins/Alpha.pdb') { throw 'A PDB within the linker skew of its binary must be accepted.' }
     Write-Host 'PASS missing and stale PDBs fail naming the binary'
 

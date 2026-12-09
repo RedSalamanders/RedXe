@@ -101,6 +101,25 @@ try {
         }
     }
 
+    Run-Case 'ProcessViewer and shared actions select their runtime consumers' {
+        $telemetryCases = @('Plugins/ProcessViewer/ProcessMonitorWidget.cpp',
+            'Plugins/ProcessViewer/ProcessViewerHistoryCache.h', 'Plugins/ProcessViewer/TraceVertex.hlsl')
+        foreach ($path in $telemetryCases) {
+            $plan = Get-ScopedTestPlan $manifest @($path)
+            Assert-Scope (-not $plan.full) "ProcessViewer input reached the full fallback: $path"
+            foreach ($suite in @('Logicon', 'HostPlugin', 'HostSmoke', 'Settings', 'Packaging', 'PluginContract')) {
+                Assert-Scope ($suite -in $plan.scopes) "ProcessViewer input omitted ${suite}: $path"
+            }
+        }
+        foreach ($path in @('Common/Actions/ActionTargets.cpp', 'Common/Actions/FluentGlyphNames.h')) {
+            $plan = Get-ScopedTestPlan $manifest @($path)
+            Assert-Scope (-not $plan.full) "Shared actions input reached the full fallback: $path"
+            foreach ($suite in @('Launcher', 'Logicon', 'Zoom', 'Settings', 'HostPlugin', 'HostSmoke', 'Packaging', 'PluginContract')) {
+                Assert-Scope ($suite -in $plan.scopes) "Shared actions input omitted ${suite}: $path"
+            }
+        }
+    }
+
     Run-Case 'test project files reach the shared-output consumers, and skill tooling selects only the tooling scope' {
         $project=Get-ScopedTestPlan $manifest @('Tests/SettingsTests/SettingsTests.vcxproj')
         foreach($consumer in @('Settings','PluginContract','HostPlugin','HostSmoke','Packaging')) {Assert-Scope ($consumer -in $project.scopes) "A test project edit omitted $consumer"}

@@ -145,7 +145,7 @@ private:
     // Live reload: re-places the bar for the document's changed `dock` members, and `none` <-> an edge switches the
     // window kind. A failed switch is rolled back to the previous kind and its failure returned, so the caller rejects
     // the reload; RedXe exits only when the rollback leaves no renderer.
-    HRESULT ApplyDockSettings(const DockSettings& documentDock) noexcept;
+    HRESULT ApplyDockSettings(const DockSettings& documentDock, bool isolateXeneon) noexcept;
     // Live reload between `none` and an edge (UI_Windowing.md "Switching the window kind"): the same
     // window is hidden, restyled, placed as the other kind, and shown again without activation when it was visible,
     // and the swap chain is rebuilt for that kind's scaling. Widgets, services, native containers, the settings
@@ -166,11 +166,11 @@ private:
         // window is hidden throughout).
         bool visible = true;
     };
-    HRESULT SwitchWindowKind(const DockSettings& next, bool rollback, StandardPlacement& placement) noexcept;
+    HRESULT SwitchWindowKind(const DockSettings& next, bool isolateXeneon, bool rollback, StandardPlacement& placement) noexcept;
     // Ends the interactions, takes the presentation down, and hides, restyles, and places the window as the kind
     // `next` selects, recording `placement` (its monitor and visibility only when it is not a rollback). The window
     // stays hidden with no renderer until FinishWindowKindSwitch.
-    HRESULT RestyleWindowKind(const DockSettings& next, bool rollback, StandardPlacement& placement) noexcept;
+    HRESULT RestyleWindowKind(const DockSettings& next, bool isolateXeneon, bool rollback, StandardPlacement& placement) noexcept;
     // Shows the restyled window without activation when it was visible before the switch, settles the standard kind's
     // placement, the holds, and the chrome, and logs the switch unless it is a rollback. Needs the renderer of the new
     // kind.

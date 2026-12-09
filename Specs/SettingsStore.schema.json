@@ -37,7 +37,7 @@
     },
     "isolateXeneonDisplay": {
       "type": "boolean",
-      "description": "Keep the physical mouse cursor and desktop app windows off the active XENEON display while leaving touch input functional (settings minor 5). Omitted: true in Release, false in Debug."
+      "description": "Use a borderless topmost tool window on the active XENEON, outside the taskbar and Alt+Tab, with native touch input (settings minor 5). Omitted: true in Release, false in Debug."
     },
     "services": {
       "type": "object",
@@ -159,7 +159,8 @@
         "columnMode": {
           "type": "string",
           "enum": ["auto", "1", "2"],
-          "default": "auto"
+          "default": "auto",
+          "description": "Fit one to six columns to the available width, or force one or two columns."
         }
       }
     },

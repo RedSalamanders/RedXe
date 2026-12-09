@@ -60,6 +60,19 @@ void TestContinuousFramePacing(bool& success) noexcept
               success);
         frame.windowCloaked = true;
         Check(SelectHostFrameAction(frame) == HostFrameAction::WaitForMessage, L"a compositor cloak blocks even a dirty frame", success);
+        frame.windowCloaked    = false;
+        frame.dockHidden       = true;
+        frame.frameInvalidated = true;
+        Check(SelectHostFrameAction(frame) == HostFrameAction::Render && ! LimitContinuousFrames(rate, frame),
+              L"the final hide frame presents its grip without a pacing delay",
+              success);
+        frame.frameInvalidated = false;
+        Check(SelectHostFrameAction(frame) == HostFrameAction::WaitForMessage, L"the hidden grip blocks even with continuous widgets", success);
+        frame.dockHidden       = false;
+        frame.frameInvalidated = true;
+        Check(SelectHostFrameAction(frame) == HostFrameAction::Render && ! LimitContinuousFrames(rate, frame),
+              L"a reveal presents immediately after the hidden grip",
+              success);
     }
     for (const int hz : {60, 120})
     {
@@ -92,13 +105,17 @@ void TestContinuousFramePacing(bool& success) noexcept
     Check(! pacer.HasFrameLatency(7), L"a present consumes its buffer readiness", success);
     Check(pacer.Remaining(zero + 1s) > 30ms, L"a late present starts one fresh interval", success);
     pacer.AcceptFrameLatency(8);
-    pacer.ConsumeFrameLatency();
-    Check(! pacer.HasFrameLatency(8), L"a render attempt consumes readiness even without a successful present", success);
+    pacer.FinishFrame(8, false);
+    Check(pacer.HasFrameLatency(8), L"a frame skipped before Present retains its acquired readiness", success);
+    pacer.FinishFrame(8, true);
+    Check(! pacer.HasFrameLatency(8), L"an actual Present attempt consumes readiness even without a successful present", success);
     pacer.AcceptFrameLatency(8);
     pacer.Reset();
     Check(
         pacer.HasFrameLatency(8) && ! pacer.HasFrameLatency(9), L"hide, resize and pacing changes retain a permit only for the same waitable object", success);
     Check(pacer.Remaining(zero + 1s) == 0ns, L"inactive/recovery reset removes the deadline", success);
+    pacer.FinishFrame(9, false);
+    Check(! pacer.HasFrameLatency(8) && ! pacer.HasFrameLatency(9), L"a rebuilt swap chain invalidates the old permit", success);
 
     // Exercise the production timer/message wait without showing or activating any window.
     MSG message{};

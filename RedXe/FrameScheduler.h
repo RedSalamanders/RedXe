@@ -141,7 +141,7 @@ public:
         _deadline = {};
     }
 
-    // Readiness is consumed by a render attempt, not by deadline cancellation, visibility, or pacing-mode changes.
+    // Readiness survives a skipped frame, deadline cancellation, visibility, and pacing-mode changes.
     // Resize retains the swap chain's waitable object. Only replacing that object changes this generation.
     void AcceptFrameLatency(uint64_t generation) noexcept
     {
@@ -156,6 +156,12 @@ public:
     void ConsumeFrameLatency() noexcept
     {
         _frameLatencyGeneration = 0;
+    }
+
+    void FinishFrame(uint64_t currentGeneration, bool presentAttempted) noexcept
+    {
+        if (presentAttempted || _frameLatencyGeneration != currentGeneration)
+            ConsumeFrameLatency();
     }
 
     [[nodiscard]] std::chrono::nanoseconds Remaining(Clock::time_point now) const noexcept

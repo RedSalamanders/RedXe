@@ -312,7 +312,7 @@ non-integer or out-of-range duration, and malformed colors reject the complete c
 Process Monitor settings are `{ "groupingMode": <string>, "hideIdle": <boolean>, "highlightDurationMs": <integer>, "sortBy": <string>, "columnMode": <string> }`.
 `groupingMode` is `appTree`, `strictTree`, `flat`, or `byName` (default `appTree`); `hideIdle` defaults to `true`;
 `highlightDurationMs` ranges from 300 through 5000 (default 1400); `sortBy` is `cpu` or `memory` (default `cpu`);
-`columnMode` is `auto`, `1`, or `2` (default `auto`; switches to 2 columns at width >= 560 DIP). Note the key is named
+`columnMode` is `auto`, `1`, or `2` (default `auto`, which fits one to six columns to the available width). The key is named
 `columnMode` rather than `columns` because layout validation reserves `columns` for page layout splitting.
 
 The four Telemetry graph widgets (`builtin.cpu-graph`, `builtin.memory-graph`, `builtin.cpu-power-graph`, and
