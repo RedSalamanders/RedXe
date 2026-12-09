@@ -87,3 +87,23 @@ and their SHA-256 sidecars are in
 | --- | --- |
 | `RedXe-1.0.768-x64-Portable.zip` | `524b274b8d8ce97c75270913b8dbd14ff62df3eb54edb304ec15662e2bcbbdd4` |
 | `RedXe-1.0.768-x64-Symbols.zip` | `ef97aebbfe27f6daa23c6e76a8e958c9c47b57a4b3e5b526735d70f33940a9fe` |
+
+## Full local qualification
+
+`Test-Changes.ps1 -Mode PrePush -BaseRef origin/main -ParallelSuites 4` returned
+`FULL_PASSED; repository NOT_EVALUATED` at `23c15ecebb99c50fa6ef478ec5b3b74fa3e7005d`.
+It used the exact successful Debug and Release suite results and ran all ASan Debug suites.
+The deliberate AddressSanitizer use-after-free control produced the expected diagnostic.
+
+| Profile | Result | Run ID or scope record |
+| --- | --- | --- |
+| x64 Debug | All 15 native suites passed | `20261209T175009247Z-55416-eea947dbfb8a47b190f7aa58fa82d0ba` |
+| x64 Release | All 15 native suites passed | `20261209T175810989Z-74324-d7a52e70b64a458a9133d250b4c6b454` |
+| x64 ASan Debug | All 15 native suites passed | `20261209T180653587Z-75908-c4053683b65340019c6da0f8b720261a` |
+| ARM64 Debug | Cross-build passed, zero warnings | `.build/reports/scoped-tests/ARM64-Debug/build.json` |
+| ARM64 Release | Cross-build passed, zero warnings | `.build/reports/scoped-tests/ARM64-Release/build.json` |
+| ARM64 ASan Debug | Cross-build passed, zero warnings | `.build/reports/scoped-tests/ARM64-ASanDebug/build.json` |
+
+The validation worktree retains the `.build/logs/remediation-prepush-23c15ec-resume.txt` transcript and the
+per-suite records under `.build/reports/scoped-tests`. The hosted Release runtime and production ZIP
+gates remain open. This documentation records the results at the tested revision.

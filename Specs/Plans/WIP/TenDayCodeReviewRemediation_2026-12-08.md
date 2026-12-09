@@ -80,8 +80,10 @@ candidate source, paired Release workload, window checks, and retained run locat
 | Energy-meter fixtures and batch rollback | x64 Release `SystemData` and `SystemDataPhase0` passed in `20261209T172133291Z-54100-5f13aac75e164b67bb772b070a02a3f8`. The cases cover EMI v1/v2 bounds, selection and cooldown, PDH priming, non-finite readings and oversized arrays, and aborted disk/EMI/PDH baselines. |
 | Paired worktree cleanup | `PairedWorktree.Tests.ps1` passed with `HEAD`, branch, dirty nested engine, ownership, retention, and locked-worktree cases. |
 
-The focused receipts cover the listed slices. Full-profile, physical XENEON, actual session transition, and delivery
-qualification remain under `RV-50`.
+The candidate `23c15ec` completed local PrePush with all 15 native suites in each x64 profile and all three
+ARM64 cross-builds. The x64 production ZIP passed clean-extraction smoke. The physical XENEON checks covered
+hide, minimize, restore, dock transitions, and actual lock/resume. RV-50 retains the open field, hardware
+Telemetry, and hosted Release evidence.
 
 ---
 
@@ -423,6 +425,10 @@ The original test groups now track coverage in their implementing items.
   `RV-37`, and `RV-43`. Settings and paired-worktree coverage is in `RV-29` and `RV-35`.
 
 - [ ] **RV-50** Complete and record closeout against the tested candidate revision.
+  - Local qualification is recorded in the [evidence packet](../../../Measurements/RemediationReview_2026-12-09/README.md).
+    PrePush returned `FULL_PASSED` at `23c15ec`, and the x64 production ZIP smoke and console lock/resume passed.
+  - The remaining field work covers actual XENEON topology changes, the startup crash-notice owner and show
+    order, RDP and compositor transitions, and matched application-level Telemetry measurements.
   - Run `.\validate-specs.ps1`, `.\validate-skills.ps1`, `.\Tools\Test-Changelog.ps1 -Base origin/main`,
     `.\format.ps1 -Check`, and `.\Test-Changes.ps1 -Mode PrePush`. Under
     [Build_Process.md](../../Build/Build_Process.md#scoped-iteration-and-qualification), PrePush runs x64 Debug,
