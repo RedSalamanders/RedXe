@@ -109,8 +109,10 @@ restyles the XENEON window as a borderless topmost tool window (`WS_POPUP | WS_C
 `WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP`) without activating it (`SW_SHOWNOACTIVATE`), keeping it
 out of the taskbar and `Alt+Tab` switcher while remaining topmost over `_xeneonBounds` without registering a global
 `WH_MOUSE_LL` hook or full-monitor Shell AppBar reservation (preventing Explorer work-area storms and system input stalls).
-`XeneonIsolation.h` retains the pure activation predicate (`XeneonIsolationActive`) and monitor-geometry helpers
-(`XeneonFencePoint`, `XeneonIsTouchOrPenExtraInfo`).
+Apply the final chrome and z-order before the first show and when switching from a dock. Hidden startup honors
+`SW_HIDE`; a non-activating minimized startup stays minimized. External hide and minimize preserve the window
+state, and a requested chrome change applies when the window is shown and restored. A display change repositions a
+visible isolated window when the XENEON bounds change and checks the adapter after placement.
 
 ## Dock window kind
 
@@ -297,7 +299,9 @@ without an effective edge is accepted and inert. `--self-test` validates and ign
   frame-latency wait, right before the frame that shows it (`Application::TickDockSlide`), so its `SetWindowPos` and
   the top or left translation reach the same DWM composition as that frame's `Present` rather than the one before; the
   last step ends the slide before its frame (a finished hide presents the grip frame at the strip size), and a slide
-  that no frame will show (a hidden window, the display off, a suspended renderer) ends at once. A native container
+  that no frame will show (a hidden window, the display off, a suspended renderer) ends at once. A frame skipped
+  before `Present` retains acquired readiness for the current swap chain. A new waitable object requires a fresh
+  wait, including when a synchronous window message replaces it during the last slide step. A native container
   that fails to move with a step is moved again by the next offset, also when that offset is unchanged, such as the
   zero offset that ends the slide. A slide is visible motion: the host presents every frame until it ends (the
   scheduler's motion input), then blocks as before. The dashboard is visible from the first frame of a reveal and

@@ -10,7 +10,9 @@
 #include "ProcessMonitorWidget.h"
 #include "ProcessViewer.Tests.Contract.h"
 #include "ProcessViewerHistoryCache.h"
+#include "ViewerData.h"
 #include "ViewerGpu.h"
+#include "ViewerOptions.h"
 #include "WheelDetent.h"
 
 #include <algorithm>
@@ -57,7 +59,7 @@ constexpr uint32_t kSparkCapacity              = 60;
 constexpr uint32_t kHeatCapacity               = 64;
 
 // The panel fill is the host-resolved dashboard background (RedXeFactoryOptions::backgroundColor); see
-// ViewerPanelColor.
+// PanelColor.
 constexpr float kTrackR                        = 0.10f;
 constexpr float kTrackG                        = 0.10f;
 constexpr float kTrackB                        = 0.11f;
@@ -395,74 +397,26 @@ std::atomic<float> g_lastPageDotGap{0.0f};
 {
     topN     = fallback;
     hideIdle = acceptHideIdle;
-    if (! options)
-    {
-        return S_OK;
-    }
-    if (options->sizeBytes != sizeof(RedXeFactoryOptions))
-    {
-        return E_INVALIDARG;
-    }
-    if (! options->configurationJsonUtf8 && options->configurationBytes == 0)
-    {
-        return S_OK;
-    }
-    if (! options->configurationJsonUtf8 || options->configurationBytes == 0 || options->configurationBytes > kRedXeMaximumFactoryConfigurationBytes)
-    {
-        return E_INVALIDARG;
-    }
-    constexpr std::string_view prefix = R"json({"plugin":{},"instance":{)json";
-    constexpr std::string_view suffix = "}}";
-    const std::string_view json(options->configurationJsonUtf8, options->configurationBytes);
-    if (! json.starts_with(prefix) || ! json.ends_with(suffix) || json.size() < prefix.size() + suffix.size())
-    {
-        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-    }
-    std::string_view members  = json.substr(prefix.size(), json.size() - prefix.size() - suffix.size());
-    constexpr HRESULT invalid = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-    bool sawTopN              = false;
-    bool sawHideIdle          = false;
+    std::string_view members;
+    const HRESULT envelope = ViewerOptions::ReadInstance(options, members);
+    if (FAILED(envelope) || ! options || ! options->configurationJsonUtf8)
+        return envelope;
+
+    bool sawTopN     = false;
+    bool sawHideIdle = false;
     while (! members.empty())
     {
-        const size_t comma                     = members.find(',');
-        const std::string_view member          = members.substr(0, comma);
-        members                                = comma == std::string_view::npos ? std::string_view{} : members.substr(comma + 1);
-        constexpr std::string_view topNKey     = R"json("topN":)json";
-        constexpr std::string_view hideIdleKey = R"json("hideIdle":)json";
-        if (member.starts_with(topNKey) && ! sawTopN)
-        {
-            const std::string_view number = member.substr(topNKey.size());
-            uint32_t parsed               = 0;
-            const auto parsedResult       = std::from_chars(number.data(), number.data() + number.size(), parsed);
-            if (number.empty() || parsedResult.ec != std::errc{} || parsedResult.ptr != number.data() + number.size() || parsed == 0 || parsed > maximum)
-            {
-                return invalid;
-            }
-            topN    = parsed;
+        std::string_view key, value;
+        if (! ViewerOptions::TakeMember(members, key, value))
+            return ViewerOptions::kInvalid;
+        if (key == "topN" && ! sawTopN && ViewerOptions::TakeUnsigned(value, 1, maximum, topN))
             sawTopN = true;
-            continue;
-        }
-        if (acceptHideIdle && member.starts_with(hideIdleKey) && ! sawHideIdle)
-        {
-            const std::string_view value = member.substr(hideIdleKey.size());
-            if (value == "true")
-            {
-                hideIdle = true;
-            }
-            else if (value == "false")
-            {
-                hideIdle = false;
-            }
-            else
-            {
-                return invalid;
-            }
+        else if (key == "hideIdle" && acceptHideIdle && ! sawHideIdle && ViewerOptions::TakeBool(value, hideIdle))
             sawHideIdle = true;
-            continue;
-        }
-        return invalid;
+        else
+            return ViewerOptions::kInvalid;
     }
-    return sawTopN ? S_OK : invalid;
+    return sawTopN ? S_OK : ViewerOptions::kInvalid;
 }
 
 [[nodiscard]] int64_t QueryViewerQpcNow() noexcept
@@ -471,18 +425,7 @@ std::atomic<float> g_lastPageDotGap{0.0f};
     return QueryPerformanceCounter(&now) ? now.QuadPart : 0;
 }
 
-struct ViewerPanelColor final
-{
-    float r = 0.0f;
-    float g = 0.0f;
-    float b = 0.0f;
-};
-
-[[nodiscard]] ViewerPanelColor PanelColorFromOptions(const RedXeFactoryOptions* options) noexcept
-{
-    const uint32_t rgb = RedXeBackgroundRgb(options);
-    return {static_cast<float>((rgb >> 16U) & 0xFFU) / 255.0f, static_cast<float>((rgb >> 8U) & 0xFFU) / 255.0f, static_cast<float>(rgb & 0xFFU) / 255.0f};
-}
+using ViewerOptions::PanelColor;
 
 [[nodiscard]] bool SnapshotMatches(const RedXeDataSnapshot* snapshot, const char* dataSetId, uint32_t minimumColumns) noexcept
 {
@@ -490,41 +433,9 @@ struct ViewerPanelColor final
            snapshot->columnCount >= minimumColumns && (snapshot->rowCount == 0 || snapshot->rows);
 }
 
-[[nodiscard]] const RedXeDataValue* RowValues(const RedXeDataRow& row, uint32_t minimum) noexcept
-{
-    if (row.sizeBytes != sizeof(RedXeDataRow) || ! row.values || row.valueCount < minimum)
-    {
-        return nullptr;
-    }
-    for (uint32_t index = 0; index < minimum; ++index)
-    {
-        if (row.values[index].sizeBytes != sizeof(RedXeDataValue))
-        {
-            return nullptr;
-        }
-    }
-    return row.values;
-}
-
-[[nodiscard]] bool TakeU64(const RedXeDataValue& value, uint64_t& out) noexcept
-{
-    if (value.valueType != RedXeDataValueTypeUInt64 || value.quality != RedXeDataQualityGood)
-    {
-        return false;
-    }
-    out = value.uint64Value;
-    return true;
-}
-
-[[nodiscard]] bool TakeF64(const RedXeDataValue& value, double& out) noexcept
-{
-    if (value.valueType != RedXeDataValueTypeFloat64 || value.quality != RedXeDataQualityGood || ! std::isfinite(value.float64Value))
-    {
-        return false;
-    }
-    out = value.float64Value;
-    return true;
-}
+using ProcessViewerData::RowValues;
+using ProcessViewerData::TakeF64;
+using ProcessViewerData::TakeU64;
 
 void CopyName(std::array<wchar_t, kMaximumNameCharacters + 1>& name, uint32_t& characters, const RedXeDataValue& value, const wchar_t* fallback) noexcept
 {
@@ -564,11 +475,7 @@ void CopyDetail(std::array<wchar_t, 32>& detail, uint32_t& characters, const Red
     }
 }
 
-[[nodiscard]] float SmootherStep(float t) noexcept
-{
-    t = std::clamp(t, 0.0f, 1.0f);
-    return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
-}
+using ProcessViewerData::SmootherStep;
 
 [[nodiscard]] float Lerp(float from, float to, float t) noexcept
 {
@@ -608,13 +515,6 @@ void CopyDetail(std::array<wchar_t, 32>& detail, uint32_t& characters, const Red
         }
     }
     return false;
-}
-
-[[nodiscard]] bool IsFilterAdapterName(const wchar_t* text, uint32_t characters) noexcept
-{
-    return ContainsInsensitive(text, characters, L"WFP") || ContainsInsensitive(text, characters, L"QoS Packet") ||
-           ContainsInsensitive(text, characters, L"Native MAC") || ContainsInsensitive(text, characters, L"Lightweight Filter") ||
-           ContainsInsensitive(text, characters, L"LightWeight Filter") || ContainsInsensitive(text, characters, L"Kernel Debug");
 }
 
 [[nodiscard]] float LogRateFill(double bytesPerSecond, uint64_t linkBitsPerSecond) noexcept
@@ -1310,7 +1210,7 @@ public:
                  ViewerKind kind,
                  uint32_t topN,
                  bool hideIdle,
-                 ViewerPanelColor panelColor,
+                 PanelColor panelColor,
                  IRedXeHost* host,
                  uint64_t instanceHash,
                  uint64_t configHash) noexcept
@@ -1321,8 +1221,7 @@ public:
           _panelColor(panelColor),
           _host(host),
           _instanceHash(instanceHash),
-          _configHash(configHash),
-          _drawList(std::make_unique<ViewerDrawList>())
+          _configHash(configHash)
     {
         g_liveWidgetCount.fetch_add(1, std::memory_order_relaxed);
         if (kind == ViewerKind::ProcessViewer)
@@ -1433,7 +1332,6 @@ public:
             _lastSampleQpc = nowQpc;
             _pendingPulse  = HighBandActive(_pendingSample);
             ++_sampleRevision;
-            SaveCacheLocked();
             g_sampleCount.fetch_add(1, std::memory_order_relaxed);
         }
         ReleaseSRWLockExclusive(&_lock);
@@ -1652,8 +1550,8 @@ public:
         {
             return E_NOTIMPL;
         }
-        const HRESULT result = ViewerGpuAcquire(context->device);
-        if (SUCCEEDED(result))
+        const HRESULT result = ViewerGpuAcquire(context->device, _gpuHeld.load(std::memory_order_acquire));
+        if (result == S_OK)
         {
             _gpuHeld.store(true, std::memory_order_release);
             _paintReady        = false;
@@ -1717,8 +1615,10 @@ public:
         const std::array<uint32_t, 5> extents{
             context->dpi, context->tileWidthPixels, context->tileHeightPixels, context->raisedWidthPixels, context->raisedHeightPixels};
         AcquireSRWLockShared(&_lock);
-        const uint64_t revision = _sampleRevision;
-        if ((_paintReady && ! _samplePending) || (_preparationFailed && _failedRevision == revision && _failedPreparationExtents == extents))
+        const uint64_t revision  = _sampleRevision;
+        const bool refreshGlyphs = _paintReady && ! _samplePending;
+        if ((refreshGlyphs && _preparedGlyphEpoch == resources->EvictionEpoch()) ||
+            (_preparationFailed && _failedRevision == revision && _failedPreparationExtents == extents))
         {
             ReleaseSRWLockShared(&_lock);
             return S_FALSE;
@@ -1741,6 +1641,13 @@ public:
             return result;
         }
         resources->UploadDirtyGlyphs();
+        _preparedGlyphEpoch = resources->EvictionEpoch();
+        if (refreshGlyphs)
+        {
+            _paintReady        = true;
+            _preparationFailed = false;
+            return S_OK;
+        }
         AcquireSRWLockExclusive(&_lock);
         // Motion may have advanced since a coalesced delivery; preserve the current displayed pose by identity.
         sample.display     = _sample.display;
@@ -1842,11 +1749,7 @@ public:
         const float pulse   = _pulse;
         ReleaseSRWLockExclusive(&_lock);
 
-        if (! _drawList)
-        {
-            return E_OUTOFMEMORY;
-        }
-        ViewerDrawList& list = *_drawList;
+        ViewerDrawList& list = resources->DrawScratch();
         list.Reset();
         HRESULT result = BuildScene(*resources, list, sample, static_cast<float>(frame.widthPixels), static_cast<float>(frame.heightPixels), frame.dpi, pulse);
         if (SUCCEEDED(result))
@@ -2644,9 +2547,9 @@ private:
                     continue;
                 }
                 if ((values[1].valueType == RedXeDataValueTypeUtf16 && values[1].quality == RedXeDataQualityGood &&
-                     IsFilterAdapterName(values[1].utf16Value, values[1].utf16Characters)) ||
+                     ProcessViewerData::IsFilterAdapterName(values[1].utf16Value, values[1].utf16Characters, ContainsInsensitive)) ||
                     (values[2].valueType == RedXeDataValueTypeUtf16 && values[2].quality == RedXeDataQualityGood &&
-                     IsFilterAdapterName(values[2].utf16Value, values[2].utf16Characters)))
+                     ProcessViewerData::IsFilterAdapterName(values[2].utf16Value, values[2].utf16Characters, ContainsInsensitive)))
                 {
                     continue;
                 }
@@ -2729,9 +2632,9 @@ private:
                     continue;
                 }
                 if ((values[1].valueType == RedXeDataValueTypeUtf16 && values[1].quality == RedXeDataQualityGood &&
-                     IsFilterAdapterName(values[1].utf16Value, values[1].utf16Characters)) ||
+                     ProcessViewerData::IsFilterAdapterName(values[1].utf16Value, values[1].utf16Characters, ContainsInsensitive)) ||
                     (values[2].valueType == RedXeDataValueTypeUtf16 && values[2].quality == RedXeDataQualityGood &&
-                     IsFilterAdapterName(values[2].utf16Value, values[2].utf16Characters)))
+                     ProcessViewerData::IsFilterAdapterName(values[2].utf16Value, values[2].utf16Characters, ContainsInsensitive)))
                 {
                     ++next.hiddenCount;
                     continue;
@@ -4470,7 +4373,7 @@ private:
     ViewerKind _kind;
     uint32_t _topN;
     bool _hideIdle;
-    ViewerPanelColor _panelColor;
+    PanelColor _panelColor;
     IRedXeHost* _host      = nullptr;
     uint64_t _instanceHash = 0;
     uint64_t _configHash   = 0;
@@ -4479,6 +4382,7 @@ private:
     std::atomic<bool> _visible{false};
     bool _raised = false;
     std::atomic<bool> _gpuHeld{false};
+    uint64_t _preparedGlyphEpoch = 0;
     std::atomic<uint32_t> _overflowPage{0};
     std::atomic<uint32_t> _pageCount{1};
     RedXeWheelDetent _wheelDetent{};
@@ -4519,7 +4423,6 @@ private:
     float _easeStartSeconds  = 0.0f;
     float _pulseStartSeconds = 0.0f;
     float _pulse             = 0.0f;
-    std::unique_ptr<ViewerDrawList> _drawList;
 };
 #pragma warning(pop)
 
@@ -4539,7 +4442,7 @@ public:
                    ViewerKind kind,
                    uint32_t topN,
                    bool hideIdle,
-                   ViewerPanelColor panelColor,
+                   PanelColor panelColor,
                    IRedXeHost* host,
                    uint64_t configHash) noexcept
         : _dataProvider(std::move(dataProvider)),
@@ -4634,7 +4537,7 @@ private:
     ViewerKind _kind;
     uint32_t _topN;
     bool _hideIdle;
-    ViewerPanelColor _panelColor;
+    PanelColor _panelColor;
     IRedXeHost* _host    = nullptr;
     uint64_t _configHash = 0;
     std::array<RedXeWidgetTypeDescriptor, 1> _types{};
@@ -4678,14 +4581,10 @@ HRESULT CreateViewerProviderFor(ViewerKind kind, REFIID interfaceId, const RedXe
     {
         return configurationResult;
     }
-    const struct
-    {
-        ViewerKind kind;
-        uint32_t topN;
-        bool hideIdle;
-    } configData{kind, topN, hideIdle};
-    const uint64_t configHash = ProcessViewerCache::HashBytes(&configData, sizeof(configData));
-    auto* provider = new (std::nothrow) ViewerProvider(std::move(dataProvider), kind, topN, hideIdle, PanelColorFromOptions(options), host, configHash);
+    const uint32_t configData[]{static_cast<uint32_t>(kind), topN, static_cast<uint32_t>(hideIdle)};
+    const uint64_t configHash = ProcessViewerCache::HashBytes(configData, sizeof(configData));
+    auto* provider =
+        new (std::nothrow) ViewerProvider(std::move(dataProvider), kind, topN, hideIdle, ViewerOptions::PanelColorFromOptions(options), host, configHash);
     if (! provider)
     {
         return E_OUTOFMEMORY;
@@ -5192,6 +5091,43 @@ extern "C" HRESULT __stdcall RedXeProcessViewerRunTelemetryUnitTests() noexcept
         }
     }
 
+    // Equal memory metrics and recycled PID parent chains have a deterministic display order.
+    {
+        auto model = std::make_unique<ProcessMonitorModel>();
+        ProcessMonitorOptions options{};
+        options.groupingMode = ProcessGroupingMode::StrictTree;
+        options.sortBy       = ProcessSortBy::Memory;
+        model->SetOptions(options);
+        std::array samples{
+            ProcessSampleInput{20, 10, 20, 0, 5.0, L"Child", 5, true, true},
+            ProcessSampleInput{30, 0, 40, 0, 10.0, L"Other", 5, true, true},
+            ProcessSampleInput{10, 20, 20, 0, 5.0, L"Root", 4, true, true},
+        };
+        model->IngestSnapshot(samples.data(), static_cast<uint32_t>(samples.size()), 1000);
+        if (model->RowCount() != 2 || model->Rows()[0].processId != 10 || model->Rows()[0].childCount != 1 || model->Rows()[1].processId != 30)
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+
+        options.groupingMode = ProcessGroupingMode::ByName;
+        model->SetOptions(options);
+        const std::array grouped{
+            ProcessSampleInput{10, 0, 20, 0, 5.0, L"Group", 5, true, true},
+            ProcessSampleInput{20, 0, 20, 0, 2.0, L"Group", 5, true, true},
+            ProcessSampleInput{30, 0, 20, 0, 1.0, L"Group", 5, true, true},
+        };
+        model->IngestSnapshot(grouped.data(), 2, 2000);
+        if (model->RowCount() != 1 || ! model->Rows()[0].isGroupAggregate || ! model->ToggleExpand(model->Rows()[0].groupKey))
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        model->IngestSnapshot(grouped.data(), 3, 2100);
+        const auto* rows = model->Rows();
+        const auto* end  = rows + model->RowCount();
+        if (std::none_of(rows, end, [](const ProcessDisplayRow& row) { return row.processId == 30 && row.appearAlpha > 0.0f; }))
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        model->IngestSnapshot(grouped.data(), 2, 2200);
+        model->IngestSnapshot(grouped.data(), 1, 2300);
+        if (model->RowCount() != 1 || model->Rows()[0].processId != 10 || model->Rows()[0].isExiting || model->Rows()[0].isGroupAggregate)
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+
     // 5. Module-level capped history cache round-trip, byte budget, & shutdown cleanup
     {
         ProcessViewerCache::ResetAll();
@@ -5209,7 +5145,7 @@ extern "C" HRESULT __stdcall RedXeProcessViewerRunTelemetryUnitTests() noexcept
         logSnap->count        = 1;
         logSnap->primaryCurr  = 42.5;
         logSnap->primaryValid = true;
-        logSnap->ring[0]      = ProcessViewerCache::CachedTracePoint{12345LL, 42.5f, 12.0f, 0.0f, ProcessViewerCache::CachedTracePoint::kPrimaryValid};
+        logSnap->ring[0]      = ProcessViewerCache::CachedTracePoint{12345LL, 42.5f};
         ProcessViewerCache::SaveLogGraph(LogGraphKind::CpuGraph, 0x1234ULL, 0xABCDULL, *logSnap);
 
         auto loadedLog = std::make_unique<ProcessViewerCache::CachedLogGraphSnapshot>();

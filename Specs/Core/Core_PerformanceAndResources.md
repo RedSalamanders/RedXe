@@ -955,16 +955,20 @@ remain with the AV owner.
   `ProcessMonitor` (batched up to 4,096 quads per frame via 1,024-quad `ViewerGpu` upload slices, viewport-culled
   appear/exit highlights so off-view churn starts zero 33 ms fade wakes, metric-sorted exits, dynamic 1–6 column
   `auto` layout, interactive `CPU`/`MEM` sort pills positioned immediately after the `"Process Monitor"` title, and
-  36 DIP raised `×` close-button clearance) and the four logarithmic `LogGraph` telemetry widgets
-  (`LogTraceGpu` ribbon pipeline capped at 24,576 vertices per frame, base-10 logarithmic decade gridlines with `k = 6.0 s`
+  36 DIP raised `×` close-button clearance). Preparation copies the visible rows for the tile and raised pages from one
+  model revision. Each view retains its own page and hit targets. Raised animation scales that prepared layout with the
+  viewport. An atlas eviction triggers glyph preparation for the visible rows on the next host preparation. The four
+  logarithmic `LogGraph` telemetry widgets use the `LogTraceGpu` ribbon pipeline capped at 45,000 vertices per frame,
+  base-10 logarithmic decade gridlines with `k = 6.0 s`
   knee + `60 s` accent and subtle bottom time axis, knot-anchored Fritsch-Carlson spline evaluation without peak-averaging drift,
   colored right-gutter notched dart level pointers (`AddLevelPointer`) and compact header legend swatches/labels for every plotted
-  series line including separate `NetworkGraph` `RX`/`TX` lines, raised `×` close-button KPI clearance, and 1,024-sample ring
-  scrolling only while visible). `ProcessViewer.dll` maintains a fixed-size,
+  series line including separate `NetworkGraph` `RX`/`TX` lines, raised `×` close-button KPI clearance, and a 1,802-sample ring
+  that covers 1,800 seconds at one sample per second and scrolls only while visible. The device owners share bounded draw
+  scratch across sequential render callbacks, and release it with the last GPU user. `ProcessViewer.dll` maintains a fixed-size,
   `SRWLOCK`-guarded module page-switch display cache (`ProcessViewerHistoryCache`) hard-capped at **288 KiB**
-  compile-time (`<= 112 KiB` for 4 × 1,024-sample host-scoped shared per-metric rings across `LogGraph` widgets and classic
+  compile-time (`<= 116 KiB` for 4 × 1,802-sample host-scoped shared per-metric rings across `LogGraph` widgets and classic
   `SystemData` meters — `CPU Meter`, `Memory Meter`, `Network Meter`, `Thermal Meter`, and `System Pulse` — updated in `O(1)`
-  with sequence deduplication and summary-vs-direct priority coalescing and seeded back into classic meters/sparklines when
+  with chronological admission, sequence deduplication, and summary-vs-direct priority coalescing and seeded back into classic meters/sparklines when
   newer samples exist, `<= 128 KiB` for 10 classic System Data widget
   slots, and `<= 40 KiB` for `ProcessMonitor` 128 cached rows + 1,024 baseline keys + active sort), cleared cleanly in
   `RedXePluginShutdown()` with zero background polling and zero steady render allocations. The host subscription cap

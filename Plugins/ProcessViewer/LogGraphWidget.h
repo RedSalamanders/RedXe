@@ -3,6 +3,7 @@
 #include "PlugInterfaces/Factory.h"
 #include "PlugInterfaces/Host.h"
 #include "PlugInterfaces/Widget.h"
+#include "TelemetrySettings.h"
 
 #include <cstdint>
 
@@ -41,13 +42,12 @@ struct LogGraphCatalogEntry final
 
 inline constexpr char kLogGraphSchema[] =
     R"json({"type":"object","additionalProperties":false,"properties":{"timeWindowSeconds":{"type":"integer","minimum":60,"maximum":1800},"yScale":{"type":"string","enum":["auto","linear","log"]}}})json";
-inline constexpr char kLogGraphDefaults[] = R"json({"timeWindowSeconds":300,"yScale":"auto"})json";
 inline constexpr RedXePluginSettingsContract kLogGraphSettingsContract{
     sizeof(RedXePluginSettingsContract),
     kLogGraphSchema,
     sizeof(kLogGraphSchema) - 1,
-    kLogGraphDefaults,
-    sizeof(kLogGraphDefaults) - 1,
+    TelemetrySettings::kLogGraphDefaults,
+    sizeof(TelemetrySettings::kLogGraphDefaults) - 1,
 };
 
 inline constexpr LogGraphCatalogEntry kLogGraphCatalog[static_cast<size_t>(LogGraphKind::Count)]{

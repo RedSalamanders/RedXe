@@ -11,7 +11,7 @@ Each bundled widget has a settings `plugin` id, a screenshot, and a parameter ta
 | [Weather](weather.md) | `builtin.weather` | Location, units |
 | [Launcher](launcher.md) | `builtin.launcher` | Shortcut list |
 | [AV Control](av-control.md) | `builtin.av-control` | Audio/camera profiles |
-| [Process Viewer](process-viewer.md) | `builtin.process-viewer` | `topN` |
+| [Process Viewer](process-viewer.md) | `builtin.process-viewer` | `topN`, `hideIdle` |
 | [Process Monitor](process-monitor.md) | `builtin.process-monitor` | `groupingMode`, `highlightDurationMs`, `sortBy`, `hideIdle`, `columnMode` |
 | [GPU Processes](gpu-processes.md) | `builtin.gpu-processes` | `topN` |
 | [Network Meter](network-meter.md) | `builtin.network-meter` | `topN` |

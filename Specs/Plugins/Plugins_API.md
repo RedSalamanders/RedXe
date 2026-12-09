@@ -1059,6 +1059,12 @@ local-sensitive), `power.summary` (1 row, 5 s), `battery.list` (32 rows, 5 s, lo
 `npu.engine` (128 rows, 1 s), `npu.process` (512 rows, 2 s, local-sensitive), `security.posture` (1 row, 60 s), and
 `cpu.power` (1 row, 1 s; `packageWatts`, `coreWatts`, `channelCount`, `sourceKind`, `sensorName` backed by EMI
 `GUID_DEVICE_ENERGY_METER` primary + PDH `\Energy Meter(*)\Power` fallback).
+EMI validates the complete channel metadata and admits up to 64 channels per device. A measurement I/O failure
+retires its device generation and delays rediscovery. PDH primes with one collection per sample and only uses
+finite rates. After an aborted batch, disk and EMI rollback preserve the last committed sample for the same
+device generation. PDH discards the advanced collection history and primes again.
+`SystemData.Tests.Contract.h` declares test-enabled module exports for the metadata bounds, EMI selection and
+cooldown, PDH priming and range checks, and batch rollback. Production packages omit those exports.
 It reads local counters with the
 caller's token, does not elevate or collect command lines, full executable paths, MAC or IP addresses, serial numbers,
 user names, or wireless identities, and degrades inaccessible per-process values to `Unavailable`. Network rows identify
@@ -1066,6 +1072,15 @@ interfaces by `InterfaceLuid`. Protocol rows are IPv4/IPv6 TCP/UDP aggregates; t
 enumerate endpoints. Disk activity uses overlapped `IOCTL_DISK_PERFORMANCE` where the device accepts it and never
 issues `IOCTL_DISK_PERFORMANCE_OFF`; PDH `PhysicalDisk` instance names are not mapped because the mapping is unstable.
 Volume rows publish GUID, mount, filesystem, capacity, and extents and never copy whole-disk activity.
+
+Power and storage driver requests use one stable slot per acquisition owner from a pool of eight. Each slot owns its
+event, overlapped record and bounded I/O buffers. A timed-out or failed wait cancels the request. An incomplete
+cancellation retains the device handle and slot until terminal completion, including after the source shuts down.
+Later calls refuse when a slot is still pending or the pool is full. An abandoned batch restores the disk and EMI
+baselines for unchanged device identities. An advanced PDH query primes a fresh pair before publishing power again.
+EMI rejects incomplete metadata or more than 64 channels and backs off after a failed measurement. PDH drops
+nonfinite values and stops polling a counter array that exceeds its fixed buffer. Test-enabled builds expose the
+SystemData test controls for these contracts.
 
 Adapter rows are enumerated from the D3DKMT adapter list, not from DXGI, because DXGI enumerates only adapters with a
 Direct3D user-mode driver and therefore never returns a compute-only MCDM device. DXGI supplies description, vendor and

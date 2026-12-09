@@ -48,7 +48,13 @@
       <AdditionalDependencies>psapi.lib;iphlpapi.lib;setupapi.lib;dxgi.lib;pdh.lib;powrprof.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(RedXeEnableTests)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>REDXE_SYSTEMDATA_TEST_API;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="DeviceIo.cpp" />
     <ClCompile Include="GpuQuery.cpp" />
     <ClCompile Include="NativeQuery.cpp" />
     <ClCompile Include="NetStorage.cpp" />
@@ -56,6 +62,7 @@
     <ClCompile Include="SystemData.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="DeviceIo.h" />
     <ClInclude Include="GpuQuery.h" />
     <ClInclude Include="NativeQuery.h" />
     <ClInclude Include="NativeProcessQuery.h" />

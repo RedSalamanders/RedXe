@@ -23,7 +23,7 @@ Running `install.cmd` again with a newer package upgrades the copy in place; you
 `%LocalAppData%\RedXe` are never touched by install or uninstall (unless you ask with `-PurgeUserData`). Close RedXe
 before installing or removing: a running copy is reported, never killed.
 
-**With winget.**
+**With winget.** The WinGet manifest requires Windows 11 build 22000.2600 or later.
 
 ```powershell
 winget install RedSalamanders.RedXe
@@ -49,8 +49,10 @@ Shipped layouts:
 
 | Build | First page | Other pages |
 | --- | --- | --- |
-| Release | Full-canvas Matrix Rain | Plugin Gallery, System, then a full-canvas 5H4D3R5 shader slideshow |
-| Debug | Development mix | Logicon, Plugin Gallery, System, then a full-canvas 5H4D3R5 shader slideshow |
+| Release | Full-canvas Matrix Rain | Plugin Gallery, System, Telemetry, then a full-canvas 5H4D3R5 shader slideshow |
+| Debug | Development mix | Logicon, Plugin Gallery, System, Telemetry, then a full-canvas 5H4D3R5 shader slideshow |
+
+Telemetry shows CPU, memory, CPU power, and network history alongside Process Monitor.
 
 The first page is selected on every launch. RedXe does not remember which page you were on.
 
@@ -92,7 +94,7 @@ The Release build sets `"isolateXeneonDisplay": true` by default (Debug defaults
 
 - **Topmost tool window, out of Alt+Tab**: RedXe runs as a borderless topmost tool window (`WS_EX_TOOLWINDOW | WS_EX_TOPMOST`) positioned over the XENEON display without stealing focus, omitting itself from the taskbar and `Alt+Tab` switcher (use the tray icon or settings file to configure or exit).
 - **Touch stays native**: Touch and pen gestures on the XENEON work natively via Windows `WM_POINTER`.
-- **No global mouse hook or AppBar reservation**: System mouse input and Explorer desktop work areas remain untouched. Toggle `"isolateXeneonDisplay": false` in your settings file at any time to revert live to normal window chrome without restarting.
+- **Live settings**: Toggle `"isolateXeneonDisplay": false` to return to normal chrome. A hidden or minimized dashboard applies the change when shown and restored.
 
 ## Dock
 

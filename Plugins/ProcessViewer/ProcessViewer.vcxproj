@@ -117,6 +117,9 @@
     <ClInclude Include="ProcessMonitorWidget.h" />
     <ClInclude Include="ProcessViewer.Tests.Contract.h" />
     <ClInclude Include="ProcessViewerHistoryCache.h" />
+    <ClInclude Include="TelemetrySettings.h" />
+    <ClInclude Include="ViewerOptions.h" />
+    <ClInclude Include="ViewerData.h" />
     <ClInclude Include="ViewerGpu.h" />
     <ClInclude Include="..\..\Common\PageIndicator.h" />
     <ClInclude Include="..\..\Common\PlugInterfaces\Data.h" />

@@ -2152,12 +2152,51 @@ constexpr std::string_view kRepresentative = R"json(
             ! RedXeLauncherWaits(actualHelp, 4) || ! RedXeLauncherWaits(dangling, 3) || ! RedXeLauncherWaits(emptyOperand, 3) ||
             ! RedXeLauncherWaits(invalid, static_cast<int>(std::size(invalid))))
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+
+        wchar_t emptyProbeToken[] = L"--probe=";
+        wchar_t validProbeToken[] = L"--probe=2";
+        wchar_t* emptyProbe[]{exe, emptyProbeToken};
+        wchar_t* validProbe[]{exe, validProbeToken};
+        wchar_t* duplicateProbe[]{exe, validProbeToken, validProbeToken};
+        if (! RedXeLauncherWaits(emptyProbe, 2) || RedXeLauncherWaits(validProbe, 2) || ! RedXeLauncherWaits(duplicateProbe, 3))
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+
+        uint32_t decimal = 0;
+        if (! RedXeParseDecimal(L"120000", 1, 120'000, decimal) || decimal != 120'000 || ! RedXeParseDecimal(L"0", 0, 1023, decimal) || decimal != 0)
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        for (const auto token : {L"", L"+1", L"-1", L" 1", L"1 ", L"1x", L"42949672960", L"120001"})
+            if (RedXeParseDecimal(token, 1, 120'000, decimal))
+                return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         return S_OK;
     }
     catch (...)
     {
         return E_FAIL;
     }
+}
+
+[[nodiscard]] HRESULT ValidateNulBoundaries() noexcept
+{
+    constexpr std::string_view invalid[]{
+        R"json({"version":{"major":5},"pages":[{"widgets":[{"plugin":"builtin.weather","temperatureUnit":"celsius\u0000tail"}]}]})json",
+        R"json({"version":{"major":5},"pages":[{"widgets":[{"plugin":"builtin.weather","windUnit\u0000tail":"mph"}]}]})json",
+        R"json({"version":{"major":5},"pages":[{"widgets":[{"plugin":"builtin.launcher","iconSize":"large\u0000tail"}]}]})json",
+        R"json({"version":{"major":5},"pages":[{"widgets":[{"plugin":"builtin.cpu-graph","yScale":"linear\u0000tail"}]}]})json",
+    };
+    const auto settings = std::unique_ptr<AppSettings>{new (std::nothrow) AppSettings};
+    if (! settings)
+        return E_OUTOFMEMORY;
+    for (const auto document : invalid)
+        if (SUCCEEDED(ParseAppSettingsJson(document, *settings)))
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    if (FAILED(ParseAppSettingsJson(R"json({"version":{"major":5},"pages":[{"widgets":[{"plugin":"builtin.process-monitor"}]}]})json", *settings)))
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    auto& privateConfig = settings->dashboard.pages[0].widgets[0].privateConfiguration;
+    const auto invalidConfiguration =
+        R"json({"groupingMode":"appTree\u0000tail","hideIdle":true,"highlightDurationMs":1400,"sortBy":"cpu","columnMode":"auto"})json";
+    if (FAILED(privateConfig.Assign(invalidConfiguration)) || SUCCEEDED(ValidateAppSettings(*settings)))
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    return S_OK;
 }
 
 [[nodiscard]] HRESULT ValidateAvControlSettings() noexcept
@@ -4390,6 +4429,7 @@ int wmain()
                        {L"immutable JSON storage", TestJsonObjectSettingsStorage},
                        {L"runtime settings", ValidateRuntimeSettingsEqual},
                        {L"command line", ValidateCommandLineCatalog},
+                       {L"embedded NUL settings boundaries", ValidateNulBoundaries},
                        {L"AV profile configuration", ValidateAvControlSettings},
                        {L"low stack", ValidateLowStack},
                        {L"watcher", ValidateWatcher},

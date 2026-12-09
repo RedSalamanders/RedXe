@@ -39,6 +39,7 @@
     "Measurements/DxUiAdoption/2026-09-12/README.md",
     "Measurements/DxUiAdoption/2026-09-13/arm64-builds/README.md",
     "Measurements/DxUiAdoption/2026-09-13/README.md",
+    "Measurements/RemediationReview_2026-12-09/README.md",
     "Measurements/RedMonitor_Adoption_2026-10-23/README.md",
     "Measurements/TestingAcceleration_2026-11-10_SDK2/README.md",
     "Measurements/TestingAcceleration_2026-11-10_SdkAvMeasurement/README.md",
@@ -195,6 +196,7 @@
     {
       "pattern": "Plugins/AVControl/**",
       "scopes": [
+        "LauncherAlias",
         "AVControl",
         "PluginContract",
         "HostPlugin",
@@ -207,6 +209,7 @@
     {
       "pattern": "Plugins/SystemData/**",
       "scopes": [
+        "LauncherAlias",
         "SystemData",
         "PluginContract",
         "HostPlugin",
@@ -217,8 +220,22 @@
       "reason": "plugin contracts, host integration and deployment"
     },
     {
+      "pattern": "Plugins/ProcessViewer/**",
+      "scopes": [
+        "LauncherAlias",
+        "Logicon",
+        "PluginContract",
+        "HostPlugin",
+        "HostSmoke",
+        "Packaging",
+        "Settings"
+      ],
+      "reason": "ProcessViewer models, settings and rendering, including the shared GPU code in LogiconTests"
+    },
+    {
       "pattern": "Plugins/StudioClock/**",
       "scopes": [
+        "LauncherAlias",
         "StudioClock",
         "PluginContract",
         "HostPlugin",
@@ -231,6 +248,7 @@
     {
       "pattern": "Plugins/DeskClock/**",
       "scopes": [
+        "LauncherAlias",
         "DeskClock",
         "PluginContract",
         "HostPlugin",
@@ -242,6 +260,7 @@
     {
       "pattern": "Plugins/Launcher/**",
       "scopes": [
+        "LauncherAlias",
         "Launcher",
         "PluginContract",
         "HostPlugin",
@@ -254,6 +273,7 @@
     {
       "pattern": "Plugins/Weather/**",
       "scopes": [
+        "LauncherAlias",
         "Weather",
         "PluginContract",
         "HostPlugin",
@@ -265,6 +285,7 @@
     {
       "pattern": "Plugins/Logicon/**",
       "scopes": [
+        "LauncherAlias",
         "Logicon",
         "PluginContract",
         "HostPlugin",
@@ -277,6 +298,7 @@
     {
       "pattern": "Plugins/Actions/Zoom/**",
       "scopes": [
+        "LauncherAlias",
         "Zoom",
         "PluginContract",
         "HostPlugin",
@@ -285,6 +307,21 @@
         "Settings"
       ],
       "reason": "plugin contracts, shared host-settings consumers, host integration and deployment"
+    },
+    {
+      "pattern": "Common/Actions/**",
+      "scopes": [
+        "LauncherAlias",
+        "Launcher",
+        "Logicon",
+        "Zoom",
+        "Settings",
+        "HostPlugin",
+        "HostSmoke",
+        "PluginContract",
+        "Packaging"
+      ],
+      "reason": "shared action and glyph code in the host, Launcher, Logicon and Zoom"
     },
     {
       "pattern": "Tests/PluginContractTests/**",
@@ -384,6 +421,7 @@
     {
       "pattern": "RedXe/Settings*",
       "scopes": [
+        "LauncherAlias",
         "Settings",
         "HostPlugin",
         "HostSmoke"
@@ -393,6 +431,7 @@
     {
       "pattern": "Settings/**",
       "scopes": [
+        "LauncherAlias",
         "Settings",
         "HostPlugin",
         "HostSmoke"
@@ -402,6 +441,7 @@
     {
       "pattern": "Specs/SettingsStore.schema.json",
       "scopes": [
+        "LauncherAlias",
         "Settings",
         "HostPlugin",
         "HostSmoke"

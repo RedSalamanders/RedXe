@@ -174,7 +174,6 @@ private:
         bool memoryAvailable      = false;
         bool isByNameAggregate    = false;
         bool expanded             = false;
-        bool isNewGroup           = false;
         int32_t childTrend        = 0;
         float appearAlpha         = 0.0f;
         float childTrendAlpha     = 0.0f;

@@ -10,7 +10,7 @@ Product checkout containing the measured build and fixture sources.
 .PARAMETER Configuration
 Native Debug or Release profile; SDK inputs require Release.
 .PARAMETER OutputPath
-New receipt path. Existing measurements are never overwritten.
+New receipt path beneath the measured checkout's .build directory.
 .PARAMETER SkipBuild
 Measure an existing test-enabled profile after checking its provenance.
 .PARAMETER DxUiSdkInputDescriptor
@@ -30,8 +30,6 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
-$OutputPath = [IO.Path]::GetFullPath($OutputPath)
-if (Test-Path -LiteralPath $OutputPath) { throw "Keep prior measurements; output already exists: $OutputPath" }
 function Get-InputHashes([string[]] $Paths) {
     $result = [ordered] @{}
     foreach ($path in $Paths) {
@@ -46,6 +44,11 @@ $toolingPaths=@($PSCommandPath,(Join-Path $RepoRoot 'build.ps1'),
     (Join-Path $RepoRoot 'Build/DxUiProvenance.psm1'),(Join-Path $RepoRoot 'Build/DxUiRestore.psm1'),
     (Join-Path $RepoRoot 'Build/DxUiPaths.psm1'))
 $toolingInputs=Get-InputHashes $toolingPaths
+Import-Module (Join-Path $RepoRoot '.ci-engine/Tools/Modules/Ci.EngineBinding.psm1') -Scope Local
+Import-Module (Resolve-CiPinnedEngineModule -ProjectRoot $RepoRoot -Name 'Policy.psm1') -Scope Local
+$OutputPath = [IO.Path]::GetFullPath($OutputPath, $RepoRoot)
+$OutputPath = Assert-CiContainedPath -Root (Join-Path $RepoRoot '.build') -Path $OutputPath
+if (Test-Path -LiteralPath $OutputPath) { throw "Keep prior measurements; output already exists: $OutputPath" }
 $platform = switch ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()) {
     'X64' { 'x64' }
     'Arm64' { 'ARM64' }
@@ -114,6 +117,8 @@ $os = Get-CimInstance Win32_OperatingSystem | Select-Object Version, BuildNumber
 $powerPolicy = (& powercfg /getactivescheme | Out-String).Trim()
 if ($LASTEXITCODE -ne 0) { throw 'Cannot record the active power policy.' }
 $warp = (Get-Item -LiteralPath (Join-Path $env:SystemRoot 'System32/d3d10warp.dll')).VersionInfo.FileVersion
+[void](Assert-CiContainedPath -Root (Join-Path $RepoRoot '.build') -Path $OutputPath)
+if (Test-Path -LiteralPath $OutputPath) { throw "Keep prior measurements; output already exists: $OutputPath" }
 [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($OutputPath)) | Out-Null
 $started = [DateTime]::UtcNow.ToString('o')
 Push-Location $RepoRoot

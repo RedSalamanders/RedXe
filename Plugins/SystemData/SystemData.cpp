@@ -1551,6 +1551,10 @@ public:
     {
     }
 
+#if defined(REDXE_SYSTEMDATA_TEST_API)
+    [[nodiscard]] static HRESULT TestExternalRateRollback() noexcept;
+#endif
+
     ~SystemDataSource() noexcept
     {
         for (size_t index = 0; index < kSourceSlots.size(); ++index)
@@ -1954,8 +1958,13 @@ private:
         std::array<RedXeNetworkInterfacePrevious, kRedXeMaximumNetworkInterfaces> previousInterfaces{};
         uint32_t previousInterfaceCount = 0;
         std::array<RedXeNetworkProtocolPrevious, kRedXeNetworkProtocolCount> previousProtocols{};
-        std::array<std::int64_t, kRedXeMaximumStorageDisks> diskPreviousQpc{};
-        std::array<bool, kRedXeMaximumStorageDisks> diskHasPrevious{};
+        std::array<RedXeDiskRateHistory, kRedXeMaximumStorageDisks> diskRates{};
+        std::array<uint64_t, kRedXeMaximumStorageDisks> diskGenerations{};
+        std::array<std::array<uint64_t, kRedXeMaximumEmiChannels>, kRedXeMaximumEmiDevices> emiEnergy{};
+        std::array<std::array<uint64_t, kRedXeMaximumEmiChannels>, kRedXeMaximumEmiDevices> emiTime{};
+        uint64_t emiGeneration       = 0;
+        uint64_t pdhPowerCollections = 0;
+        bool emiHasPrevious          = false;
     };
 
     [[nodiscard]] static bool DatasetCommitsInternalRateHistory(const char* dataSetId) noexcept
@@ -1982,8 +1991,21 @@ private:
             history.previousProtocols      = Storage<SourceFamily::Net>()._netStorage.previousProtocols;
             for (uint32_t index = 0; index < kRedXeMaximumStorageDisks; ++index)
             {
-                history.diskPreviousQpc[index] = Storage<SourceFamily::Net>()._netStorage.diskCache[index].previousQpc;
-                history.diskHasPrevious[index] = Storage<SourceFamily::Net>()._netStorage.diskCache[index].hasPreviousPerformance;
+                const auto& disk               = Storage<SourceFamily::Net>()._netStorage.diskCache[index];
+                history.diskRates[index]       = disk.rateHistory;
+                history.diskGenerations[index] = disk.identityGeneration;
+            }
+        }
+        if (HasStorage(SourceFamily::Power))
+        {
+            const auto& power           = Storage<SourceFamily::Power>()._power;
+            history.emiGeneration       = power.emiGeneration;
+            history.emiHasPrevious      = power.emiHasPrev;
+            history.pdhPowerCollections = power.cpuPowerPdhCollections;
+            for (uint32_t index = 0; index < power.emiDeviceCount; ++index)
+            {
+                history.emiEnergy[index] = power.emiDevices[index].prevEnergy;
+                history.emiTime[index]   = power.emiDevices[index].prevTime;
             }
         }
     }
@@ -2004,9 +2026,33 @@ private:
             Storage<SourceFamily::Net>()._netStorage.previousProtocols      = history.previousProtocols;
             for (uint32_t index = 0; index < kRedXeMaximumStorageDisks; ++index)
             {
-                Storage<SourceFamily::Net>()._netStorage.diskCache[index].previousQpc            = history.diskPreviousQpc[index];
-                Storage<SourceFamily::Net>()._netStorage.diskCache[index].hasPreviousPerformance = history.diskHasPrevious[index];
+                auto& disk = Storage<SourceFamily::Net>()._netStorage.diskCache[index];
+                if (disk.open && disk.handle && disk.identityGeneration == history.diskGenerations[index])
+                {
+                    disk.rateHistory = history.diskRates[index];
+                    // Retry timing belongs to the actual I/O result, even when the consumer could not publish the sample.
+                    if (disk.skipPerformance)
+                        disk.rateHistory.hasPreviousPerformance = false;
+                }
+                else
+                    disk.rateHistory = {};
             }
+        }
+        if (HasStorage(SourceFamily::Power))
+        {
+            auto& power      = Storage<SourceFamily::Power>()._power;
+            power.emiHasPrev = power.emiGeneration == history.emiGeneration && history.emiHasPrevious;
+            if (power.emiHasPrev)
+            {
+                for (uint32_t index = 0; index < power.emiDeviceCount; ++index)
+                {
+                    power.emiDevices[index].prevEnergy = history.emiEnergy[index];
+                    power.emiDevices[index].prevTime   = history.emiTime[index];
+                }
+            }
+            // The PDH query owns its previous collection. Prime a fresh pair after discarding its latest sample.
+            if (power.cpuPowerPdhCollections != history.pdhPowerCollections)
+                power.cpuPowerPdhHasPriorCollect = false;
         }
     }
 
@@ -4339,6 +4385,62 @@ private:
 
 static_assert(sizeof(SystemDataSource) <= kSourceControlRegionBytes);
 
+#if defined(REDXE_SYSTEMDATA_TEST_API)
+HRESULT SystemDataSource::TestExternalRateRollback() noexcept
+{
+    const auto source = std::unique_ptr<SystemDataSource>{new (std::nothrow) SystemDataSource};
+    if (! source)
+        return E_OUTOFMEMORY;
+    const HRESULT prepared = source->PrepareStorageMask(SourceFamilyBit(SourceFamily::Net) | SourceFamilyBit(SourceFamily::Power), kProcessActivityColumnCount);
+    if (FAILED(prepared))
+        return prepared;
+
+    auto& disk = source->Storage<SourceFamily::Net>()._netStorage.diskCache[0];
+    disk.handle.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (! disk.handle)
+        return HRESULT_FROM_WIN32(GetLastError());
+    disk.open               = true;
+    disk.identityGeneration = 3;
+    const RedXeDiskRateHistory committed{100, 200, 1, 2, 10, 20, 40, 4, 800, true};
+    disk.rateHistory = committed;
+
+    auto& power                       = source->Storage<SourceFamily::Power>()._power;
+    power.emiGeneration               = 5;
+    power.emiDeviceCount              = 1;
+    power.emiHasPrev                  = true;
+    power.emiDevices[0].prevEnergy[0] = 100;
+    power.emiDevices[0].prevTime[0]   = 200;
+    power.cpuPowerPdhCollections      = 1;
+    power.cpuPowerPdhHasPriorCollect  = true;
+    ExternalRateHistory baseline{};
+    source->CaptureExternalRateHistory(baseline);
+
+    disk.rateHistory                  = {500, 555, 3, 5, 30, 50, 80, 7, 1000, true};
+    power.emiDevices[0].prevEnergy[0] = 300;
+    power.emiDevices[0].prevTime[0]   = 250;
+    ++power.cpuPowerPdhCollections;
+    source->RestoreExternalRateHistory(baseline);
+    const auto& restored = disk.rateHistory;
+    if (restored.bytesRead != 100 || restored.bytesWritten != 200 || restored.readCount != 1 || restored.writeCount != 2 || restored.readTime100ns != 10 ||
+        restored.writeTime100ns != 20 || restored.idleTime100ns != 40 || restored.splitCount != 4 || restored.previousQpc != 800 ||
+        ! restored.hasPreviousPerformance || ! power.emiHasPrev || power.emiDevices[0].prevEnergy[0] != 100 || power.emiDevices[0].prevTime[0] != 200 ||
+        power.cpuPowerPdhCollections != 2 || power.cpuPowerPdhHasPriorCollect)
+        return E_FAIL;
+
+    disk.skipPerformance         = true;
+    disk.skipPerformanceUntilQpc = 1500;
+    source->RestoreExternalRateHistory(baseline);
+    if (disk.rateHistory.hasPreviousPerformance || ! disk.skipPerformance || disk.skipPerformanceUntilQpc != 1500)
+        return E_FAIL;
+
+    ++disk.identityGeneration;
+    ++power.emiGeneration;
+    power.emiDevices[0].prevEnergy[0] = 900;
+    source->RestoreExternalRateHistory(baseline);
+    return disk.rateHistory.previousQpc == 0 && ! power.emiHasPrev && power.emiDevices[0].prevEnergy[0] == 900 ? S_OK : E_FAIL;
+}
+#endif
+
 HRESULT CreateSystemDataSource(REFIID interfaceId, const RedXeFactoryOptions* options, IRedXeHost*, void** result) noexcept
 {
     if (interfaceId != __uuidof(IRedXeDataSource))
@@ -4378,6 +4480,12 @@ extern "C" HRESULT __stdcall RedXeEnumeratePlugins(const RedXePluginMetadata** m
 extern "C" HRESULT __stdcall RedXeGetPluginSettingsContract(const char* pluginId, const RedXePluginSettingsContract** contract) noexcept
 {
     return RedXeGetStaticPluginSettingsContract(kPluginId, pluginId, &kSettingsContract, contract);
+}
+
+#if defined(REDXE_SYSTEMDATA_TEST_API)
+extern "C" __declspec(dllexport) HRESULT WINAPI RedXeSystemDataTestRateRollback() noexcept
+{
+    return SystemDataSource::TestExternalRateRollback();
 }
 
 extern "C" __declspec(dllexport) HRESULT WINAPI RedXeSystemDataTestArenaOwnership(SystemDataTestArenaOwnership* ownership) noexcept
@@ -4427,3 +4535,4 @@ extern "C" __declspec(dllexport) uint32_t WINAPI RedXeSystemDataTestClassifyCpuP
 {
     return static_cast<uint32_t>(RedXeClassifyCpuPowerChannel(channelName));
 }
+#endif

@@ -267,8 +267,32 @@ if ($launcherHelpExit -ne 0 -or (Get-Content -LiteralPath $launcherHelpLog -Raw)
 $launcherUnknownLog = Join-Path $evidence.Path "RedXeLauncher.unknown.log"
 $launcherUnknownExit = Invoke-RedXeStreamingProcess -FilePath $launcher -Arguments @('--no-such-switch') -WorkingDirectory $repoRoot `
     -TimeoutSeconds 120 -LogPath $launcherUnknownLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 -OutputLineCallback { param([string] $Line, [bool] $IsError) }
-if ($launcherUnknownExit -ne 2 -or (Get-Content -LiteralPath $launcherUnknownLog -Raw) -notmatch 'Unknown argument "--no-such-switch"') {
-    throw "RedXeLauncher.exe did not await and propagate the unknown-switch exit code 2 (got $launcherUnknownExit): $launcherUnknownLog"
+if ($launcherUnknownExit -ne 2 -or -not ([IO.File]::ReadAllText($launcherUnknownLog)).Contains('--no-such-switch', [StringComparison]::Ordinal)) {
+    throw "RedXeLauncher.exe did not relay the unknown switch and exit code 2 (got $launcherUnknownExit): $launcherUnknownLog"
+}
+$launcherProbeLog = Join-Path $evidence.Path 'RedXeLauncher.probe-argument.log'
+$launcherProbeExit = Invoke-RedXeStreamingProcess -FilePath $launcher -Arguments @('--probe=') -WorkingDirectory $repoRoot `
+    -TimeoutSeconds 60 -LogPath $launcherProbeLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 -OutputLineCallback { param([string] $Line, [bool] $IsError) }
+if ($launcherProbeExit -ne 2 -or -not ([IO.File]::ReadAllText($launcherProbeLog)).Contains('--probe', [StringComparison]::Ordinal)) {
+    throw "The alias did not return the malformed probe diagnostic and exit code 2: $launcherProbeLog"
+}
+$missingLauncherDir = Join-Path $evidence.Path 'launcher-missing-target'
+$null = New-Item -ItemType Directory -Path $missingLauncherDir
+$missingLauncher = Join-Path $missingLauncherDir 'RedXeLauncher.exe'
+Copy-Item -LiteralPath $launcher -Destination $missingLauncher
+foreach ($runtime in @(Get-ChildItem -LiteralPath (Split-Path -Parent $launcher) -Filter 'clang_rt.asan_dynamic-*.dll' -File)) {
+    Copy-Item -LiteralPath $runtime.FullName -Destination $missingLauncherDir
+}
+$missingLauncherError = [Collections.Generic.List[string]]::new()
+$collectLauncherError = {
+    param([string] $Line, [bool] $IsError)
+    if ($IsError) { $missingLauncherError.Add($Line) }
+}.GetNewClosure()
+$missingLauncherLog = Join-Path $evidence.Path 'RedXeLauncher.missing-target.log'
+$missingLauncherExit = Invoke-RedXeStreamingProcess -FilePath $missingLauncher -Arguments @('--help') -WorkingDirectory $missingLauncherDir `
+    -TimeoutSeconds 60 -LogPath $missingLauncherLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 -OutputLineCallback $collectLauncherError
+if ($missingLauncherExit -ne 1 -or -not (($missingLauncherError -join "`n").Contains((Join-Path $missingLauncherDir 'RedXe.exe'), [StringComparison]::OrdinalIgnoreCase))) {
+    throw "The alias did not report its missing target on stderr: $missingLauncherLog"
 }
 
 
@@ -370,7 +394,9 @@ $watchdogText = Get-Content -LiteralPath $watchdogLog -Raw
 if ($watchdogExit -ne 10 -or $watchdogText -notmatch "stage 'watchdog fixture' did not finish within") {
     throw "The AV Control stage watchdog did not end a hung stage (exit $watchdogExit): $watchdogText"
 }
+$global:LASTEXITCODE = 0
 & (Join-Path $repoRoot 'Tests/AVControlTests/CameraPackageTests.ps1') -Configuration $Configuration -Platform $Platform
+if ($LASTEXITCODE -ne 0) { throw "Camera package tests failed with exit code $LASTEXITCODE." }
 
 
 }
@@ -592,21 +618,16 @@ $selfTestFailureDirectory = Assert-CiContainedPath -Root $repoRoot -Path (Join-P
 $selfTestFailureLog = Join-Path $evidence.Path "RedXe.self-test-failure.log"
 [void](New-Item -ItemType Directory -Path $selfTestFailureDirectory -Force)
 $selfTestFailureRun = $null
+Copy-Item -LiteralPath $executable -Destination $selfTestFailureDirectory
+Get-ChildItem -LiteralPath (Split-Path -Parent $executable) -Filter '*.dll' -File |
+    Copy-Item -Destination $selfTestFailureDirectory
+# As for the smoke run, the tail is shown for a run ended at its budget as well as for a wrong result.
 try {
-    Copy-Item -LiteralPath $executable -Destination $selfTestFailureDirectory
-    Get-ChildItem -LiteralPath (Split-Path -Parent $executable) -Filter '*.dll' -File |
-        Copy-Item -Destination $selfTestFailureDirectory
-    # As for the smoke run, the tail is shown for a run ended at its budget as well as for a wrong result.
-    try {
-        $selfTestFailureExit = Invoke-RedXeStreamingProcess -FilePath (Join-Path $selfTestFailureDirectory 'RedXe.exe') `
-            -Arguments @('--self-test', '--warp') -WorkingDirectory $selfTestFailureDirectory -TimeoutSeconds 120 `
-            -LogPath $selfTestFailureLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 -OutputLineCallback { param([string] $Line, [bool] $IsError) }
-    }
-    catch { $selfTestFailureRun = $_ }
+    $selfTestFailureExit = Invoke-RedXeStreamingProcess -FilePath (Join-Path $selfTestFailureDirectory 'RedXe.exe') `
+        -Arguments @('--self-test', '--warp') -WorkingDirectory $selfTestFailureDirectory -TimeoutSeconds 120 `
+        -LogPath $selfTestFailureLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 -OutputLineCallback { param([string] $Line, [bool] $IsError) }
 }
-finally {
-    # Keep the isolated fixture and the separate run logs.
-}
+catch { $selfTestFailureRun = $_ }
 if ($selfTestFailureRun -or $selfTestFailureExit -ne 6 -or
     (Get-Content -LiteralPath $selfTestFailureLog -Raw) -notmatch 'Settings initialization or validation failed\. HRESULT 0x8') {
     Get-Content -LiteralPath $selfTestFailureLog -Tail 40
@@ -621,20 +642,15 @@ $unmappedDirectory = Assert-CiContainedPath -Root $repoRoot -Path (Join-Path $ho
 $unmappedLog = Join-Path $evidence.Path "RedXe.self-test-unmapped.log"
 [void](New-Item -ItemType Directory -Path $unmappedDirectory -Force)
 $unmappedRun = $null
+Copy-Item -LiteralPath $executable -Destination $unmappedDirectory
+Get-ChildItem -LiteralPath (Split-Path -Parent $executable) -Filter '*.dll' -File | Copy-Item -Destination $unmappedDirectory
+Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $executable) 'Settings') -Destination $unmappedDirectory -Recurse
 try {
-    Copy-Item -LiteralPath $executable -Destination $unmappedDirectory
-    Get-ChildItem -LiteralPath (Split-Path -Parent $executable) -Filter '*.dll' -File | Copy-Item -Destination $unmappedDirectory
-    Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $executable) 'Settings') -Destination $unmappedDirectory -Recurse
-    try {
-        $unmappedExit = Invoke-RedXeStreamingProcess -FilePath (Join-Path $unmappedDirectory 'RedXe.exe') `
-            -Arguments @('--self-test', '--warp') -WorkingDirectory $unmappedDirectory -TimeoutSeconds 120 `
-            -LogPath $unmappedLog -StandardErrorEncoding $utf8 -OutputLineCallback { param([string] $Line, [bool] $IsError) }
-    }
-    catch { $unmappedRun = $_ }
+    $unmappedExit = Invoke-RedXeStreamingProcess -FilePath (Join-Path $unmappedDirectory 'RedXe.exe') `
+        -Arguments @('--self-test', '--warp') -WorkingDirectory $unmappedDirectory -TimeoutSeconds 120 `
+        -LogPath $unmappedLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 -OutputLineCallback { param([string] $Line, [bool] $IsError) }
 }
-finally {
-    # Preserve the isolated fixture and its diagnostics.
-}
+catch { $unmappedRun = $_ }
 $unmappedText = if (Test-Path -LiteralPath $unmappedLog) { Get-Content -LiteralPath $unmappedLog -Raw } else { '' }
 if ($unmappedRun -or $unmappedExit -ne 6 -or $unmappedText -notmatch 'RedXe --self-test: .+ HRESULT 0x8007007E\.' -or
     $unmappedText -notmatch '"level":"error","plugin":"builtin\.[a-z0-9.-]+","event":"module-map-failed","message":"[^"]*","hr":"0x8007007E"') {
@@ -672,52 +688,47 @@ function Invoke-RedXeCaptureRun([string] $Name, [string[]] $Extra, [string] $Cap
     $arguments = @('--warp', '--settings', $settingsPath, '--dock', 'bottom@primary', '--dock-mode', 'fixed',
         '--dock-reserve', 'off', '--dock-thickness', '32', $CaptureSwitch, $png, '--after', '1250', '--probe=1') + $Extra
     $exit = Invoke-RedXeStreamingProcess -FilePath $executable -Arguments $arguments -WorkingDirectory $repoRoot `
-        -TimeoutSeconds 120 -LogPath $log -StandardErrorEncoding $utf8 -OutputLineCallback { param([string] $Line, [bool] $IsError) }
+        -TimeoutSeconds 120 -LogPath $log -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 -OutputLineCallback { param([string] $Line, [bool] $IsError) }
     $jsonl = (@(Get-ChildItem -LiteralPath $runRoot -Recurse -Filter '*.jsonl' -File) |
         ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join ''
     [pscustomobject]@{ Exit = $exit; Png = $png; Log = $log; Jsonl = $jsonl }
 }
-try {
-    $capture = Invoke-RedXeCaptureRun 'whole' @()
-    $probes = @($capture.Jsonl -split '\r?\n' | Where-Object { $_.Contains('"event":"probe"') } |
-        ForEach-Object { $_ | ConvertFrom-Json })
-    if ($probes.Count -lt 1 -or $probes[0].v -ne 1 -or $probes[0].process.Count -ne 11 -or
-        $probes[0].present.Count -ne 11 -or $probes[0].process[1] -le 0 -or
-        $capture.Jsonl.Contains('"event":"probe-failed"')) {
-        throw "The production --probe must write complete numeric JSON through the logger during an ordinary frame loop: $($capture.Jsonl)"
-    }
-    $retiredReports = @([regex]::Matches($capture.Jsonl,
-            '"level":"warning","plugin":"builtin\.zoom","event":"service-retired-settings-ignored"')).Count
-    if ($retiredReports -ne 1 -or $capture.Jsonl.Contains('"event":"settings-fallback-notice"')) {
-        throw "The capture run's settings file with the retired Zoom entry must load as it is and log one service-retired-settings-ignored Warning (found $retiredReports): $($capture.Jsonl)"
-    }
-    if ($capture.Exit -eq 0) {
-        if (-not (Test-Path -LiteralPath $capture.Png -PathType Leaf) -or (Get-Item -LiteralPath $capture.Png).Length -eq 0) {
-            throw "RedXe.exe --screenshot exited 0 without writing its PNG: $($capture.Log)"
-        }
-        Write-Host "PASS screenshot capture (exit 0, $((Get-Item -LiteralPath $capture.Png).Length) bytes)"
-    }
-    elseif ($capture.Exit -eq 8 -and
-        $capture.Jsonl -match '"event":"screenshot-failed","message":"[^"]*","hr":"0x(80004001|887A0004|80070057)"') {
-        # A host without Windows.Graphics.Capture, without a hardware Direct3D device, or whose compositor refuses the
-        # capture item (the GPU-less CI images) ends the request without a PNG, as TestWindowCapture also accepts.
-        Write-Host "PASS screenshot pipeline (exit 8: this host cannot capture, $($Matches[1]))" -ForegroundColor Yellow
-    }
-    else {
-        throw "RedXe.exe --screenshot exited $($capture.Exit) instead of 0 with its PNG (or 8 where the host cannot capture): $($capture.Log) $($capture.Jsonl)"
-    }
-    # A widget ordinal the page does not have ends the request before any capture: exit 8, no PNG, and one
-    # screenshot-failed Warning with ERROR_NOT_FOUND.
-    $missing = Invoke-RedXeCaptureRun 'missing-widget' @('--widget', '511') '--screenshot'
-    if ($missing.Exit -ne 8 -or (Test-Path -LiteralPath $missing.Png) -or
-        $missing.Jsonl -notmatch '"level":"warning","event":"screenshot-failed","message":"[^"]*","hr":"0x80070490"') {
-        throw "RedXe.exe --screenshot --widget 511 must exit 8 without a PNG and log screenshot-failed with ERROR_NOT_FOUND (it exited $($missing.Exit)): $($missing.Log) $($missing.Jsonl)"
-    }
-    Write-Host 'PASS screenshot of a missing widget (exit 8)'
+$capture = Invoke-RedXeCaptureRun 'whole' @()
+$probes = @($capture.Jsonl -split '\r?\n' | Where-Object { $_.Contains('"event":"probe"') } |
+    ForEach-Object { $_ | ConvertFrom-Json })
+if ($probes.Count -lt 1 -or $probes[0].v -ne 1 -or $probes[0].process.Count -ne 11 -or
+    $probes[0].present.Count -ne 11 -or $probes[0].process[1] -le 0 -or
+    $capture.Jsonl.Contains('"event":"probe-failed"')) {
+    throw "The production --probe must write complete numeric JSON through the logger during an ordinary frame loop: $($capture.Jsonl)"
 }
-finally {
-    # Preserve screenshots, settings and raw JSONL output on success and failure.
+$retiredReports = @([regex]::Matches($capture.Jsonl,
+        '"level":"warning","plugin":"builtin\.zoom","event":"service-retired-settings-ignored"')).Count
+if ($retiredReports -ne 1 -or $capture.Jsonl.Contains('"event":"settings-fallback-notice"')) {
+    throw "The capture run's settings file with the retired Zoom entry must load as it is and log one service-retired-settings-ignored Warning (found $retiredReports): $($capture.Jsonl)"
 }
+if ($capture.Exit -eq 0) {
+    if (-not (Test-Path -LiteralPath $capture.Png -PathType Leaf) -or (Get-Item -LiteralPath $capture.Png).Length -eq 0) {
+        throw "RedXe.exe --screenshot exited 0 without writing its PNG: $($capture.Log)"
+    }
+    Write-Host "PASS screenshot capture (exit 0, $((Get-Item -LiteralPath $capture.Png).Length) bytes)"
+}
+elseif ($capture.Exit -eq 8 -and
+    $capture.Jsonl -match '"event":"screenshot-failed","message":"[^"]*","hr":"0x(80004001|887A0004|80070057)"') {
+    # A host without Windows.Graphics.Capture, without a hardware Direct3D device, or whose compositor refuses the
+    # capture item (the GPU-less CI images) ends the request without a PNG, as TestWindowCapture also accepts.
+    Write-Host "PASS screenshot pipeline (exit 8: this host cannot capture, $($Matches[1]))" -ForegroundColor Yellow
+}
+else {
+    throw "RedXe.exe --screenshot exited $($capture.Exit) instead of 0 with its PNG (or 8 where the host cannot capture): $($capture.Log) $($capture.Jsonl)"
+}
+# A widget ordinal the page does not have ends the request before any capture: exit 8, no PNG, and one
+# screenshot-failed Warning with ERROR_NOT_FOUND.
+$missing = Invoke-RedXeCaptureRun 'missing-widget' @('--widget', '511') '--screenshot'
+if ($missing.Exit -ne 8 -or (Test-Path -LiteralPath $missing.Png) -or
+    $missing.Jsonl -notmatch '"level":"warning","event":"screenshot-failed","message":"[^"]*","hr":"0x80070490"') {
+    throw "RedXe.exe --screenshot --widget 511 must exit 8 without a PNG and log screenshot-failed with ERROR_NOT_FOUND (it exited $($missing.Exit)): $($missing.Log) $($missing.Jsonl)"
+}
+Write-Host 'PASS screenshot of a missing widget (exit 8)'
 
 # `--help` writes the RedXe/CommandLine.h catalog to a redirected stdout as UTF-8 and exits 0; every switch the catalog
 # declares must appear, so a switch added without a catalog entry fails here as well as in SettingsTests. Its title
@@ -746,7 +757,7 @@ foreach ($switch in @('--help', '--redmonitor', '--settings', '--warp', '--dock'
 $unknownLog = Join-Path $evidence.Path "RedXe.unknown-switch.log"
 $unknownExit = Invoke-RedXeStreamingProcess -FilePath $executable -Arguments @('--self-test', '--warp', '--no-such-switch') `
     -WorkingDirectory $repoRoot -TimeoutSeconds 120 -LogPath $unknownLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 -OutputLineCallback { param([string] $Line, [bool] $IsError) }
-if ($unknownExit -ne 2 -or (Get-Content -LiteralPath $unknownLog -Raw) -notmatch 'Unknown argument "--no-such-switch"') {
+if ($unknownExit -ne 2 -or -not ([IO.File]::ReadAllText($unknownLog)).Contains('--no-such-switch', [StringComparison]::Ordinal)) {
     throw "An unknown switch exited with code $unknownExit instead of 2, or its log does not name it: $unknownLog"
 }
 # An unattended run (--self-test, --screenshot) never waits on a message box: a switch with a missing or invalid value
@@ -762,9 +773,13 @@ foreach ($case in @(
         @{ Arguments = @('--self-test', '--probe', '--probe=5'); Usage = 'Use --probe or --probe=<seconds>, once, with 1 through 3600 whole seconds.' },
         @{ Arguments = @('--self-test', '--warp', '--settings'); Usage = 'Use --settings followed by exactly one settings file path.' },
         @{ Arguments = @('--screenshot', $unattendedPng, '--after', '0'); Usage = '--after takes a delay of 1 through 120000 milliseconds.' },
+        @{ Arguments = @('--screenshot', $unattendedPng, '--after', '+1'); Usage = '--after' },
+        @{ Arguments = @('--screenshot', $unattendedPng, '--widget', ' 0'); Usage = '--widget' },
         @{ Arguments = @('--capture', $unattendedPng, '--screenshot', $unattendedPng); Usage = 'Use --capture <file.png>' },
         @{ Arguments = @('--crash-probe'); Usage = 'Use --crash-probe <directory>' },
         @{ Arguments = @('--crash-probe', $evidence.Path, '--crash-test'); Usage = 'Use --crash-probe <directory>' },
+        @{ Arguments = @("--crash-test-directory=$($evidence.Path)"); Usage = '--crash-probe' },
+        @{ Arguments = @('--crash-test', "--crash-test-directory=$($evidence.Path)", "--crash-test-directory=$($evidence.Path)"); Usage = '--crash-probe' },
         @{ Arguments = @('--self-test', '--warp', '--dock', 'top@second'); Usage = '--dock takes none, top, bottom, left, or right, optionally followed by @primary, @secondary, @xeneon, @<n>, or @name:<substring>.' })) {
     $unattendedCase++
     $unattendedLog = Join-Path $evidence.Path "RedXe.unattended-error-$unattendedCase.log"
@@ -836,84 +851,74 @@ function Invoke-RedXeCrashTest {
     }
 
     Write-Host "Running isolated $Label crash diagnostics test..." -ForegroundColor Cyan
+    $crashTestDirectory = Assert-CiContainedPath -Root $buildRoot -Path $crashTestDirectory
     [void](New-Item -ItemType Directory -Path $crashTestDirectory -Force)
-    try {
         # Bounded and logged like every other test process. The bounding job also keeps Windows Error Reporting's
-        # dialog away, so a crash path that stopped handling its exception ends the run instead of holding it.
-        $crashLog = Join-Path $evidence.Path "RedXe.crash-test-$Label.log"
-        $crashProcessId = 0
-        $crashArguments = if ($CrashArgument -eq '--crash-probe') { @($CrashArgument, $crashTestDirectory) }
-            else { @($CrashArgument, "--crash-test-directory=$crashTestDirectory") }
-        $crashExit = Invoke-RedXeStreamingProcess -FilePath $executable `
-            -Arguments $crashArguments -WorkingDirectory $repoRoot `
-            -TimeoutSeconds $testTimeoutSeconds -LogPath $crashLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 -ProcessId ([ref] $crashProcessId) `
-            -OutputLineCallback { param([string] $Line, [bool] $IsError) }
-    $expectedExit = if ($CrashArgument -eq '--crash-test-worker') { [BitConverter]::ToInt32([BitConverter]::GetBytes($ExpectedExceptionCode), 0) } else { 127 }
-    if ($crashExit -ne $expectedExit) {
-        throw "Crash harness returned exit code $crashExit, expected $expectedExit. $crashLog"
-    }
+    # dialog away, so a crash path that stopped handling its exception ends the run instead of holding it.
+    $crashLog = Join-Path $evidence.Path "RedXe.crash-test-$Label.log"
+    $crashProcessId = 0
+    $crashArguments = if ($CrashArgument -eq '--crash-probe') { @($CrashArgument, $crashTestDirectory) }
+        else { @($CrashArgument, "--crash-test-directory=$crashTestDirectory") }
+    $crashExit = Invoke-RedXeStreamingProcess -FilePath $executable `
+        -Arguments $crashArguments -WorkingDirectory $repoRoot `
+        -TimeoutSeconds $testTimeoutSeconds -LogPath $crashLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 -ProcessId ([ref] $crashProcessId) `
+        -OutputLineCallback { param([string] $Line, [bool] $IsError) }
+$expectedExit = if ($CrashArgument -eq '--crash-test-worker') { [BitConverter]::ToInt32([BitConverter]::GetBytes($ExpectedExceptionCode), 0) } else { 127 }
+if ($crashExit -ne $expectedExit) {
+    throw "Crash harness returned exit code $crashExit, expected $expectedExit. $crashLog"
+}
 
-    $dumps = @(Get-ChildItem -LiteralPath $crashTestDirectory -Filter '*.dmp' -File)
-    if ($dumps.Count -ne 1) {
-        throw "Crash harness created $($dumps.Count) minidumps; expected exactly one."
-    }
+$dumps = @(Get-ChildItem -LiteralPath $crashTestDirectory -Filter '*.dmp' -File)
+if ($dumps.Count -ne 1) {
+    throw "Crash harness created $($dumps.Count) minidumps; expected exactly one."
+}
 
-    $dumpBytes = [IO.File]::ReadAllBytes($dumps[0].FullName)
-    if ($dumpBytes.Length -lt 4 -or $dumpBytes[0] -ne 0x4D -or $dumpBytes[1] -ne 0x44 -or
-        $dumpBytes[2] -ne 0x4D -or $dumpBytes[3] -ne 0x50) {
-        throw 'Crash harness output does not have the MDMP minidump signature.'
-    }
-    if ($dumpBytes.Length -lt 32) {
-        throw 'Crash harness output is shorter than a minidump header.'
-    }
-    $streamCount = [BitConverter]::ToUInt32($dumpBytes, 8)
-    $streamDirectoryRva = [BitConverter]::ToUInt32($dumpBytes, 12)
-    $streamDirectoryEnd = [uint64]$streamDirectoryRva + ([uint64]$streamCount * 12)
-    if ($streamCount -eq 0 -or $streamDirectoryRva -lt 32 -or $streamDirectoryEnd -gt $dumpBytes.LongLength) {
-        throw 'Crash harness output has an invalid or empty minidump stream directory.'
-    }
+$dumpBytes = [IO.File]::ReadAllBytes($dumps[0].FullName)
+if ($dumpBytes.Length -lt 4 -or $dumpBytes[0] -ne 0x4D -or $dumpBytes[1] -ne 0x44 -or
+    $dumpBytes[2] -ne 0x4D -or $dumpBytes[3] -ne 0x50) {
+    throw 'Crash harness output does not have the MDMP minidump signature.'
+}
+if ($dumpBytes.Length -lt 32) {
+    throw 'Crash harness output is shorter than a minidump header.'
+}
+$streamCount = [BitConverter]::ToUInt32($dumpBytes, 8)
+$streamDirectoryRva = [BitConverter]::ToUInt32($dumpBytes, 12)
+$streamDirectoryEnd = [uint64]$streamDirectoryRva + ([uint64]$streamCount * 12)
+if ($streamCount -eq 0 -or $streamDirectoryRva -lt 32 -or $streamDirectoryEnd -gt $dumpBytes.LongLength) {
+    throw 'Crash harness output has an invalid or empty minidump stream directory.'
+}
 
-    $reports = @(Get-ChildItem -LiteralPath $crashTestDirectory -Filter 'RedXe-*.txt' -File)
-    if ($reports.Count -ne 1) {
-        throw "Crash harness created $($reports.Count) call-stack reports; expected exactly one."
-    }
-    $expectedReportPath = [IO.Path]::ChangeExtension($dumps[0].FullName, '.txt')
-    if (-not [string]::Equals($reports[0].FullName, $expectedReportPath, [StringComparison]::OrdinalIgnoreCase)) {
-        throw "Call-stack report is not beside the minidump with the same basename: $($reports[0].FullName)"
-    }
-    $reportBytes = [IO.File]::ReadAllBytes($reports[0].FullName)
-    if ($reportBytes.Length -lt 2 -or $reportBytes[0] -ne 0xFF -or $reportBytes[1] -ne 0xFE) {
-        throw 'Call-stack report is not UTF-16 with a byte-order mark.'
-    }
-    $reportText = [IO.File]::ReadAllText($reports[0].FullName)
-    $exceptionPattern = '(?m)^ExceptionCode=0x{0:X8}\r?$' -f $ExpectedExceptionCode
-    if ($reportText -notmatch $exceptionPattern -or
-        $reportText -notmatch "(?m)^ProcessId=$crashProcessId\r?$" -or
-        $reportText -notmatch '(?m)^ThreadId=[1-9][0-9]*\r?$' -or
-        $reportText -notmatch '(?m)^Callstack:\r?$' -or
-        $reportText -notmatch '(?m)^00 0x[0-9A-F]{16} ' -or
-        $reportText -notmatch '(?m)^FrameCount=([1-9]|[1-5][0-9]|6[0-4])\r?$') {
-        throw 'Call-stack report is missing required crash metadata or bounded address frames.'
-    }
+$reports = @(Get-ChildItem -LiteralPath $crashTestDirectory -Filter 'RedXe-*.txt' -File)
+if ($reports.Count -ne 1) {
+    throw "Crash harness created $($reports.Count) call-stack reports; expected exactly one."
+}
+$expectedReportPath = [IO.Path]::ChangeExtension($dumps[0].FullName, '.txt')
+if (-not [string]::Equals($reports[0].FullName, $expectedReportPath, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Call-stack report is not beside the minidump with the same basename: $($reports[0].FullName)"
+}
+$reportBytes = [IO.File]::ReadAllBytes($reports[0].FullName)
+if ($reportBytes.Length -lt 2 -or $reportBytes[0] -ne 0xFF -or $reportBytes[1] -ne 0xFE) {
+    throw 'Call-stack report is not UTF-16 with a byte-order mark.'
+}
+$reportText = [IO.File]::ReadAllText($reports[0].FullName)
+$exceptionPattern = '(?m)^ExceptionCode=0x{0:X8}\r?$' -f $ExpectedExceptionCode
+if ($reportText -notmatch $exceptionPattern -or
+    $reportText -notmatch "(?m)^ProcessId=$crashProcessId\r?$" -or
+    $reportText -notmatch '(?m)^ThreadId=[1-9][0-9]*\r?$' -or
+    $reportText -notmatch '(?m)^Callstack:\r?$' -or
+    $reportText -notmatch '(?m)^00 0x[0-9A-F]{16} ' -or
+    $reportText -notmatch '(?m)^FrameCount=([1-9]|[1-5][0-9]|6[0-4])\r?$') {
+    throw 'Call-stack report is missing required crash metadata or bounded address frames.'
+}
 
-    $markerPath = Join-Path $crashTestDirectory 'last_crash.txt'
-    if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) {
-        throw 'Crash harness did not create last_crash.txt.'
-    }
-    $markedDumpPath = [IO.File]::ReadAllText($markerPath).Trim()
-    if (-not [string]::Equals([IO.Path]::GetFullPath($markedDumpPath), $dumps[0].FullName, [StringComparison]::OrdinalIgnoreCase)) {
-        throw "Crash marker does not identify the generated minidump: $markedDumpPath"
-    }
-    }
-    finally {
-        $resolvedCleanupTarget = [IO.Path]::GetFullPath($crashTestDirectory)
-        if (-not $resolvedCleanupTarget.StartsWith($expectedPrefix, [StringComparison]::OrdinalIgnoreCase)) {
-            throw "Refusing to remove a crash-test directory outside the build root: $resolvedCleanupTarget"
-        }
-        if (Test-Path -LiteralPath $resolvedCleanupTarget) {
-            # Keep the validated dump, report and marker locally outside runner artifact uploads.
-        }
-    }
+$markerPath = Join-Path $crashTestDirectory 'last_crash.txt'
+if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) {
+    throw 'Crash harness did not create last_crash.txt.'
+}
+$markedDumpPath = [IO.File]::ReadAllText($markerPath).Trim()
+if (-not [string]::Equals([IO.Path]::GetFullPath($markedDumpPath), $dumps[0].FullName, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Crash marker does not identify the generated minidump: $markedDumpPath"
+}
 }
 
 $invalidOverrideLog = Join-Path $evidence.Path "RedXe.crash-test-invalid-directory.log"

@@ -885,7 +885,7 @@ foreach ($entryPoint in $entryPoints) {
 }
 $mainSource = [IO.File]::ReadAllText((Join-Path $repoRoot 'RedXe\Main.cpp'))
 $routedRun = [regex]::Match($mainSource,
-    'const bool unattended\s*=\s*RedXeIsUnattendedRun\(selfTest, screenshotSwitch\)\s*\|\|\s*crashModes\s*!=\s*0;\s*if \(unattended\)\s*\{\s*RedXeFailureReports::RouteAwayFromDialogs\(\);\s*\}')
+    'const bool unattended\s*=\s*RedXeIsUnattendedRun\(selfTest, screenshotSwitch\)\s*\|\|\s*crashModes\s*!=\s*0\s*\|\|\s*!\s*crashTestDirectory\.empty\(\);\s*if \(unattended\)\s*\{\s*RedXeFailureReports::RouteAwayFromDialogs\(\);\s*\}')
 $firstArgumentCheck = $mainSource.IndexOf('if (RedXeHasSwitch(arguments.get(), argumentCount, RedXeSwitch::Help))')
 $applicationCreated = $mainSource.IndexOf('Application(instance, forceWarp)')
 if (-not $routedRun.Success -or $firstArgumentCheck -lt $routedRun.Index -or $applicationCreated -lt $routedRun.Index) {

@@ -1,0 +1,1 @@
+- Validate complete settings strings and command-line values, send launcher errors to stderr, and match long executable paths while skipping cloaked windows.

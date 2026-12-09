@@ -6,6 +6,11 @@
 #include <cstddef>
 #include <cstring>
 #include <cwchar>
+#include <limits>
+#include <memory>
+#include <new>
+#include <span>
+#include <utility>
 
 // clang-format off
 #include <initguid.h>
@@ -20,13 +25,13 @@
 
 namespace
 {
-constexpr DWORD kDeviceIoctlTimeoutMs  = 100;
-constexpr DWORD kCancelDrainMs         = 1000;
-constexpr size_t kInterfaceDetailBytes = 1024;
-constexpr double kAbsoluteZeroC        = -273.15;
-constexpr double kMinimumPlausibleC    = -40.0;
-constexpr double kMaximumPlausibleC    = 150.0;
-constexpr double kMaximumPlausibleW    = 5000.0;
+constexpr size_t kInterfaceDetailBytes    = 1024;
+constexpr double kAbsoluteZeroC           = -273.15;
+constexpr double kMinimumPlausibleC       = -40.0;
+constexpr double kMaximumPlausibleC       = 150.0;
+constexpr double kMaximumPlausibleW       = 5000.0;
+constexpr ULONGLONG kEmiRetryMilliseconds = 30'000;
+constexpr ULONGLONG kPdhRetryMilliseconds = 30'000;
 
 void CopyWide(wchar_t* destination, size_t destinationCount, const wchar_t* source) noexcept;
 void CopyWideBounded(wchar_t* destination, size_t destinationCount, const wchar_t* source, size_t sourceMaxCharacters) noexcept;
@@ -54,65 +59,118 @@ void CopyWideBounded(wchar_t* destination, size_t destinationCount, const wchar_
     return false;
 }
 
-[[nodiscard]] bool DeviceIoctlStateBuffer(
-    RedXePowerState& state, HANDLE device, DWORD controlCode, void* input, DWORD inputBytes, void* output, DWORD outputBytes, DWORD* returned) noexcept
+[[nodiscard]] bool EndsWithWideIgnoreCase(const wchar_t* text, const wchar_t* suffix) noexcept
 {
-    if (returned)
-    {
-        *returned = 0;
-    }
-    if (! state.ioctlEvent || ! device || device == INVALID_HANDLE_VALUE)
-    {
+    const size_t textLength   = wcslen(text);
+    const size_t suffixLength = wcslen(suffix);
+    return textLength >= suffixLength &&
+           CompareStringOrdinal(text + textLength - suffixLength, static_cast<int>(suffixLength), suffix, static_cast<int>(suffixLength), TRUE) == CSTR_EQUAL;
+}
+
+[[nodiscard]] bool ReadEmiV2Channel(std::span<const std::byte>& bytes, EMI_MEASUREMENT_UNIT& unit, wchar_t (&name)[kRedXePowerNameCharacters]) noexcept
+{
+    constexpr size_t nameOffset     = offsetof(EMI_CHANNEL_V2, ChannelName);
+    constexpr size_t nameSizeOffset = offsetof(EMI_CHANNEL_V2, ChannelNameSize);
+    if (bytes.size() < nameOffset)
         return false;
-    }
-    if (ResetEvent(state.ioctlEvent.get()) == FALSE)
-    {
+    USHORT nameSize = 0;
+    std::memcpy(&unit, bytes.data(), sizeof(unit));
+    std::memcpy(&nameSize, bytes.data() + nameSizeOffset, sizeof(nameSize));
+    if (nameSize > bytes.size() - nameOffset || nameSize % sizeof(wchar_t) != 0)
         return false;
-    }
-    state.emiOverlapped        = OVERLAPPED{};
-    state.emiOverlapped.hEvent = state.ioctlEvent.get();
-    const BOOL issued          = DeviceIoControl(device, controlCode, input, inputBytes, output, outputBytes, nullptr, &state.emiOverlapped);
-    if (issued != FALSE)
+    const size_t nameBytes = std::min<size_t>(nameSize, sizeof(name) - sizeof(wchar_t));
+    std::memcpy(name, bytes.data() + nameOffset, nameBytes);
+    name[nameBytes / sizeof(wchar_t)] = L'\0';
+    bytes                             = bytes.subspan(nameOffset + nameSize);
+    return true;
+}
+
+template <typename Visitor> [[nodiscard]] bool ReadEmiV2Channels(std::span<const std::byte> bytes, uint16_t channels, Visitor visit) noexcept
+{
+    if (channels == 0 || channels > kRedXeMaximumEmiChannels)
+        return false;
+    for (uint16_t channel = 0; channel < channels; ++channel)
     {
-        DWORD bytes = 0;
-        if (GetOverlappedResult(device, &state.emiOverlapped, &bytes, FALSE) == FALSE)
-        {
+        wchar_t name[kRedXePowerNameCharacters]{};
+        EMI_MEASUREMENT_UNIT unit{};
+        if (! ReadEmiV2Channel(bytes, unit, name))
             return false;
-        }
-        if (returned)
-        {
-            *returned = bytes;
-        }
-        return true;
-    }
-    if (GetLastError() != ERROR_IO_PENDING)
-    {
-        return false;
-    }
-    const DWORD wait = WaitForSingleObject(state.ioctlEvent.get(), kDeviceIoctlTimeoutMs);
-    if (wait == WAIT_TIMEOUT)
-    {
-        (void)CancelIoEx(device, &state.emiOverlapped);
-        (void)WaitForSingleObject(state.ioctlEvent.get(), kCancelDrainMs);
-        return false;
-    }
-    if (wait != WAIT_OBJECT_0)
-    {
-        return false;
-    }
-    DWORD bytes = 0;
-    if (GetOverlappedResult(device, &state.emiOverlapped, &bytes, FALSE) == FALSE)
-    {
-        return false;
-    }
-    if (returned)
-    {
-        *returned = bytes;
+        visit(channel, unit, name);
     }
     return true;
 }
 
-void ResetEmiDevices(RedXePowerState& state) noexcept
+[[nodiscard]] bool ReadEmiV1Metadata(std::span<const std::byte> bytes,
+                                     wchar_t (&sensorName)[kRedXePowerNameCharacters],
+                                     wchar_t (&meteredName)[kRedXePowerNameCharacters]) noexcept
+{
+    constexpr size_t nameOffset = offsetof(EMI_METADATA_V1, MeteredHardwareName);
+    if (bytes.size() < nameOffset)
+        return false;
+    EMI_METADATA_V1 metadata{};
+    std::memcpy(&metadata, bytes.data(), nameOffset);
+    if (metadata.MeasurementUnit != EmiMeasurementUnitPicowattHours || metadata.MeteredHardwareNameSize > bytes.size() - nameOffset ||
+        metadata.MeteredHardwareNameSize % sizeof(wchar_t) != 0)
+        return false;
+    CopyWideBounded(sensorName, std::size(sensorName), metadata.HardwareModel, EMI_NAME_MAX);
+    const size_t nameBytes = std::min<size_t>(metadata.MeteredHardwareNameSize, sizeof(meteredName) - sizeof(wchar_t));
+    std::memcpy(meteredName, bytes.data() + nameOffset, nameBytes);
+    meteredName[nameBytes / sizeof(wchar_t)] = L'\0';
+    return true;
+}
+
+class EmiDeviceSelection final
+{
+public:
+    explicit EmiDeviceSelection(RedXePowerState& state) noexcept : _state(state)
+    {
+    }
+    EmiDeviceSelection(const EmiDeviceSelection&)            = delete;
+    EmiDeviceSelection& operator=(const EmiDeviceSelection&) = delete;
+
+    void Consider(RedXeEmiDevice&& candidate, const wchar_t* name, bool hasPackage, bool hasCore, int32_t totalChannel, bool unnamedSingleChannel) noexcept
+    {
+        if (hasPackage && _state.emiDeviceCount < _state.emiDevices.size())
+        {
+            _state.emiDevices[_state.emiDeviceCount++] = std::move(candidate);
+            if (_state.emiSensorName[0] == L'\0')
+                CopyWide(_state.emiSensorName, std::size(_state.emiSensorName), name);
+            return;
+        }
+        if (! hasPackage && ! _fallback.handle && (totalChannel >= 0 || unnamedSingleChannel))
+        {
+            const size_t chosen                = totalChannel >= 0 ? static_cast<size_t>(totalChannel) : 0U;
+            candidate.channelIsPackage[chosen] = true;
+            _fallback                          = std::move(candidate);
+            _fallbackHasCore                   = hasCore;
+            CopyWide(_fallbackName, std::size(_fallbackName), name);
+            return;
+        }
+        _skippedCore |= hasCore;
+    }
+
+    void Finish() noexcept
+    {
+        if (_state.emiDeviceCount == 0 && _fallback.handle)
+        {
+            _state.emiDevices[0]  = std::move(_fallback);
+            _state.emiDeviceCount = 1;
+            CopyWide(_state.emiSensorName, std::size(_state.emiSensorName), _fallbackName);
+        }
+        else
+            _skippedCore |= _fallbackHasCore;
+        _state.emiPartialCoreSkipped = _skippedCore;
+    }
+
+private:
+    RedXePowerState& _state;
+    RedXeEmiDevice _fallback;
+    wchar_t _fallbackName[kRedXePowerNameCharacters]{};
+    bool _fallbackHasCore = false;
+    bool _skippedCore     = false;
+};
+
+void ResetEmiDevices(RedXePowerState& state, ULONGLONG now) noexcept
 {
     for (auto& device : state.emiDevices)
     {
@@ -127,15 +185,17 @@ void ResetEmiDevices(RedXePowerState& state) noexcept
     state.emiHasPrev            = false;
     state.emiPartialCoreSkipped = false;
     state.emiSensorName[0]      = L'\0';
+    ++state.emiGeneration;
+    state.emiRetryAfter = now + kEmiRetryMilliseconds;
 }
 
-[[nodiscard]] bool EnsureEmiReady(RedXePowerState& state) noexcept
+[[nodiscard]] bool EnsureEmiReady(RedXePowerState& state, ULONGLONG now) noexcept
 {
     if (state.emiDeviceCount > 0)
     {
         return true;
     }
-    if (state.emiUnavailable)
+    if (state.emiUnavailable || now < state.emiRetryAfter)
     {
         return false;
     }
@@ -147,9 +207,7 @@ void ResetEmiDevices(RedXePowerState& state) noexcept
     }
     auto destroy = wil::scope_exit([&] { (void)SetupDiDestroyDeviceInfoList(set); });
 
-    bool sawSkippedCoreDevice = false;
-    RedXeEmiDevice fallbackDevice{};
-    wchar_t fallbackName[kRedXePowerNameCharacters]{};
+    EmiDeviceSelection selection(state);
 
     for (DWORD index = 0; index < 256; ++index)
     {
@@ -171,7 +229,7 @@ void ResetEmiDevices(RedXePowerState& state) noexcept
         }
         EMI_VERSION version{};
         DWORD returned = 0;
-        if (! DeviceIoctlStateBuffer(state, handle.get(), IOCTL_EMI_GET_VERSION, nullptr, 0, state.emiIoBuffer.data(), sizeof(EMI_VERSION), &returned) ||
+        if (! state.deviceIo.Query(handle, IOCTL_EMI_GET_VERSION, nullptr, 0, state.emiIoBuffer.data(), sizeof(EMI_VERSION), &returned) ||
             returned < sizeof(EMI_VERSION))
         {
             continue;
@@ -182,8 +240,7 @@ void ResetEmiDevices(RedXePowerState& state) noexcept
             continue;
         }
         EMI_METADATA_SIZE metaSize{};
-        if (! DeviceIoctlStateBuffer(
-                state, handle.get(), IOCTL_EMI_GET_METADATA_SIZE, nullptr, 0, state.emiIoBuffer.data(), sizeof(EMI_METADATA_SIZE), &returned) ||
+        if (! state.deviceIo.Query(handle, IOCTL_EMI_GET_METADATA_SIZE, nullptr, 0, state.emiIoBuffer.data(), sizeof(EMI_METADATA_SIZE), &returned) ||
             returned < sizeof(EMI_METADATA_SIZE))
         {
             continue;
@@ -193,7 +250,7 @@ void ResetEmiDevices(RedXePowerState& state) noexcept
         {
             continue;
         }
-        if (! DeviceIoctlStateBuffer(state, handle.get(), IOCTL_EMI_GET_METADATA, nullptr, 0, state.emiIoBuffer.data(), metaSize.MetadataSize, &returned) ||
+        if (! state.deviceIo.Query(handle, IOCTL_EMI_GET_METADATA, nullptr, 0, state.emiIoBuffer.data(), metaSize.MetadataSize, &returned) ||
             returned < metaSize.MetadataSize)
         {
             continue;
@@ -208,26 +265,10 @@ void ResetEmiDevices(RedXePowerState& state) noexcept
 
         if (version.EmiVersion == EMI_VERSION_V1)
         {
-            if (returned < FIELD_OFFSET(EMI_METADATA_V1, MeteredHardwareName))
-            {
-                continue;
-            }
-            const auto* metaV1 = reinterpret_cast<const EMI_METADATA_V1*>(state.emiIoBuffer.data());
-            if (metaV1->MeasurementUnit != EmiMeasurementUnitPicowattHours)
-            {
-                continue;
-            }
-            candidate.channelCount = 1;
-            CopyWideBounded(sensorName, std::size(sensorName), metaV1->HardwareModel, EMI_NAME_MAX);
             wchar_t meteredName[kRedXePowerNameCharacters]{};
-            const size_t availableBytes = returned - FIELD_OFFSET(EMI_METADATA_V1, MeteredHardwareName);
-            const size_t boundedBytes   = std::min<size_t>(metaV1->MeteredHardwareNameSize, availableBytes);
-            const size_t wcharCount     = std::min<size_t>(boundedBytes / sizeof(wchar_t), std::size(meteredName) - 1);
-            if (wcharCount > 0)
-            {
-                std::wmemcpy(meteredName, metaV1->MeteredHardwareName, wcharCount);
-                meteredName[wcharCount] = L'\0';
-            }
+            if (! ReadEmiV1Metadata({state.emiIoBuffer.data(), returned}, sensorName, meteredName))
+                continue;
+            candidate.channelCount              = 1;
             const RedXeCpuPowerChannelRole role = RedXeClassifyCpuPowerChannel(meteredName);
             if (role == RedXeCpuPowerChannelRole::Package)
             {
@@ -255,44 +296,24 @@ void ResetEmiDevices(RedXePowerState& state) noexcept
                 continue;
             }
             const auto* metaV2      = reinterpret_cast<const EMI_METADATA_V2*>(state.emiIoBuffer.data());
-            const uint16_t channels = static_cast<uint16_t>(std::min<size_t>(metaV2->ChannelCount, kRedXeMaximumEmiChannels));
-            if (channels == 0)
+            const uint16_t channels = metaV2->ChannelCount;
+            if (channels == 0 || channels > kRedXeMaximumEmiChannels ||
+                static_cast<size_t>(channels) * sizeof(EMI_CHANNEL_MEASUREMENT_DATA) > state.emiIoBuffer.size())
             {
                 continue;
             }
             CopyWideBounded(sensorName, std::size(sensorName), metaV2->HardwareModel, EMI_NAME_MAX);
-            const std::byte* cursor = state.emiIoBuffer.data() + FIELD_OFFSET(EMI_METADATA_V2, Channels);
-            const std::byte* end    = state.emiIoBuffer.data() + returned;
+            auto records = std::span<const std::byte>{state.emiIoBuffer.data(), returned}.subspan(offsetof(EMI_METADATA_V2, Channels));
             wchar_t firstChannelName[kRedXePowerNameCharacters]{};
-            for (uint16_t channel = 0; channel < channels; ++channel)
+            const bool valid = ReadEmiV2Channels(records,
+                                                 channels,
+                                                 [&](uint16_t channel, EMI_MEASUREMENT_UNIT unit, const wchar_t* channelName) noexcept
             {
-                if (cursor + FIELD_OFFSET(EMI_CHANNEL_V2, ChannelName) > end)
-                {
-                    break;
-                }
-                const auto* ch       = reinterpret_cast<const EMI_CHANNEL_V2*>(cursor);
-                const LONG rawLength = EMI_CHANNEL_V2_LENGTH(ch->ChannelNameSize);
-                if (rawLength <= 0)
-                {
-                    break;
-                }
-                const size_t stepSize = static_cast<size_t>(rawLength);
-                if (cursor + stepSize > end)
-                {
-                    break;
-                }
-                wchar_t channelName[kRedXePowerNameCharacters]{};
-                const size_t wcharCount = std::min<size_t>(ch->ChannelNameSize / sizeof(wchar_t), std::size(channelName) - 1);
-                if (wcharCount > 0)
-                {
-                    std::wmemcpy(channelName, ch->ChannelName, wcharCount);
-                    channelName[wcharCount] = L'\0';
-                }
                 if (channel == 0)
                 {
                     CopyWide(firstChannelName, std::size(firstChannelName), channelName);
                 }
-                if (ch->MeasurementUnit == EmiMeasurementUnitPicowattHours)
+                if (unit == EmiMeasurementUnitPicowattHours)
                 {
                     const RedXeCpuPowerChannelRole role = RedXeClassifyCpuPowerChannel(channelName);
                     if (role == RedXeCpuPowerChannelRole::Package)
@@ -310,68 +331,34 @@ void ResetEmiDevices(RedXePowerState& state) noexcept
                         totalChannel = static_cast<int32_t>(channel);
                     }
                 }
-                ++candidate.channelCount;
-                cursor += stepSize;
-            }
+            });
+            if (! valid)
+                continue;
+            candidate.channelCount = channels;
             if (! hasPackage && ! hasCore && totalChannel < 0 && candidate.channelCount == 1 && firstChannelName[0] == L'\0')
             {
                 unnamedSingleChannel = true;
             }
         }
 
-        if (candidate.channelCount == 0)
-        {
-            continue;
-        }
-        if (hasPackage)
-        {
-            if (state.emiDeviceCount < kRedXeMaximumEmiDevices)
-            {
-                candidate.handle                       = std::move(handle);
-                state.emiDevices[state.emiDeviceCount] = std::move(candidate);
-                ++state.emiDeviceCount;
-                if (state.emiSensorName[0] == L'\0')
-                {
-                    CopyWide(state.emiSensorName, std::size(state.emiSensorName), sensorName);
-                }
-            }
-        }
-        else
-        {
-            if (hasCore)
-            {
-                sawSkippedCoreDevice = true;
-            }
-            if (! fallbackDevice.handle && (totalChannel >= 0 || unnamedSingleChannel))
-            {
-                const uint16_t chosen              = totalChannel >= 0 ? static_cast<uint16_t>(totalChannel) : 0U;
-                candidate.channelIsPackage[chosen] = true;
-                candidate.handle                   = std::move(handle);
-                fallbackDevice                     = std::move(candidate);
-                CopyWide(fallbackName, std::size(fallbackName), sensorName);
-            }
-        }
+        candidate.handle = std::move(handle);
+        selection.Consider(std::move(candidate), sensorName, hasPackage, hasCore, totalChannel, unnamedSingleChannel);
     }
 
-    if (state.emiDeviceCount == 0 && fallbackDevice.handle)
-    {
-        state.emiDevices[0]  = std::move(fallbackDevice);
-        state.emiDeviceCount = 1;
-        CopyWide(state.emiSensorName, std::size(state.emiSensorName), fallbackName);
-    }
+    selection.Finish();
     if (state.emiDeviceCount == 0)
     {
         state.emiUnavailable = true;
         return false;
     }
-    state.emiPartialCoreSkipped = sawSkippedCoreDevice;
-    state.emiHasPrev            = false;
+    state.emiHasPrev = false;
+    ++state.emiGeneration;
     return true;
 }
 
-[[nodiscard]] bool SampleCpuPowerEmi(RedXePowerState& state) noexcept
+[[nodiscard]] bool SampleCpuPowerEmi(RedXePowerState& state, ULONGLONG now) noexcept
 {
-    if (! EnsureEmiReady(state))
+    if (! EnsureEmiReady(state, now))
     {
         return false;
     }
@@ -389,14 +376,13 @@ void ResetEmiDevices(RedXePowerState& state) noexcept
         const DWORD needed  = static_cast<DWORD>(static_cast<size_t>(dev.channelCount) * sizeof(EMI_CHANNEL_MEASUREMENT_DATA));
         if (needed == 0 || needed > state.emiIoBuffer.size())
         {
-            ResetEmiDevices(state);
+            ResetEmiDevices(state, now);
             return false;
         }
         DWORD returned = 0;
-        if (! DeviceIoctlStateBuffer(state, dev.handle.get(), IOCTL_EMI_GET_MEASUREMENT, nullptr, 0, state.emiIoBuffer.data(), needed, &returned) ||
-            returned < needed)
+        if (! state.deviceIo.Query(dev.handle, IOCTL_EMI_GET_MEASUREMENT, nullptr, 0, state.emiIoBuffer.data(), needed, &returned) || returned < needed)
         {
-            ResetEmiDevices(state);
+            ResetEmiDevices(state, now);
             return false;
         }
         const auto* data = reinterpret_cast<const EMI_CHANNEL_MEASUREMENT_DATA*>(state.emiIoBuffer.data());
@@ -444,48 +430,36 @@ void ResetEmiDevices(RedXePowerState& state) noexcept
     return true;
 }
 
-[[nodiscard]] bool SampleCpuPowerPdh(RedXePowerState& state) noexcept
+template <typename Collect, typename Read> [[nodiscard]] bool CollectCpuPowerPdh(RedXePowerState& state, ULONGLONG now, Collect collect, Read read) noexcept
 {
-    if (state.cpuPowerPdhUnavailable)
+    ++state.cpuPowerPdhCollections;
+    if (collect() != ERROR_SUCCESS)
     {
+        state.cpuPowerPdhHasPriorCollect = false;
+        state.cpuPowerPdhRetryAfter      = now + kPdhRetryMilliseconds;
         return false;
     }
-    if (! state.cpuPowerPdhReady)
-    {
-        PDH_HQUERY query     = nullptr;
-        PDH_HCOUNTER counter = nullptr;
-        if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS || ! query)
-        {
-            state.cpuPowerPdhUnavailable = true;
-            return false;
-        }
-        if (PdhAddEnglishCounterW(query, L"\\Energy Meter(*)\\Power", 0, &counter) != ERROR_SUCCESS || ! counter)
-        {
-            (void)PdhCloseQuery(query);
-            state.cpuPowerPdhUnavailable = true;
-            return false;
-        }
-        state.cpuPowerPdhQuery   = static_cast<HANDLE>(query);
-        state.cpuPowerPdhCounter = static_cast<HANDLE>(counter);
-        state.cpuPowerPdhReady   = true;
-        // Prime first sample; Energy Meter Power is cooked immediately or on second collect.
-        (void)PdhCollectQueryData(query);
-    }
-    const auto query   = static_cast<PDH_HQUERY>(state.cpuPowerPdhQuery);
-    const auto counter = static_cast<PDH_HCOUNTER>(state.cpuPowerPdhCounter);
-    if (PdhCollectQueryData(query) != ERROR_SUCCESS)
-    {
+    if (! std::exchange(state.cpuPowerPdhHasPriorCollect, true))
         return false;
-    }
     DWORD bufferBytes       = static_cast<DWORD>(state.cpuPowerPdhBuffer.size());
     DWORD itemCount         = 0;
-    const PDH_STATUS status = PdhGetFormattedCounterArrayW(
-        counter, PDH_FMT_DOUBLE, &bufferBytes, &itemCount, reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(state.cpuPowerPdhBuffer.data()));
-    if (status != ERROR_SUCCESS || itemCount == 0)
+    auto* items             = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(state.cpuPowerPdhBuffer.data());
+    const PDH_STATUS status = read(&bufferBytes, &itemCount, items);
+    if (status == PDH_MORE_DATA)
     {
+        // A fixed-size collector cannot accept this counter set. Avoid retrying the same oversized response each sample.
+        state.cpuPowerPdhUnavailable     = true;
+        state.cpuPowerPdhHasPriorCollect = false;
+        state.cpuPowerPdhCounter         = nullptr;
+        state.cpuPowerPdhQuery.reset();
         return false;
     }
-    const auto* items = reinterpret_cast<const PDH_FMT_COUNTERVALUE_ITEM_W*>(state.cpuPowerPdhBuffer.data());
+    if (status != ERROR_SUCCESS || itemCount == 0 || itemCount > state.cpuPowerPdhBuffer.size() / sizeof(PDH_FMT_COUNTERVALUE_ITEM_W))
+    {
+        state.cpuPowerPdhHasPriorCollect = false;
+        state.cpuPowerPdhRetryAfter      = now + kPdhRetryMilliseconds;
+        return false;
+    }
     double pkgWatts   = 0.0;
     bool hasPkg       = false;
     double coreWatts  = 0.0;
@@ -500,7 +474,7 @@ void ResetEmiDevices(RedXePowerState& state) noexcept
         }
         const double mw    = items[index].FmtValue.doubleValue;
         const double watts = mw / 1000.0;
-        if (watts < 0.0 || watts > kMaximumPlausibleW)
+        if (! std::isfinite(watts) || watts < 0.0 || watts > kMaximumPlausibleW)
         {
             continue;
         }
@@ -538,6 +512,35 @@ void ResetEmiDevices(RedXePowerState& state) noexcept
     state.cpuPower.coreWatts       = hasCore ? coreWatts : 0.0;
     state.cpuPower.hasCoreWatts    = hasCore;
     return hasPkg || hasCore;
+}
+[[nodiscard]] bool SampleCpuPowerPdh(RedXePowerState& state, ULONGLONG now) noexcept
+{
+    if (state.cpuPowerPdhUnavailable || now < state.cpuPowerPdhRetryAfter)
+    {
+        return false;
+    }
+    if (! state.cpuPowerPdhQuery)
+    {
+        RedXePdhQuery query;
+        PDH_HCOUNTER counter = nullptr;
+        if (PdhOpenQueryW(nullptr, 0, query.put()) != ERROR_SUCCESS || ! query)
+        {
+            state.cpuPowerPdhUnavailable = true;
+            return false;
+        }
+        if (PdhAddEnglishCounterW(query.get(), L"\\Energy Meter(*)\\Power", 0, &counter) != ERROR_SUCCESS || ! counter)
+        {
+            state.cpuPowerPdhUnavailable = true;
+            return false;
+        }
+        state.cpuPowerPdhQuery   = std::move(query);
+        state.cpuPowerPdhCounter = counter;
+    }
+    return CollectCpuPowerPdh(state, now, [&]() noexcept {
+        return PdhCollectQueryData(state.cpuPowerPdhQuery.get());
+    }, [&](DWORD* bytes, DWORD* count, PDH_FMT_COUNTERVALUE_ITEM_W* items) noexcept {
+        return PdhGetFormattedCounterArrayW(state.cpuPowerPdhCounter, PDH_FMT_DOUBLE, bytes, count, items);
+    });
 }
 
 void CopyWide(wchar_t* destination, size_t destinationCount, const wchar_t* source) noexcept
@@ -598,64 +601,6 @@ void CopyWideBounded(wchar_t* destination, size_t destinationCount, const wchar_
     return *left == *right;
 }
 
-[[nodiscard]] bool DeviceIoctl(
-    RedXePowerState& state, HANDLE device, DWORD controlCode, void* input, DWORD inputBytes, void* output, DWORD outputBytes, DWORD* returned) noexcept
-{
-    if (returned)
-    {
-        *returned = 0;
-    }
-    if (! state.ioctlEvent || ! device || device == INVALID_HANDLE_VALUE)
-    {
-        return false;
-    }
-    if (ResetEvent(state.ioctlEvent.get()) == FALSE)
-    {
-        return false;
-    }
-    OVERLAPPED overlapped{};
-    overlapped.hEvent = state.ioctlEvent.get();
-    const BOOL issued = DeviceIoControl(device, controlCode, input, inputBytes, output, outputBytes, nullptr, &overlapped);
-    if (issued != FALSE)
-    {
-        DWORD bytes = 0;
-        if (GetOverlappedResult(device, &overlapped, &bytes, FALSE) == FALSE)
-        {
-            return false;
-        }
-        if (returned)
-        {
-            *returned = bytes;
-        }
-        return true;
-    }
-    if (GetLastError() != ERROR_IO_PENDING)
-    {
-        return false;
-    }
-    const DWORD wait = WaitForSingleObject(state.ioctlEvent.get(), kDeviceIoctlTimeoutMs);
-    if (wait == WAIT_TIMEOUT)
-    {
-        (void)CancelIoEx(device, &overlapped);
-        (void)WaitForSingleObject(state.ioctlEvent.get(), kCancelDrainMs);
-        return false;
-    }
-    if (wait != WAIT_OBJECT_0)
-    {
-        return false;
-    }
-    DWORD bytes = 0;
-    if (GetOverlappedResult(device, &overlapped, &bytes, FALSE) == FALSE)
-    {
-        return false;
-    }
-    if (returned)
-    {
-        *returned = bytes;
-    }
-    return true;
-}
-
 [[nodiscard]] bool TenthsKelvinToCelsius(ULONG tenthsKelvin, double& celsius) noexcept
 {
     if (tenthsKelvin == 0)
@@ -705,7 +650,7 @@ void CopyWideBounded(wchar_t* destination, size_t destinationCount, const wchar_
     {
         return false;
     }
-    std::array<std::byte, kInterfaceDetailBytes> detailBytes{};
+    alignas(SP_DEVICE_INTERFACE_DETAIL_DATA_W) std::array<std::byte, kInterfaceDetailBytes> detailBytes{};
     auto* detail   = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(detailBytes.data());
     detail->cbSize = static_cast<DWORD>(sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W));
     if (SetupDiGetDeviceInterfaceDetailW(set, &data, detail, needed, nullptr, nullptr) == FALSE)
@@ -755,14 +700,8 @@ bool RefreshBatteryTag(RedXePowerState& state, RedXeBatteryCache& cache) noexcep
     ULONG timeout  = 0;
     ULONG tag      = 0;
     DWORD returned = 0;
-    if (! DeviceIoctl(state,
-                      cache.handle.get(),
-                      IOCTL_BATTERY_QUERY_TAG,
-                      &timeout,
-                      static_cast<DWORD>(sizeof(timeout)),
-                      &tag,
-                      static_cast<DWORD>(sizeof(tag)),
-                      &returned) ||
+    if (! state.deviceIo.Query(
+            cache.handle, IOCTL_BATTERY_QUERY_TAG, &timeout, static_cast<DWORD>(sizeof(timeout)), &tag, static_cast<DWORD>(sizeof(tag)), &returned) ||
         returned < sizeof(tag) || tag == BATTERY_TAG_INVALID)
     {
         cache.tagValid = false;
@@ -781,7 +720,7 @@ bool QueryBatteryInformation(
     query.BatteryTag       = cache.tag;
     query.InformationLevel = level;
     query.AtRate           = 0;
-    return DeviceIoctl(state, cache.handle.get(), IOCTL_BATTERY_QUERY_INFORMATION, &query, static_cast<DWORD>(sizeof(query)), output, outputBytes, returned);
+    return state.deviceIo.Query(cache.handle, IOCTL_BATTERY_QUERY_INFORMATION, &query, static_cast<DWORD>(sizeof(query)), output, outputBytes, returned);
 }
 
 void FillBatteryRow(RedXePowerState& state, RedXeBatteryCache& cache, RedXeBatteryRow& row) noexcept
@@ -861,14 +800,8 @@ void FillBatteryRow(RedXePowerState& state, RedXeBatteryCache& cache, RedXeBatte
     wait.LowCapacity  = 0;
     wait.HighCapacity = BATTERY_UNKNOWN_CAPACITY;
     BATTERY_STATUS status{};
-    if (DeviceIoctl(state,
-                    cache.handle.get(),
-                    IOCTL_BATTERY_QUERY_STATUS,
-                    &wait,
-                    static_cast<DWORD>(sizeof(wait)),
-                    &status,
-                    static_cast<DWORD>(sizeof(status)),
-                    &returned) &&
+    if (state.deviceIo.Query(
+            cache.handle, IOCTL_BATTERY_QUERY_STATUS, &wait, static_cast<DWORD>(sizeof(wait)), &status, static_cast<DWORD>(sizeof(status)), &returned) &&
         returned >= sizeof(status))
     {
         row.powerState    = status.PowerState;
@@ -892,20 +825,128 @@ void FillBatteryRow(RedXePowerState& state, RedXeBatteryCache& cache, RedXeBatte
 }
 } // namespace
 
-RedXePowerState::RedXePowerState() noexcept
+RedXePowerState::RedXePowerState() noexcept  = default;
+RedXePowerState::~RedXePowerState() noexcept = default;
+
+#if defined(REDXE_SYSTEMDATA_TEST_API)
+extern "C" __declspec(dllexport) BOOL WINAPI RedXeSystemDataTestReadEmiV2(
+    const void* data, uint32_t bytes, uint32_t* consumedBytes, uint32_t* measurementUnit, wchar_t* name, uint32_t nameCapacity) noexcept
 {
-    ioctlEvent.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (! data || ! consumedBytes || ! measurementUnit || ! name || nameCapacity == 0)
+        return FALSE;
+    std::span<const std::byte> remaining{static_cast<const std::byte*>(data), bytes};
+    EMI_MEASUREMENT_UNIT unit{};
+    wchar_t decoded[kRedXePowerNameCharacters]{};
+    if (! ReadEmiV2Channel(remaining, unit, decoded))
+        return FALSE;
+    *consumedBytes   = bytes - static_cast<uint32_t>(remaining.size());
+    *measurementUnit = static_cast<uint32_t>(unit);
+    CopyWide(name, nameCapacity, decoded);
+    return TRUE;
 }
 
-RedXePowerState::~RedXePowerState() noexcept
+extern "C" __declspec(dllexport) BOOL WINAPI RedXeSystemDataTestEmiV2Channels(const void* data, uint32_t bytes, uint16_t channels) noexcept
 {
-    if (cpuPowerPdhQuery)
-    {
-        (void)PdhCloseQuery(static_cast<PDH_HQUERY>(cpuPowerPdhQuery));
-        cpuPowerPdhQuery   = nullptr;
-        cpuPowerPdhCounter = nullptr;
-    }
+    return data && ReadEmiV2Channels({static_cast<const std::byte*>(data), bytes}, channels, [](uint16_t, EMI_MEASUREMENT_UNIT, const wchar_t*) noexcept {});
 }
+
+extern "C" __declspec(dllexport) HRESULT WINAPI RedXeSystemDataTestEmiSelection() noexcept
+{
+    constexpr wchar_t metered[] = L"CPU Package";
+    constexpr size_t headerSize = offsetof(EMI_METADATA_V1, MeteredHardwareName);
+    EMI_METADATA_V1 header{};
+    header.MeasurementUnit         = EmiMeasurementUnitPicowattHours;
+    header.MeteredHardwareNameSize = static_cast<USHORT>(sizeof(metered));
+    header.HardwareModel[0]        = L'A';
+    std::array<std::byte, headerSize + sizeof(metered)> bytes{};
+    std::memcpy(bytes.data(), &header, headerSize);
+    std::memcpy(bytes.data() + headerSize, metered, sizeof(metered));
+    wchar_t sensorName[kRedXePowerNameCharacters]{};
+    wchar_t meteredName[kRedXePowerNameCharacters]{};
+    if (! ReadEmiV1Metadata(bytes, sensorName, meteredName) || wcscmp(sensorName, L"A") != 0 || wcscmp(meteredName, metered) != 0 ||
+        ReadEmiV1Metadata(std::span<const std::byte>{bytes}.first(bytes.size() - 1), sensorName, meteredName))
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+
+    const auto candidate = [](bool core) noexcept
+    {
+        RedXeEmiDevice result{};
+        result.handle.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        result.channelCount     = 2;
+        result.channelIsCore[1] = core;
+        return result;
+    };
+    const std::unique_ptr<RedXePowerState> state{new (std::nothrow) RedXePowerState};
+    if (! state)
+        return E_OUTOFMEMORY;
+    {
+        EmiDeviceSelection selection(*state);
+        auto fallback = candidate(true);
+        if (! fallback.handle)
+            return HRESULT_FROM_WIN32(GetLastError());
+        selection.Consider(std::move(fallback), L"fallback", false, true, 0, false);
+        selection.Finish();
+    }
+    if (state->emiDeviceCount != 1 || state->emiPartialCoreSkipped || ! state->emiDevices[0].channelIsPackage[0] || ! state->emiDevices[0].channelIsCore[1])
+        return E_UNEXPECTED;
+    // Force measurement failure before the OS call, then verify the next sample does not enter discovery.
+    state->emiDevices[0].handle.reset();
+    constexpr ULONGLONG now = 100;
+    if (SampleCpuPowerEmi(*state, now) || state->emiDeviceCount != 0 || state->emiHasPrev || state->emiRetryAfter != now + kEmiRetryMilliseconds ||
+        SampleCpuPowerEmi(*state, now + 1) || state->emiGeneration != 1)
+        return HRESULT_FROM_WIN32(ERROR_RETRY);
+
+    EmiDeviceSelection selection(*state);
+    for (size_t index = 0; index < kRedXeMaximumEmiDevices + 1; ++index)
+    {
+        const bool extraDevice = index == kRedXeMaximumEmiDevices;
+        auto package           = candidate(extraDevice);
+        if (! package.handle)
+            return HRESULT_FROM_WIN32(GetLastError());
+        package.channelIsPackage[0] = true;
+        selection.Consider(std::move(package), L"package", true, extraDevice, -1, false);
+    }
+    selection.Finish();
+    return state->emiDeviceCount == kRedXeMaximumEmiDevices && state->emiPartialCoreSkipped ? S_OK : E_UNEXPECTED;
+}
+
+extern "C" __declspec(dllexport) HRESULT WINAPI RedXeSystemDataTestPdhPower() noexcept
+{
+    const std::unique_ptr<RedXePowerState> state{new (std::nothrow) RedXePowerState};
+    if (! state)
+        return E_OUTOFMEMORY;
+    constexpr ULONGLONG now = 100;
+    uint32_t reads          = 0;
+    wchar_t package[]       = L"CPU Package";
+    wchar_t core[]          = L"RAPL_Package0_Core0_CORE";
+    const auto collect      = []() noexcept { return static_cast<PDH_STATUS>(ERROR_SUCCESS); };
+    const auto read         = [&](DWORD*, DWORD* count, PDH_FMT_COUNTERVALUE_ITEM_W* values) noexcept
+    {
+        ++reads;
+        *count                         = 2;
+        values[0].szName               = package;
+        values[0].FmtValue.CStatus     = PDH_CSTATUS_VALID_DATA;
+        values[0].FmtValue.doubleValue = std::numeric_limits<double>::quiet_NaN();
+        values[1].szName               = core;
+        values[1].FmtValue.CStatus     = PDH_CSTATUS_NEW_DATA;
+        values[1].FmtValue.doubleValue = 94'000.0;
+        return static_cast<PDH_STATUS>(ERROR_SUCCESS);
+    };
+    if (CollectCpuPowerPdh(*state, now, collect, read) || state->cpuPowerPdhCollections != 1 || reads != 0)
+        return E_UNEXPECTED;
+    if (! CollectCpuPowerPdh(*state, now + 1, collect, read) || state->cpuPowerPdhCollections != 2 || reads != 1 || state->cpuPower.hasPackageWatts ||
+        ! state->cpuPower.hasCoreWatts || state->cpuPower.coreWatts != 94.0)
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    const auto tooLarge = [](DWORD*, DWORD*, PDH_FMT_COUNTERVALUE_ITEM_W*) noexcept { return static_cast<PDH_STATUS>(PDH_MORE_DATA); };
+    if (CollectCpuPowerPdh(*state, now + 2, collect, tooLarge) || ! state->cpuPowerPdhUnavailable || state->cpuPowerPdhHasPriorCollect)
+        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    for (ULONGLONG tick = now + 3; tick < now + 8; ++tick)
+    {
+        if (SampleCpuPowerPdh(*state, tick) || state->cpuPowerPdhCollections != 3)
+            return HRESULT_FROM_WIN32(ERROR_RETRY);
+    }
+    return S_OK;
+}
+#endif
 
 RedXeCpuPowerChannelRole RedXeClassifyCpuPowerChannel(const wchar_t* channelName) noexcept
 {
@@ -913,13 +954,13 @@ RedXeCpuPowerChannelRole RedXeClassifyCpuPowerChannel(const wchar_t* channelName
     {
         return RedXeCpuPowerChannelRole::Other;
     }
-    if (ContainsWideIgnoreCase(channelName, L"_Total"))
+    if (EndsWithWideIgnoreCase(channelName, L"_Total"))
     {
         return RedXeCpuPowerChannelRole::Total;
     }
     // Check explicit CPU sub-domains before package substrings because Windows RAPL names look like
     // "RAPL_Package0_Core0_CORE" or "RAPL_Package0_DRAM".
-    if (ContainsWideIgnoreCase(channelName, L"_CORE") || ContainsWideIgnoreCase(channelName, L"_PP0"))
+    if (EndsWithWideIgnoreCase(channelName, L"_CORE") || EndsWithWideIgnoreCase(channelName, L"_PP0"))
     {
         return RedXeCpuPowerChannelRole::Core;
     }
@@ -929,11 +970,8 @@ RedXeCpuPowerChannelRole RedXeClassifyCpuPowerChannel(const wchar_t* channelName
     {
         return RedXeCpuPowerChannelRole::Other;
     }
-    if (ContainsWideIgnoreCase(channelName, L"_PKG") || ContainsWideIgnoreCase(channelName, L"PKG"))
-    {
-        return RedXeCpuPowerChannelRole::Package;
-    }
-    if (ContainsWideIgnoreCase(channelName, L"Package") && ! ContainsWideIgnoreCase(channelName, L"Core"))
+    if (EndsWithWideIgnoreCase(channelName, L"_PKG") || EndsWithWideIgnoreCase(channelName, L"Package") ||
+        CompareStringOrdinal(channelName, -1, L"PKG", -1, TRUE) == CSTR_EQUAL)
     {
         return RedXeCpuPowerChannelRole::Package;
     }
@@ -1136,14 +1174,13 @@ void RedXePowerSampleAcpiThermals(RedXePowerState& state) noexcept
         wait.Timeout       = THERMAL_WAIT_READ_TIMEOUT_IMMEDIATE;
         ULONG tenthsKelvin = 0;
         DWORD returned     = 0;
-        if (! DeviceIoctl(state,
-                          zone.get(),
-                          IOCTL_THERMAL_READ_TEMPERATURE,
-                          &wait,
-                          static_cast<DWORD>(sizeof(wait)),
-                          &tenthsKelvin,
-                          static_cast<DWORD>(sizeof(tenthsKelvin)),
-                          &returned) ||
+        if (! state.deviceIo.Query(zone,
+                                   IOCTL_THERMAL_READ_TEMPERATURE,
+                                   &wait,
+                                   static_cast<DWORD>(sizeof(wait)),
+                                   &tenthsKelvin,
+                                   static_cast<DWORD>(sizeof(tenthsKelvin)),
+                                   &returned) ||
             returned < sizeof(tenthsKelvin))
         {
             continue;
@@ -1159,7 +1196,7 @@ void RedXePowerSampleAcpiThermals(RedXePowerState& state) noexcept
         CopyWide(row.displayName, std::size(row.displayName), L"ACPI thermal zone");
         row.temperatureC = celsius;
         THERMAL_INFORMATION information{};
-        if (DeviceIoctl(state, zone.get(), IOCTL_THERMAL_QUERY_INFORMATION, nullptr, 0, &information, static_cast<DWORD>(sizeof(information)), &returned) &&
+        if (state.deviceIo.Query(zone, IOCTL_THERMAL_QUERY_INFORMATION, nullptr, 0, &information, static_cast<DWORD>(sizeof(information)), &returned) &&
             returned >= sizeof(information))
         {
             double warning  = 0.0;
@@ -1186,10 +1223,11 @@ void RedXePowerSampleFanPresence(RedXePowerState& state) noexcept
 
 void RedXePowerSampleCpuPower(RedXePowerState& state) noexcept
 {
-    state.cpuPower = {};
-    if (SampleCpuPowerEmi(state))
+    state.cpuPower      = {};
+    const ULONGLONG now = GetTickCount64();
+    if (SampleCpuPowerEmi(state, now))
     {
         return;
     }
-    (void)SampleCpuPowerPdh(state);
+    (void)SampleCpuPowerPdh(state, now);
 }

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <d3d11.h>
 #include <dwrite.h>
+#include <memory>
 
 #pragma warning(push)
 #pragma warning(disable : 4625 4626 5026 5027 28182)
@@ -130,6 +131,15 @@ public:
     ViewerGpuResources& operator=(const ViewerGpuResources&) = delete;
 
     [[nodiscard]] HRESULT Initialize(ID3D11Device* device) noexcept;
+    // The host serializes GPU render callbacks on its UI thread.
+    [[nodiscard]] ViewerDrawList& DrawScratch() noexcept
+    {
+        return *_drawScratch;
+    }
+    [[nodiscard]] uint64_t EvictionEpoch() const noexcept
+    {
+        return _evictionEpoch;
+    }
     void Reset() noexcept;
     [[nodiscard]] uint32_t CpuAtlasBytes() const noexcept
     {
@@ -164,6 +174,8 @@ private:
     [[nodiscard]] uint32_t FindGlyph(wchar_t character) const noexcept;
 
     ID3D11Device* _deviceIdentity = nullptr;
+    std::unique_ptr<ViewerDrawList> _drawScratch;
+    uint64_t _evictionEpoch = 0;
     wil::com_ptr_nothrow<ID3D11VertexShader> _vertexShader;
     wil::com_ptr_nothrow<ID3D11PixelShader> _pixelShader;
     wil::com_ptr_nothrow<ID3D11InputLayout> _inputLayout;
@@ -186,7 +198,7 @@ private:
     std::bitset<kViewerGlyphCapacity> _dirtyGlyphs;
 };
 
-[[nodiscard]] HRESULT ViewerGpuAcquire(ID3D11Device* device) noexcept;
+[[nodiscard]] HRESULT ViewerGpuAcquire(ID3D11Device* device, bool alreadyHeld = false) noexcept;
 void ViewerGpuRelease() noexcept;
 // Private test accounting includes the reusable CPU atlas, independently of context-held GPU bindings.
 [[nodiscard]] uint32_t ViewerGpuCpuAtlasBytes() noexcept;
@@ -199,5 +211,3 @@ void ViewerGpuFailNextInitializationForTest() noexcept;
 void ViewerGpuFailNextGlyphPreparationForTest() noexcept;
 // Borrowed on the UI thread while this widget holds a GPU user; workers never access the resource hub.
 [[nodiscard]] ViewerGpuResources* ViewerGpuGet() noexcept;
-void ViewerGpuLock() noexcept;
-void ViewerGpuUnlock() noexcept;

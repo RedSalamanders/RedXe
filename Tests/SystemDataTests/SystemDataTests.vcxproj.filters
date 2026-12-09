@@ -5,6 +5,7 @@
     <Filter Include="Public Interfaces"><UniqueIdentifier>{4D253814-8158-4F34-B621-D0A2F93A418B}</UniqueIdentifier></Filter>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="..\..\Plugins\SystemData\DeviceIo.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="SystemData.Tests.ProcessQuery.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="SystemData.Tests.Runner.cpp"><Filter>Source Files</Filter></ClCompile>
   </ItemGroup>

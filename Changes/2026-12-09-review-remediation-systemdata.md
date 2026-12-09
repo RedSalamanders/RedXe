@@ -1,0 +1,1 @@
+- Bound lifetime and cancellation of RedXe's SystemData driver requests, preserve coherent power and disk counter history on failed batches, and validate energy-meter metadata and samples.

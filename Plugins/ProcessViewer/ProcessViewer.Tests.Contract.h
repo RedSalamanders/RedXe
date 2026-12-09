@@ -43,6 +43,9 @@ extern "C" REDXE_PROCESS_VIEWER_TEST_API HRESULT __stdcall RedXeProcessViewerGet
 extern "C" REDXE_PROCESS_VIEWER_TEST_API void __stdcall RedXeProcessViewerFailNextAtlasInitialization() noexcept;
 extern "C" REDXE_PROCESS_VIEWER_TEST_API void __stdcall RedXeProcessViewerFailNextGlyphPreparation() noexcept;
 extern "C" REDXE_PROCESS_VIEWER_TEST_API HRESULT __stdcall RedXeProcessViewerRunTelemetryUnitTests() noexcept;
+#if defined(ENABLE_TESTS)
+extern "C" REDXE_PROCESS_VIEWER_TEST_API void __stdcall RedXeProcessViewerSetGraphTestQpc(int64_t ticks) noexcept;
+#endif
 
 using ProcessViewerGetTestDiagnosticsFn                           = decltype(&RedXeProcessViewerGetTestDiagnostics);
 inline constexpr char kProcessViewerGetTestDiagnosticsExport[]    = "RedXeProcessViewerGetTestDiagnostics";

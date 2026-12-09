@@ -1,0 +1,1 @@
+- Keep Process Monitor draws on one prepared sample, make grouped rows and GPU recovery deterministic, and validate telemetry records before displaying them. Graphs retain up to 30 minutes at one sample per second and use shared rendering buffers.

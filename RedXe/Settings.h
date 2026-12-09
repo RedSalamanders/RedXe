@@ -20,7 +20,7 @@ inline constexpr uint32_t kRedXeSettingsVersionMajor = 5;
 // added the optional additive `dock` root member (the screen-edge bar); minor 3 added the optional additive `trayIcon`
 // root member (the notification-area icon), the `secondary` monitor selector, and `dock.animationMilliseconds`.
 // Minor 4 adds optional continuousFrameRate, default display pacing; minor 5 adds optional additive
-// `isolateXeneonDisplay` (keep the mouse cursor off the XENEON display while allowing touch input).
+// `isolateXeneonDisplay` (topmost borderless tool-window chrome on the XENEON).
 inline constexpr uint32_t kRedXeSettingsVersionMinor = 5;
 // The minor a document needs for `dock` (PatchDockThickness, PatchFirstRunDock), for the `secondary` selector, and for
 // `dock.animationMilliseconds`.
@@ -43,7 +43,7 @@ inline constexpr uint32_t kRedXeDefaultBackgroundRgb = 0x000000;
 inline constexpr wchar_t kRedXeLogFileNamePrefix[] = L"RedXe-debug-";
 // The notification-area icon when the document omits trayIcon: hidden by Debug, shown by Release.
 inline constexpr bool kRedXeDefaultTrayIcon = false;
-// Isolate the XENEON display from physical mouse entry (WH_MOUSE_LL fence + AppBar + tool window) while allowing touch.
+// Use non-activating topmost tool-window chrome on the active XENEON in an interactive standard window.
 inline constexpr bool kRedXeDefaultIsolateXeneonDisplay = false;
 #else
 inline constexpr wchar_t kRedXeLogFileNamePrefix[]      = L"RedXe-";
@@ -331,7 +331,7 @@ struct AppSettings final
     DockSettings dock         = DefaultDockSettings();
     // The `trayIcon` root member (minor 3): the notification-area icon of an interactive run.
     bool trayIcon = kRedXeDefaultTrayIcon;
-    // The `isolateXeneonDisplay` root member (minor 5): fence physical mouse out of XENEON while preserving touch.
+    // The `isolateXeneonDisplay` root member (minor 5): use borderless topmost tool-window chrome on XENEON.
     bool isolateXeneonDisplay               = kRedXeDefaultIsolateXeneonDisplay;
     ContinuousFrameRate continuousFrameRate = ContinuousFrameRate::Display;
     std::string sourceDocument;

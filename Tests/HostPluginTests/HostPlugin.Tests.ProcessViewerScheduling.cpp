@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <psapi.h>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -264,9 +265,9 @@ struct Viewer final
         void* object                  = nullptr;
         Require(SUCCEEDED(create(__uuidof(IRedXeWidgetProvider), &options, &host, id, &object)), "viewer factory failed");
         provider.attach(static_cast<IRedXeWidgetProvider*>(object));
-        Require(SUCCEEDED(provider->CreateWidget(type, "schedule.fixture", widget.put())) && SUCCEEDED(widget.query_to(gpu.put())) &&
-                    SUCCEEDED(widget.query_to(scheduled.put())),
-                "viewer interfaces failed");
+        Require(SUCCEEDED(provider->CreateWidget(type, "schedule.fixture", widget.put())) && SUCCEEDED(widget.query_to(gpu.put())), "viewer interfaces failed");
+        const HRESULT scheduling = widget.query_to(scheduled.put());
+        Require(SUCCEEDED(scheduling) || (scheduling == E_NOINTERFACE && std::string_view(type).ends_with("-graph")), "scheduled viewer interface missing");
         const HRESULT preparation = widget.query_to(prepared.put());
         Require(SUCCEEDED(preparation) || g_pixelReference.is_open(), "viewer preparation interface missing");
         _type = type;
@@ -303,7 +304,12 @@ struct Viewer final
         const RedXeGpuPreparationContext context{sizeof(context), 96, Surface::width, Surface::height, 0, 0, {}};
         return prepared->Prepare(&context);
     }
-    HRESULT Draw(float now, uint32_t view = 0, float delta = 1.0f / 60.0f, bool prepare = true) noexcept
+    HRESULT Draw(float now,
+                 uint32_t view   = 0,
+                 float delta     = 1.0f / 60.0f,
+                 bool prepare    = true,
+                 uint32_t width  = Surface::width,
+                 uint32_t height = Surface::height) noexcept
     {
         if (prepare)
         {
@@ -315,9 +321,9 @@ struct Viewer final
         surface.context->OMSetRenderTargets(1, &target, nullptr);
         const float black[4] = {0, 0, 0, 1};
         surface.context->ClearRenderTargetView(target, black);
-        const RedXeWidgetFrameContext frame{sizeof(frame), Surface::width, Surface::height, 96, now, delta};
+        const RedXeWidgetFrameContext frame{sizeof(frame), width, height, 96, now, delta};
         const RedXeGpuFrameContext context{
-            sizeof(context), &frame, surface.context.get(), {0, 0, static_cast<float>(Surface::width), static_cast<float>(Surface::height), 0, 1}, view};
+            sizeof(context), &frame, surface.context.get(), {0, 0, static_cast<float>(width), static_cast<float>(height), 0, 1}, view};
         surface.context->RSSetViewports(1, &context.viewport);
         const HRESULT result = gpu->Render(&context);
         if (SUCCEEDED(result) && g_pixelReference.is_open())
@@ -647,7 +653,16 @@ void CheckGlyphCellReuse(RedXeCreateFn create, Surface& surface)
         sample.Integer(3, 1'000'000);
         viewer.Send(sample);
         Require(viewer.Draw(1) == S_OK && surface.Pixels() != emptyGlyph, "inked reuse control was empty");
-        // The 21-by-21 atlas reserves 96 static cells. Fill the other 344 dynamic slots after the first accent.
+        Viewer monitor(create, surface, "builtin.process-monitor", "process-monitor");
+        Observation monitorSample("process.activity", 8);
+        monitorSample.Integer(0, 17);
+        monitorSample.Text(1, L"\u00e9");
+        monitorSample.Number(2, 10);
+        monitorSample.Integer(3, 1'000'000);
+        monitor.Send(monitorSample);
+        Require(monitor.Draw(1) == S_OK, "shared atlas monitor control did not draw");
+        const auto monitorPixels = surface.Pixels();
+        // Fill beyond the 340 dynamic slots so the first accent is evicted by the sibling.
         for (uint32_t start = 0; start < 344; start += 32)
         {
             std::array<wchar_t, 33> name{};
@@ -661,6 +676,8 @@ void CheckGlyphCellReuse(RedXeCreateFn create, Surface& surface)
         sample.Text(1, L"\uffff");
         viewer.Send(sample);
         Require(viewer.Draw(1, 0, 0) == S_OK && surface.Pixels() == emptyGlyph, "reused unsupported glyph retained the preceding glyph's ink");
+        Require(monitor.Prepare() == S_OK && monitor.Draw(1, 0, 0, false) == S_OK && surface.Pixels() == monitorPixels,
+                "Process Monitor did not reprepare after a sibling reused its atlas slot");
     }
 }
 
@@ -728,7 +745,221 @@ void CheckAtlasLifetime(RedXeCreateFn create,
         check(1'048'576, 1);
     }
     check(0, 0);
+    {
+        Surface replacement;
+        Viewer monitor(create, surface, "builtin.process-monitor", "process-monitor");
+        Viewer graph(create, surface, "builtin.cpu-graph", "cpu-graph");
+        Viewer classic(create, surface, "builtin.memory-meter", "memory-meter");
+        const RedXeGpuDeviceContext original{sizeof(original), surface.device.get(), DXGI_FORMAT_B8G8R8A8_UNORM, D3D_FEATURE_LEVEL_11_0};
+        const RedXeGpuDeviceContext next{sizeof(next), replacement.device.get(), DXGI_FORMAT_B8G8R8A8_UNORM, D3D_FEATURE_LEVEL_11_0};
+        for (auto* viewer : {&monitor, &graph, &classic})
+        {
+            Require(SUCCEEDED(viewer->gpu->OnDeviceCreated(&original)), "viewer rejected repeated notification on its own device");
+            Require(FAILED(viewer->gpu->OnDeviceCreated(&next)), "viewer replaced a device with surviving sibling owners");
+        }
+        monitor.gpu->OnDeviceLost();
+        classic.gpu->OnDeviceLost();
+        Require(graph.Draw(1) == S_OK, "surviving graph lost its original device");
+        graph.gpu->OnDeviceLost();
+        check(0, 0);
+        Require(graph.gpu->OnDeviceCreated(&next) == S_OK, "viewer could not rebuild on a replacement device after retirement");
+        check(1'048'576, 1);
+    }
+    check(0, 0);
 }
+
+void CheckProcessMonitorFrames(RedXeCreateFn create, Surface& surface, decltype(&RedXeProcessViewerFailNextGlyphPreparation) failGlyphs)
+{
+    Viewer viewer(create,
+                  surface,
+                  "builtin.process-monitor",
+                  "process-monitor",
+                  R"json({"plugin":{},"instance":{"groupingMode":"flat","columnMode":"1","highlightDurationMs":5000}})json");
+    Observation sample("process.activity", 8, 2);
+    sample.Integer(0, 10, 0);
+    sample.Integer(0, 20, 1);
+    sample.Text(1, L"First", 0);
+    sample.Text(1, L"Second", 1);
+    sample.Number(2, 20, 0);
+    sample.Number(2, 10, 1);
+    const RedXeGpuPreparationContext prep{sizeof(prep), 96, 260, 100, Surface::width, Surface::height, {}};
+    viewer.Send(sample);
+    Require(viewer.prepared->Prepare(&prep) == S_OK && viewer.Draw(1, 0, 0, false, 260, 100) == S_OK, "ProcessMonitor tile preparation failed");
+    const auto tile = surface.Pixels();
+    Require(viewer.Draw(1, 1, 0, false) == S_OK, "ProcessMonitor raised preparation failed");
+    const auto raised = surface.Pixels();
+    wil::com_ptr_nothrow<IRedXeInteractiveWidget> interactive;
+    Require(SUCCEEDED(viewer.widget.query_to(interactive.put())), "ProcessMonitor pointer interface missing");
+    RedXePointerEvent wheel{sizeof(wheel), 1, RedXePointerKindMouse, RedXePointerPhaseWheel, 100, 65};
+    wheel.widthPixels  = 260;
+    wheel.heightPixels = 100;
+    wheel.wheelDelta   = -120.0f;
+    Require(interactive->OnPointer(&wheel) == S_OK && viewer.prepared->Prepare(&prep) == S_OK && viewer.Draw(1, 0, 0, false, 260, 100) == S_OK &&
+                surface.Pixels() != tile,
+            "ProcessMonitor tile page did not update at the next preparation");
+    Require(viewer.Draw(1, 1, 0, false) == S_OK && surface.Pixels() == raised, "paging the tile changed the raised view");
+    wheel.wheelDelta = 120.0f;
+    Require(interactive->OnPointer(&wheel) == S_OK && viewer.prepared->Prepare(&prep) == S_OK, "ProcessMonitor could not return to the first tile page");
+
+    auto down  = wheel;
+    down.phase = RedXePointerPhaseDown;
+    const RedXeGpuDeviceContext device{sizeof(device), surface.device.get(), DXGI_FORMAT_B8G8R8A8_UNORM, D3D_FEATURE_LEVEL_11_0};
+    for (const bool deviceLost : {false, true})
+    {
+        Require(viewer.Draw(1, 0, 0, false, 260, 100) == S_OK && surface.Pixels() == tile, "ProcessMonitor gesture fixture was not on the first tile page");
+        Require(SUCCEEDED(interactive->OnPointer(&down)), "ProcessMonitor pointer down failed");
+        if (deviceLost)
+        {
+            viewer.gpu->OnDeviceLost();
+            Require(viewer.gpu->OnDeviceCreated(&device) == S_OK, "ProcessMonitor device rebuild failed");
+        }
+        else
+        {
+            Require(viewer.widget->SetVisible(FALSE) == S_OK && viewer.widget->SetVisible(TRUE) == S_OK, "ProcessMonitor hide and reopen failed");
+        }
+        Require(SUCCEEDED(viewer.prepared->Prepare(&prep)) && viewer.Draw(1, 0, 0, false, 260, 100) == S_OK, "ProcessMonitor recovery frame failed");
+        wheel.wheelDelta = -120.0f;
+        Require(interactive->OnPointer(&wheel) == S_OK && viewer.prepared->Prepare(&prep) == S_OK && viewer.Draw(1, 0, 0, false, 260, 100) == S_OK &&
+                    surface.Pixels() != tile,
+                "a retired ProcessMonitor gesture blocked paging");
+        wheel.wheelDelta = 120.0f;
+        Require(interactive->OnPointer(&wheel) == S_OK && viewer.prepared->Prepare(&prep) == S_OK, "ProcessMonitor did not return after paging");
+    }
+
+    sample.rows[0].valueCount = sample.rows[1].valueCount = sample.snapshot.columnCount = 9;
+    sample.Integer(8, 99);
+    viewer.Send(sample);
+    Require(SUCCEEDED(viewer.prepared->Prepare(&prep)) && viewer.Draw(1, 1, 0, false) == S_OK && surface.Pixels() == raised && ! viewer.Moving(),
+            "ProcessMonitor treated an extra value as process identity");
+    sample.values[0][1].sizeBytes = sample.values[1][1].sizeBytes = 1;
+    Require(FAILED(viewer.host.data->Deliver(sample.snapshot)), "ProcessMonitor accepted invalid value records");
+    sample.values[0][1].sizeBytes = sample.values[1][1].sizeBytes = sizeof(RedXeDataValue);
+
+    sample.Text(1, L"Caf\u00e9", 0);
+    viewer.Send(sample);
+    Require(viewer.Draw(1, 0, 0, false, 260, 100) == S_OK && surface.Pixels() == tile, "ProcessMonitor tile drew an unprepared revision");
+    sample.Text(1, L"R\u00e9sum\u00e9", 1);
+    viewer.Send(sample);
+    Require(viewer.Draw(1, 1, 0, false) == S_OK && surface.Pixels() == raised, "ProcessMonitor raised draw advanced the tile's prepared revision");
+    Require(viewer.prepared->Prepare(&prep) == S_OK && viewer.Draw(2, 1, 0, false) == S_OK && surface.Pixels() != raised && viewer.Moving(),
+            "ProcessMonitor did not prepare new glyphs and schedule animation");
+
+    sample.Text(1, L"\u262f Change", 0);
+    viewer.Send(sample);
+    failGlyphs();
+    Require(viewer.prepared->Prepare(&prep) == E_OUTOFMEMORY && ! viewer.Moving() && viewer.Draw(3, 0, 0, false, 260, 100) == S_FALSE,
+            "ProcessMonitor continued its fade wake after preparation failed");
+    sample.Text(1, L"\u0436 Stable", 0);
+    viewer.Send(sample);
+    Require(viewer.prepared->Prepare(&prep) == S_OK && viewer.Draw(4, 1, 0, false) == S_OK && viewer.Moving(),
+            "ProcessMonitor did not recover its scheduling on a fresh revision");
+
+    Viewer graph(create, surface, "builtin.cpu-graph", "cpu-graph");
+    Observation cpu("cpu.summary", 14);
+    cpu.Number(0, 10);
+    cpu.Number(2, 6);
+    graph.Send(cpu);
+    cpu.values[0][0].sizeBytes = 1;
+    cpu.Number(0, 90);
+    Require(FAILED(graph.host.data->Deliver(cpu.snapshot)), "CPU graph accepted an invalid value record");
+}
+
+void CheckInvalidTelemetryOptions(RedXeCreateFn create)
+{
+    struct Case final
+    {
+        const char* plugin;
+        const char* json;
+    };
+    constexpr Case cases[]{
+        {"builtin.process-monitor", R"json({"plugin":{},"instance":{"columnMode":"3"}})json"},
+        {"builtin.process-monitor", R"json({"plugin":{},"instance":{"groupingMode":"flat","groupingMode":"byName"}})json"},
+        {"builtin.process-monitor", R"json({"plugin":{},"instance":{"hideIdle":true,}})json"},
+        {"builtin.cpu-graph", R"json({"plugin":{},"instance":{"timeWindowSeconds":1801}})json"},
+        {"builtin.cpu-graph", R"json({"plugin":{},"instance":{"yScale":"log\u0000tail"}})json"},
+        {"builtin.cpu-graph", R"json({"plugin":{},"instance":{"unknown":true}})json"},
+    };
+    ObservationHost host;
+    for (const auto& test : cases)
+    {
+        RedXeFactoryOptions options{sizeof(options)};
+        options.configurationJsonUtf8 = test.json;
+        options.configurationBytes    = static_cast<uint32_t>(std::strlen(test.json));
+        void* result                  = nullptr;
+        const HRESULT created         = create(__uuidof(IRedXeWidgetProvider), &options, &host, test.plugin, &result);
+        wil::com_ptr_nothrow<IRedXeWidgetProvider> owner;
+        owner.attach(static_cast<IRedXeWidgetProvider*>(result));
+        Require(created == HRESULT_FROM_WIN32(ERROR_INVALID_DATA) && result == nullptr, "telemetry factory accepted malformed options");
+    }
+}
+
+#if defined(ENABLE_TESTS)
+void CheckLongGraphWindow(RedXeCreateFn create, Surface& surface, decltype(&RedXeProcessViewerSetGraphTestQpc) setClock)
+{
+    LARGE_INTEGER frequency{}, now{};
+    Require(QueryPerformanceFrequency(&frequency) && QueryPerformanceCounter(&now), "WARP graph clock unavailable");
+    const auto resetClock = wil::scope_exit([&]() noexcept { setClock(0); });
+    const int64_t start   = now.QuadPart + frequency.QuadPart;
+    Observation sample("network.interface", 13);
+    sample.Text(1, L"Ethernet");
+    sample.Integer(3, 6);
+    sample.Integer(4, 1);
+    sample.Integer(5, 1);
+    {
+        Viewer graph(
+            create, surface, "builtin.network-graph", "network-graph", R"json({"plugin":{},"instance":{"timeWindowSeconds":1800,"yScale":"linear"}})json");
+        for (int64_t second = 0; second <= 1801; ++second)
+        {
+            setClock(start + second * frequency.QuadPart);
+            sample.Number(11, (second % 2 == 0) ? 250000.0 : 900000.0);
+            sample.Number(12, (second % 2 == 0) ? 130000.0 : 440000.0);
+            graph.Send(sample);
+        }
+        setClock(start + 1801 * frequency.QuadPart + frequency.QuadPart / 4);
+        D3D11_QUERY_DESC queryDescription{D3D11_QUERY_PIPELINE_STATISTICS, 0};
+        wil::com_ptr_nothrow<ID3D11Query> query;
+        Require(SUCCEEDED(surface.device->CreateQuery(&queryDescription, query.put())), "graph WARP pipeline query creation failed");
+        surface.context->Begin(query.get());
+        Require(graph.Draw(1.0f) == S_OK, "full 1800-second graph draw failed");
+        surface.context->End(query.get());
+        surface.context->Flush();
+        D3D11_QUERY_DATA_PIPELINE_STATISTICS statistics{};
+        const auto deadline = GetTickCount64() + 5000;
+        HRESULT result      = S_FALSE;
+        while (result == S_FALSE && GetTickCount64() < deadline)
+        {
+            result = surface.context->GetData(query.get(), &statistics, sizeof(statistics), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            if (result == S_FALSE)
+                Sleep(1);
+        }
+        // The ribbons alone produce four triangles per segment in each series. The remaining primitives are grid,
+        // labels and pointers. An exhausted 24,576-vertex list clips both the second ribbon and its level pointers.
+        Require(result == S_OK && statistics.IAPrimitives >= 14'000 && statistics.IAPrimitives < 15'500,
+                "the full history dropped dual-series geometry or exceeded its vertex budget");
+    }
+
+    const char* const config = R"json({"plugin":{},"instance":{"timeWindowSeconds":60,"yScale":"linear"}})json";
+    Viewer withPeak(create, surface, "builtin.network-graph", "network-graph", config);
+    Viewer control(create, surface, "builtin.network-graph", "network-graph", config);
+    const int64_t shortStart = start + 1900 * frequency.QuadPart;
+    setClock(shortStart);
+    sample.Number(11, 90000000.0);
+    sample.Number(12, 34000000.0);
+    withPeak.Send(sample);
+    sample.Number(11, 250000.0);
+    sample.Number(12, 75000.0);
+    for (const int64_t second : {2, 20, 40, 63})
+    {
+        setClock(shortStart + second * frequency.QuadPart);
+        withPeak.Send(sample);
+        control.Send(sample);
+    }
+    setClock(shortStart + 64 * frequency.QuadPart);
+    Require(withPeak.Draw(2.0f) == S_OK, "graph with an expired peak could not draw");
+    const uint64_t aged = surface.Pixels();
+    Require(control.Draw(2.0f) == S_OK && surface.Pixels() == aged, "an expired network peak changed the visible linear graph");
+}
+#endif
 
 void CheckRemainingViewers(RedXeCreateFn create, Surface& surface)
 {
@@ -939,7 +1170,7 @@ void CheckTelemetryWidgets(RedXeCreateFn create, Surface& surface)
         RedXeDataSnapshot snap{sizeof(RedXeDataSnapshot), 0, "process.activity", 1, 1000, rows.data(), kBatchRows, 8};
         Require(host.data->Deliver(snap) == S_OK, "process-monitor snapshot 1 failed");
 
-        const RedXeGpuPreparationContext prepCtx{sizeof(prepCtx), 96, 960, 640, 0, 0, {}};
+        const RedXeGpuPreparationContext prepCtx{sizeof(prepCtx), 96, Surface::width, Surface::height, 0, 0, {}};
         Require(SUCCEEDED(prepared->Prepare(&prepCtx)), "process-monitor prepare failed");
         auto* target         = surface.target.get();
         const float black[4] = {0, 0, 0, 1};
@@ -1072,11 +1303,16 @@ void CheckTelemetryWidgets(RedXeCreateFn create, Surface& surface)
         wil::com_ptr_nothrow<IRedXeRaisedWidget> pmRaised;
         Require(SUCCEEDED(widget.query_to(pmRaised.put())), "process-monitor missing IRedXeRaisedWidget");
         const uint64_t unraisedPmPixels = surface.Pixels();
-        Require(SUCCEEDED(pmRaised->SetRaised(TRUE)) && SUCCEEDED(prepared->Prepare(&prepCtx)), "process-monitor raised prepare failed");
+        auto raisedPrep                 = prepCtx;
+        raisedPrep.raisedWidthPixels    = prepCtx.tileWidthPixels;
+        raisedPrep.raisedHeightPixels   = prepCtx.tileHeightPixels;
+        auto raisedContext              = gCtx;
+        raisedContext.viewId            = 1;
+        Require(SUCCEEDED(pmRaised->SetRaised(TRUE)) && SUCCEEDED(prepared->Prepare(&raisedPrep)), "process-monitor raised prepare failed");
         surface.context->OMSetRenderTargets(1, &target, nullptr);
         surface.context->ClearRenderTargetView(target, black);
         surface.context->RSSetViewports(1, &vp);
-        Require(gpu->Render(&gCtx) == S_OK, "process-monitor raised render failed");
+        Require(gpu->Render(&raisedContext) == S_OK, "process-monitor raised render failed");
         Require(surface.Pixels() != unraisedPmPixels, "process-monitor raised header did not shift right summary left of close button");
         Require(SUCCEEDED(pmRaised->SetRaised(FALSE)), "process-monitor SetRaised(FALSE) failed");
         Require(widget->SetVisible(FALSE) == S_OK && scheduled->GetNextFrameDelayMilliseconds(&delayMs) == S_FALSE,
@@ -1183,11 +1419,16 @@ void CheckTelemetryWidgets(RedXeCreateFn create, Surface& surface)
             wil::com_ptr_nothrow<IRedXeRaisedWidget> graphRaised;
             Require(SUCCEEDED(widget.query_to(graphRaised.put())), "cpu-graph missing IRedXeRaisedWidget");
             const uint64_t unraisedGraphPixels = surface.Pixels();
-            Require(SUCCEEDED(graphRaised->SetRaised(TRUE)) && SUCCEEDED(prepared->Prepare(&prepCtx)), "cpu-graph raised prepare failed");
+            auto raisedPrep                    = prepCtx;
+            raisedPrep.raisedWidthPixels       = prepCtx.tileWidthPixels;
+            raisedPrep.raisedHeightPixels      = prepCtx.tileHeightPixels;
+            auto raisedContext                 = gCtx;
+            raisedContext.viewId               = 1;
+            Require(SUCCEEDED(graphRaised->SetRaised(TRUE)) && SUCCEEDED(prepared->Prepare(&raisedPrep)), "cpu-graph raised prepare failed");
             surface.context->OMSetRenderTargets(1, &target, nullptr);
             surface.context->ClearRenderTargetView(target, black);
             surface.context->RSSetViewports(1, &vp);
-            Require(gpu->Render(&gCtx) == S_OK, "cpu-graph raised render failed");
+            Require(gpu->Render(&raisedContext) == S_OK, "cpu-graph raised render failed");
             Require(surface.Pixels() != unraisedGraphPixels, "cpu-graph raised KPI did not shift left of close button");
             Require(SUCCEEDED(graphRaised->SetRaised(FALSE)), "cpu-graph SetRaised(FALSE) failed");
         }
@@ -1460,9 +1701,158 @@ void CheckTelemetryWidgets(RedXeCreateFn create, Surface& surface)
                 "fresh cpu-meter did not inherit shared cpu-graph history");
     }
 }
+void ProfileTelemetryWidgets(RedXeCreateFn create, Surface& surface)
+{
+    Viewer monitor(
+        create, surface, "builtin.process-monitor", "process-monitor", R"json({"plugin":{},"instance":{"groupingMode":"strictTree","columnMode":"1"}})json");
+    wil::com_ptr_nothrow<IRedXeRaisedWidget> raised;
+    Require(SUCCEEDED(monitor.widget.query_to(raised.put())) && raised->SetRaised(TRUE) == S_OK, "profile monitor raise failed");
+    Viewer cpu(create, surface, "builtin.cpu-graph", "cpu-graph");
+    Viewer memory(create, surface, "builtin.memory-graph", "memory-graph");
+    Viewer power(create, surface, "builtin.cpu-power-graph", "cpu-power-graph");
+    Viewer network(create, surface, "builtin.network-graph", "network-graph");
+    Viewer classic(create, surface, "builtin.process-viewer", "process-viewer");
+    constexpr uint32_t rowCount = 2048;
+    std::vector<std::array<RedXeDataValue, 8>> values(rowCount);
+    std::vector<RedXeDataRow> rows(rowCount);
+    constexpr wchar_t name[] = L"Process";
+    for (uint32_t index = 0; index < rowCount; ++index)
+    {
+        auto& row = values[index];
+        for (auto& value : row)
+            value = {sizeof(value), RedXeDataValueTypeUInt64, RedXeDataQualityGood, {0}, 0};
+        row[0].uint64Value     = index + 10U;
+        row[1].valueType       = RedXeDataValueTypeUtf16;
+        row[1].utf16Value      = name;
+        row[1].utf16Characters = static_cast<uint32_t>(std::size(name) - 1);
+        row[2].valueType       = RedXeDataValueTypeFloat64;
+        row[2].float64Value    = static_cast<double>(index % 96);
+        row[3].uint64Value     = 262'144ULL * (index + 2U);
+        row[7].uint64Value     = (index % 16 == 0) ? 0 : (index / 16 * 16 + 10);
+        rows[index]            = {sizeof(RedXeDataRow), row.data(), static_cast<uint32_t>(row.size())};
+    }
+    RedXeDataSnapshot processes{sizeof(processes), 0, "process.activity", 1, 1, rows.data(), rowCount, 8};
+    Observation cpuSample("cpu.summary", 14);
+    cpuSample.Number(2, 8.5);
+    Observation memorySample("memory.summary", 12);
+    memorySample.Integer(0, 64ULL << 30);
+    memorySample.Integer(1, 21ULL << 30);
+    memorySample.Integer(2, 43ULL << 30);
+    memorySample.Integer(3, 35ULL << 30);
+    memorySample.Integer(4, 80ULL << 30);
+    Observation powerSample("cpu.power", 5);
+    powerSample.Number(0, 90.5);
+    powerSample.Number(1, 32.5);
+    powerSample.Integer(2, 2);
+    powerSample.Integer(3, 1);
+    powerSample.Text(4, L"EMI Package");
+    Observation networkSample("network.interface", 22);
+    networkSample.Text(1, L"Ethernet");
+    networkSample.Integer(3, 6);
+    networkSample.Integer(4, 1);
+    networkSample.Integer(5, 1);
+    networkSample.Number(11, 440000.0);
+    networkSample.Number(12, 1250000.0);
+
+    const auto ingest = [&](unsigned step)
+    {
+        ++processes.sequence;
+        ++processes.timestampFileTime100ns;
+        values[0][2].float64Value = static_cast<double>(step % 101);
+        Require(monitor.host.data->Deliver(processes) == S_OK && classic.host.data->Deliver(processes) == S_OK, "profile process ingest failed");
+        cpuSample.Number(0, 20.0 + static_cast<double>(step % 40));
+        cpu.Send(cpuSample);
+        memory.Send(memorySample);
+        power.Send(powerSample);
+        network.Send(networkSample);
+    };
+    constexpr uint32_t tileWidth  = 340;
+    constexpr uint32_t tileHeight = 180;
+    const RedXeGpuPreparationContext prep{sizeof(prep), 96, tileWidth, tileHeight, Surface::width, Surface::height, {}};
+    const std::array<Viewer*, 6> dashboard{&monitor, &cpu, &memory, &power, &network, &classic};
+    const auto render = [&](float time)
+    {
+        for (Viewer* viewer : dashboard)
+            Require(SUCCEEDED(viewer->prepared->Prepare(&prep)) && viewer->Draw(time, 0, 1.0f / 60.0f, false, tileWidth, tileHeight) == S_OK,
+                    "profile tile draw failed");
+        Require(monitor.Draw(time, 1, 1.0f / 60.0f, false) == S_OK, "profile raised draw failed");
+    };
+
+    LARGE_INTEGER frequency{};
+    Require(QueryPerformanceFrequency(&frequency), "profile clock unavailable");
+    const auto measure = [&](const char* phase, const auto& operation)
+    {
+        LARGE_INTEGER start{}, end{};
+        ULONG64 firstCycles = 0, lastCycles = 0;
+        Require(QueryThreadCycleTime(GetCurrentThread(), &firstCycles) && QueryPerformanceCounter(&start), "profile start failed");
+        operation();
+        Require(QueryPerformanceCounter(&end) && QueryThreadCycleTime(GetCurrentThread(), &lastCycles), "profile end failed");
+        PROCESS_MEMORY_COUNTERS_EX memoryCounters{};
+        memoryCounters.cb = sizeof(memoryCounters);
+        Require(GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memoryCounters), sizeof(memoryCounters)),
+                "profile process counters failed");
+        const double milliseconds = 1000.0 * static_cast<double>(end.QuadPart - start.QuadPart) / static_cast<double>(frequency.QuadPart);
+        std::cout << "telemetry_profile " << phase << " wall_ms=" << milliseconds << " thread_cycles=" << lastCycles - firstCycles
+                  << " private_bytes=" << memoryCounters.PrivateUsage << '\n';
+    };
+
+    for (unsigned step = 0; step < 3; ++step)
+        ingest(step);
+    render(1.0f);
+    measure("ingest_32x2048",
+            [&]
+    {
+        for (unsigned step = 0; step < 32; ++step)
+            ingest(step);
+    });
+    measure("tile_and_raised_64",
+            [&]
+    {
+        for (unsigned frame = 0; frame < 64; ++frame)
+            render(2.0f + static_cast<float>(frame) / 60.0f);
+        (void)surface.Pixels();
+    });
+
+    measure("page_switch_16",
+            [&]
+    {
+        for (unsigned turn = 0; turn < 16; ++turn)
+        {
+            for (Viewer* viewer : dashboard)
+                Require(viewer->widget->SetVisible(FALSE) == S_OK, "profile page hide failed");
+            for (Viewer* viewer : dashboard)
+                Require(viewer->widget->SetVisible(TRUE) == S_OK, "profile page reopen failed");
+            render(4.0f + static_cast<float>(turn) / 60.0f);
+        }
+        (void)surface.Pixels();
+    });
+
+    for (Viewer* viewer : dashboard)
+        Require(viewer->widget->SetVisible(FALSE) == S_OK, "profile final page hide failed");
+    const auto notificationCount = [&]() noexcept
+    {
+        uint64_t count = 0;
+        for (const Viewer* viewer : dashboard)
+            count += viewer->host.requests.load();
+        return count;
+    };
+    const uint64_t beforeUpdates = notificationCount();
+    measure("hidden_updates_32",
+            [&]
+    {
+        for (unsigned step = 0; step < 32; ++step)
+        {
+            ++processes.sequence;
+            Require(monitor.host.data->Deliver(processes) == S_FALSE, "profile hidden monitor remained subscribed");
+            Require(classic.host.data->Deliver(processes) == S_FALSE, "profile hidden viewer remained subscribed");
+        }
+    });
+    Require(notificationCount() == beforeUpdates && ! monitor.Moving() && ! classic.Moving(), "profile hidden telemetry requested a frame");
+    std::cout << "telemetry_profile hidden_notifications=0 hidden_fade_wakes=0\n";
+}
 } // namespace
 
-void TestProcessViewerScheduling(bool& success) noexcept
+void TestProcessViewerScheduling(bool& success, bool telemetryProfile) noexcept
 {
     std::wcout << L"[ RUN      ] Process Viewer sample-driven wakes, visible easing and pixel stability\n";
     try
@@ -1489,6 +1879,11 @@ void TestProcessViewerScheduling(bool& success) noexcept
             GetProcAddress(module.get(), "RedXeProcessViewerFailNextAtlasInitialization"));
         Require(failNext != nullptr, "viewer atlas fault export missing");
         Surface surface;
+        if (telemetryProfile)
+        {
+            ProfileTelemetryWidgets(create, surface);
+            return;
+        }
         if (! g_pixelReference.is_open())
         {
 // Named export is bound to its declared Windows/plugin ABI; GetProcAddress erases that type.
@@ -1498,7 +1893,9 @@ void TestProcessViewerScheduling(bool& success) noexcept
                 GetProcAddress(module.get(), "RedXeProcessViewerFailNextGlyphPreparation"));
             Require(failGlyphs != nullptr, "viewer glyph preparation fault export missing");
             CheckPreparedGlyphs(create, diagnostics, failGlyphs, surface);
+            CheckInvalidTelemetryOptions(create);
             CheckAtlasLifetime(create, diagnostics, failNext, surface);
+            CheckProcessMonitorFrames(create, surface, failGlyphs);
             CheckGlyphCellReuse(create, surface);
 // Named export is bound to its declared Windows/plugin ABI; GetProcAddress erases that type.
 // Owner: RedXe maintainers; review: 2027-01-31.
@@ -1508,6 +1905,14 @@ void TestProcessViewerScheduling(bool& success) noexcept
                 reinterpret_cast<ProcessViewerRunTelemetryUnitTestsFn>(GetProcAddress(module.get(), kProcessViewerRunTelemetryUnitTestsExport));
 #pragma warning(pop)
             Require(runTelemetry != nullptr && SUCCEEDED(runTelemetry()), "telemetry unit tests failed");
+#if defined(ENABLE_TESTS)
+            const FARPROC clockAddress                              = GetProcAddress(module.get(), "RedXeProcessViewerSetGraphTestQpc");
+            decltype(&RedXeProcessViewerSetGraphTestQpc) graphClock = nullptr;
+            static_assert(sizeof(graphClock) == sizeof(clockAddress));
+            std::memcpy(&graphClock, &clockAddress, sizeof(graphClock));
+            Require(graphClock != nullptr, "synthetic graph clock export missing");
+            CheckLongGraphWindow(create, surface, graphClock);
+#endif
             CheckTelemetryWidgets(create, surface);
 // Named export is bound to its declared Windows/plugin ABI; GetProcAddress erases that type.
 // Owner: RedXe maintainers; review: 2027-01-31.
@@ -1552,7 +1957,7 @@ void TestProcessViewerPixelReference(const wchar_t* path, bool& success) noexcep
         g_pixelReference.open(std::filesystem::path(path), std::ios::trunc);
         Require(g_pixelReference.is_open(), "pixel reference file failed to open");
         const auto close = wil::scope_exit([]() noexcept { g_pixelReference.close(); });
-        TestProcessViewerScheduling(success);
+        TestProcessViewerScheduling(success, false);
         Require(g_pixelReference.good(), "pixel reference file failed to write");
     }
     catch (...)

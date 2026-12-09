@@ -229,6 +229,8 @@ stream with the console output code page by default, as `Process.Start` does, so
 one stream each: `test.ps1` and the package smoke pass UTF-8 for both streams of every RedXe process they run, whose
 stderr carries `Common/FailureReports.h`'s UTF-8 reports and whose stdout carries `RedXe.exe`'s UTF-8 command-line
 text (`--help`, an argument error) or a test executable's narrow text, which `/utf-8` compiles as UTF-8.
+  The launcher and host unknown-switch tests require exit code 2 and the literal rejected switch in the log.
+  Translated wording and punctuation are part of the selected resource language.
 `BuildProcessTests.ps1` proves, from a background job whose own console uses code page 437, that each named encoding
 decodes its own stream alone on both paths and that a stream without one keeps the code page. The survivor check
 follows parent processes, so a descendant that carries no marker (`ping.exe`) still counts. `build.ps1` keeps the

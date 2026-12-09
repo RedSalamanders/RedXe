@@ -7,6 +7,7 @@
 #include "Plugins/AVControl/AVControlModel.h"
 #include "Plugins/Launcher/LauncherBindings.h"
 #include "Plugins/Launcher/LauncherPaging.h"
+#include "Plugins/ProcessViewer/TelemetrySettings.h"
 #include "Plugins/StudioClock/StudioClockSettings.h"
 #include "Resources.h"
 #include "SettingsJsonText.h"
@@ -270,11 +271,11 @@ template <size_t Count> [[nodiscard]] bool HasExactKeys(yyjson_val* object, cons
     yyjson_obj_iter iterator = yyjson_obj_iter_with(object);
     while (yyjson_val* key = yyjson_obj_iter_next(&iterator))
     {
-        const char* text = yyjson_get_str(key);
-        bool matched     = false;
+        const auto text = SettingsJsonString(key);
+        bool matched    = false;
         for (size_t index = 0; index < expected.size(); ++index)
         {
-            if (text && std::strcmp(text, expected[index]) == 0 && ! seen[index])
+            if (text == expected[index] && ! seen[index])
             {
                 seen[index] = true;
                 matched     = true;
@@ -365,9 +366,9 @@ template <size_t Count> [[nodiscard]] bool HasExactKeys(yyjson_val* object, cons
 [[nodiscard]] bool IsValidStudioClockPrivate(yyjson_val* object) noexcept
 {
     yyjson_val* dateFormatValue              = yyjson_obj_get(object, "dateFormat");
-    const char* dateFormat                   = yyjson_is_str(dateFormatValue) ? yyjson_get_str(dateFormatValue) : nullptr;
+    const auto dateFormat                    = SettingsJsonString(dateFormatValue);
     StudioClock::DateFormat parsedDateFormat = StudioClock::DateFormat::DayMonthYear;
-    const bool validDateFormat               = dateFormat && StudioClock::TryParseDateFormat(dateFormat, parsedDateFormat);
+    const bool validDateFormat               = StudioClock::TryParseDateFormat(dateFormat, parsedDateFormat);
     uint32_t value                           = 0;
     return HasExactKeys(object, StudioClock::kSettingsKeys) && yyjson_is_bool(yyjson_obj_get(object, "showSecondProgress")) &&
            yyjson_is_bool(yyjson_obj_get(object, "externalDotsAlwaysOn")) && yyjson_is_bool(yyjson_obj_get(object, "showSeconds")) &&
@@ -410,12 +411,12 @@ template <size_t Count> [[nodiscard]] bool HasExactKeys(yyjson_val* object, cons
     yyjson_val* locationValue     = yyjson_obj_get(object, "location");
     yyjson_val* temperatureValue  = yyjson_obj_get(object, "temperatureUnit");
     yyjson_val* windValue         = yyjson_obj_get(object, "windUnit");
-    const char* locationMode      = yyjson_is_str(locationModeValue) ? yyjson_get_str(locationModeValue) : nullptr;
-    const char* temperatureUnit   = yyjson_is_str(temperatureValue) ? yyjson_get_str(temperatureValue) : nullptr;
-    const char* windUnit          = yyjson_is_str(windValue) ? yyjson_get_str(windValue) : nullptr;
-    const bool validLocationMode  = locationMode && (std::strcmp(locationMode, "automatic") == 0 || std::strcmp(locationMode, "manual") == 0);
-    const bool validTemperature   = temperatureUnit && (std::strcmp(temperatureUnit, "celsius") == 0 || std::strcmp(temperatureUnit, "fahrenheit") == 0);
-    const bool validWind          = windUnit && (std::strcmp(windUnit, "kmh") == 0 || std::strcmp(windUnit, "mph") == 0);
+    const auto locationMode       = SettingsJsonString(locationModeValue);
+    const auto temperatureUnit    = SettingsJsonString(temperatureValue);
+    const auto windUnit           = SettingsJsonString(windValue);
+    const bool validLocationMode  = locationMode == "automatic" || locationMode == "manual";
+    const bool validTemperature   = temperatureUnit == "celsius" || temperatureUnit == "fahrenheit";
+    const bool validWind          = windUnit == "kmh" || windUnit == "mph";
     return HasExactKeys(object, keys) && validLocationMode && yyjson_is_str(locationValue) && yyjson_get_len(locationValue) <= 128 && validTemperature &&
            validWind;
 }
@@ -476,34 +477,25 @@ template <size_t Count> [[nodiscard]] bool HasExactKeys(yyjson_val* object, cons
 
 [[nodiscard]] bool IsProcessMonitorPrivate(const JsonObjectSettings& settings) noexcept
 {
-    unique_yyjson_doc document = ParseStoredObject(settings);
-    yyjson_val* root           = document ? yyjson_doc_get_root(document.get()) : nullptr;
-    constexpr std::array keys{"groupingMode", "hideIdle", "highlightDurationMs", "sortBy", "columnMode"};
+    const auto document = ParseStoredObject(settings);
+    yyjson_val* root    = document ? yyjson_doc_get_root(document.get()) : nullptr;
     uint32_t duration   = 0;
-    yyjson_val* grpVal  = yyjson_obj_get(root, "groupingMode");
-    yyjson_val* sortVal = yyjson_obj_get(root, "sortBy");
-    yyjson_val* colVal  = yyjson_obj_get(root, "columnMode");
-    const char* grp     = yyjson_is_str(grpVal) ? yyjson_get_str(grpVal) : nullptr;
-    const char* sortBy  = yyjson_is_str(sortVal) ? yyjson_get_str(sortVal) : nullptr;
-    const char* cols    = yyjson_is_str(colVal) ? yyjson_get_str(colVal) : nullptr;
-    const bool validGrp =
-        grp && (std::strcmp(grp, "appTree") == 0 || std::strcmp(grp, "strictTree") == 0 || std::strcmp(grp, "flat") == 0 || std::strcmp(grp, "byName") == 0);
-    const bool validSort = sortBy && (std::strcmp(sortBy, "cpu") == 0 || std::strcmp(sortBy, "memory") == 0);
-    const bool validCols = cols && (std::strcmp(cols, "auto") == 0 || std::strcmp(cols, "1") == 0 || std::strcmp(cols, "2") == 0);
-    return root && HasExactKeys(root, keys) && validGrp && validSort && validCols && yyjson_is_bool(yyjson_obj_get(root, "hideIdle")) &&
-           ReadUnsigned(root, "highlightDurationMs", 300, 5000, duration);
+    using namespace TelemetrySettings;
+    return root && HasExactKeys(root, kProcessMonitorKeys) &&
+           FindChoice(SettingsJsonString(yyjson_obj_get(root, "groupingMode")), kGroupingModes) < kGroupingModes.size() &&
+           FindChoice(SettingsJsonString(yyjson_obj_get(root, "sortBy")), kSortModes) < kSortModes.size() &&
+           FindChoice(SettingsJsonString(yyjson_obj_get(root, "columnMode")), kColumnModes) < kColumnModes.size() &&
+           yyjson_is_bool(yyjson_obj_get(root, "hideIdle")) && ReadUnsigned(root, "highlightDurationMs", kMinimumHighlightMs, kMaximumHighlightMs, duration);
 }
 
 [[nodiscard]] bool IsLogGraphPrivate(const JsonObjectSettings& settings) noexcept
 {
-    unique_yyjson_doc document = ParseStoredObject(settings);
-    yyjson_val* root           = document ? yyjson_doc_get_root(document.get()) : nullptr;
-    constexpr std::array keys{"timeWindowSeconds", "yScale"};
-    uint32_t window       = 0;
-    yyjson_val* scaleVal  = yyjson_obj_get(root, "yScale");
-    const char* scale     = yyjson_is_str(scaleVal) ? yyjson_get_str(scaleVal) : nullptr;
-    const bool validScale = scale && (std::strcmp(scale, "auto") == 0 || std::strcmp(scale, "linear") == 0 || std::strcmp(scale, "log") == 0);
-    return root && HasExactKeys(root, keys) && ReadUnsigned(root, "timeWindowSeconds", 60, 1800, window) && validScale;
+    const auto document = ParseStoredObject(settings);
+    yyjson_val* root    = document ? yyjson_doc_get_root(document.get()) : nullptr;
+    uint32_t window     = 0;
+    using namespace TelemetrySettings;
+    return root && HasExactKeys(root, kLogGraphKeys) && ReadUnsigned(root, "timeWindowSeconds", kMinimumHistorySeconds, kMaximumHistorySeconds, window) &&
+           FindChoice(SettingsJsonString(yyjson_obj_get(root, "yScale")), kYScales) < kYScales.size();
 }
 
 [[nodiscard]] bool IsRankedViewerPrivate(const JsonObjectSettings& settings) noexcept
@@ -959,27 +951,18 @@ template <size_t Count> [[nodiscard]] bool HasExactKeys(yyjson_val* object, cons
     }
     // plugin, use, and backgroundColor are host-owned widget keys: a plugin persist replaces only the plugin's
     // flattened members around them.
-    const auto hostOwned = [](const char* name) noexcept
-    { return name && (std::strcmp(name, "plugin") == 0 || std::strcmp(name, "use") == 0 || std::strcmp(name, "backgroundColor") == 0); };
-    std::vector<std::string> remove;
+    const auto hostOwned         = [](std::string_view name) noexcept { return name == "plugin" || name == "use" || name == "backgroundColor"; };
     yyjson_mut_obj_iter iterator = yyjson_mut_obj_iter_with(widget);
     while (yyjson_mut_val* key = yyjson_mut_obj_iter_next(&iterator))
     {
-        const char* name = yyjson_mut_get_str(key);
-        if (name && ! hostOwned(name))
-        {
-            remove.emplace_back(name);
-        }
-    }
-    for (const std::string& name : remove)
-    {
-        yyjson_mut_obj_remove_key(widget, name.c_str());
+        if (! hostOwned({yyjson_mut_get_str(key), yyjson_mut_get_len(key)}))
+            (void)yyjson_mut_obj_iter_remove(&iterator);
     }
     yyjson_mut_obj_iter settingsIterator = yyjson_mut_obj_iter_with(settingsObject);
     while (yyjson_mut_val* key = yyjson_mut_obj_iter_next(&settingsIterator))
     {
         const char* name = yyjson_mut_get_str(key);
-        if (! name || hostOwned(name))
+        if (! name || hostOwned({name, yyjson_mut_get_len(key)}))
         {
             continue;
         }

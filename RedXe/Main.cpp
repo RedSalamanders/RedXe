@@ -1,5 +1,6 @@
 #include "Application.h"
 #include "CommandLine.h"
+#include "Common/CommandLineOutput.h"
 #include "Common/FailureReports.h"
 #include "Common/Resources.h"
 #include "CrashHandler.h"
@@ -16,21 +17,11 @@
 #include <shellapi.h>
 #include <string>
 #include <string_view>
+#include <wil/resource.h>
 #include <windows.h>
 
 namespace
 {
-struct LocalFreeDeleter
-{
-    void operator()(wchar_t** value) const noexcept
-    {
-        if (value)
-        {
-            LocalFree(value);
-        }
-    }
-};
-
 // One optional `<switch> <value>` pair; false when the switch repeats or lacks its value.
 [[nodiscard]] bool GetValueArgument(wchar_t* const* arguments, int argumentCount, std::wstring_view expected, std::wstring_view& value) noexcept
 {
@@ -52,83 +43,50 @@ struct LocalFreeDeleter
     return true;
 }
 
-enum class CrashDirectoryOverrideStatus
+[[nodiscard]] bool ReadCrashTestDirectory(wchar_t* const* arguments, int argumentCount, std::wstring_view& directory) noexcept
 {
-    NotPresent,
-    Configured,
-    Invalid,
-};
-
-CrashDirectoryOverrideStatus ConfigureCrashTestDirectoryOverride(wchar_t* const* arguments, int argumentCount, std::wstring_view probeDirectory) noexcept
-{
-    for (int index = 1; index < argumentCount; ++index)
+    for (int index = 1; index < argumentCount;)
     {
         const auto* entry = RedXeFindSwitch(arguments[index]);
-        if (! entry)
+        if (entry && entry->id == RedXeSwitch::CrashTestDirectory)
         {
-            continue;
+            if (! directory.empty())
+                return false;
+            directory = arguments[index] + std::wstring_view{entry->name}.size() + 1;
         }
-        if (entry->id == RedXeSwitch::CrashTestDirectory)
-        {
-            if (! probeDirectory.empty())
-            {
-                return CrashDirectoryOverrideStatus::Invalid;
-            }
-            const wchar_t* value = arguments[index] + std::wstring_view{entry->name}.size() + 1;
-            return SUCCEEDED(CrashHandler::SetCrashDirectoryForTesting(value)) ? CrashDirectoryOverrideStatus::Configured
-                                                                               : CrashDirectoryOverrideStatus::Invalid;
-        }
-        if (entry->valueKind == RedXeSwitchValue::Separate)
-        {
-            ++index;
-        }
+        index = RedXeNextArgument(index, argumentCount, entry);
     }
-    if (probeDirectory.empty())
-    {
-        return CrashDirectoryOverrideStatus::NotPresent;
-    }
-    return SUCCEEDED(CrashHandler::SetCrashDirectoryForTesting(probeDirectory.data())) ? CrashDirectoryOverrideStatus::Configured
-                                                                                       : CrashDirectoryOverrideStatus::Invalid;
+    return true;
 }
 
 // Command-line text (the `--help` catalog or an argument error) goes to the console this process was started from
-// (a GUI process has none of its own, so it attaches to the parent's), to a redirected stdout as UTF-8, or, without
+// (a GUI process has none of its own, so it attaches to the parent's), to a redirected stream as UTF-8, or, without
 // either, to a message box unless `quiet` (an unattended run, RedXeIsUnattendedRun) forbids one.
-void EmitCommandLineText(const std::wstring& text, bool error, bool quiet) noexcept
+void EmitCommandLineText(const std::wstring& text, bool error, bool quiet)
 {
-    HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
-    bool attached = false;
+    const DWORD stream = error ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE;
+    HANDLE output      = GetStdHandle(stream);
+    bool attached      = false;
     if (! output || output == INVALID_HANDLE_VALUE)
     {
         attached = AttachConsole(ATTACH_PARENT_PROCESS) != FALSE;
-        output   = attached ? GetStdHandle(STD_OUTPUT_HANDLE) : nullptr;
+        output   = GetStdHandle(stream);
     }
+    const auto detach = wil::scope_exit([attached]() noexcept
+    {
+        if (attached)
+            (void)FreeConsole();
+    });
     if (output && output != INVALID_HANDLE_VALUE)
     {
         DWORD mode = 0;
         if (GetConsoleMode(output, &mode))
         {
             // The parent's prompt is already on screen: start on a fresh line.
-            const std::wstring console = L"\n" + text;
-            DWORD written              = 0;
-            (void)WriteConsoleW(output, console.c_str(), static_cast<DWORD>(console.size()), &written, nullptr);
+            (void)RedXeWriteCommandLineText(output, L"\n");
         }
-        else
-        {
-            const int bytes = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
-            std::string utf8(static_cast<size_t>(bytes > 0 ? bytes : 0), '\0');
-            if (bytes > 0)
-            {
-                (void)WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), utf8.data(), bytes, nullptr, nullptr);
-                DWORD written = 0;
-                (void)WriteFile(output, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
-            }
-        }
-        if (attached)
-        {
-            FreeConsole();
-        }
-        return;
+        if (RedXeWriteCommandLineText(output, text))
+            return;
     }
     if (quiet)
     {
@@ -142,23 +100,23 @@ void EmitCommandLineText(const std::wstring& text, bool error, bool quiet) noexc
 // Route a missing or invalid value through the same terminal, redirection and unattended policy as other diagnostics.
 void ReportCommandLineError(UINT textId, bool unattended) noexcept
 {
-    const auto text = RedXeResources::LoadStringResource(nullptr, textId);
     try
     {
-        EmitCommandLineText(text + L"\n", true, unattended);
+        EmitCommandLineText(RedXeResources::LoadStringResource(nullptr, textId) + L"\n", true, unattended);
     }
     catch (...)
     {
-        OutputDebugStringW(text.c_str());
+        OutputDebugStringW(L"RedXe could not format a command-line diagnostic.\n");
     }
 }
 
 int RunApplication(HINSTANCE instance, int showCommand) noexcept
+try
 {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     int argumentCount = 0;
-    std::unique_ptr<wchar_t*, LocalFreeDeleter> arguments{CommandLineToArgvW(GetCommandLineW(), &argumentCount)};
+    const wil::unique_hlocal_ptr<wchar_t*> arguments{CommandLineToArgvW(GetCommandLineW(), &argumentCount)};
     if (! arguments)
     {
         return 1;
@@ -172,15 +130,17 @@ int RunApplication(HINSTANCE instance, int showCommand) noexcept
     // check ends it with its report instead of a dialog.
     std::wstring_view screenshotPath;
     std::wstring_view crashProbeDirectory;
+    std::wstring_view crashTestDirectory;
     const bool validCapture           = GetValueArgument(arguments.get(), argumentCount, RedXeSwitchName(RedXeSwitch::Screenshot), screenshotPath);
     const bool validCrashProbe        = GetValueArgument(arguments.get(), argumentCount, RedXeSwitchName(RedXeSwitch::CrashProbe), crashProbeDirectory);
+    const bool validCrashDirectory    = ReadCrashTestDirectory(arguments.get(), argumentCount, crashTestDirectory);
     const bool screenshotSwitch       = ! validCapture || ! screenshotPath.empty();
     const bool crashProbe             = ! validCrashProbe || ! crashProbeDirectory.empty();
     const bool crashTest              = RedXeHasSwitch(arguments.get(), argumentCount, RedXeSwitch::CrashTest);
     const bool stackOverflowCrashTest = RedXeHasSwitch(arguments.get(), argumentCount, RedXeSwitch::CrashTestStackOverflow);
     const bool workerCrashTest        = RedXeHasSwitch(arguments.get(), argumentCount, RedXeSwitch::CrashTestWorker);
     const int crashModes              = static_cast<int>(crashProbe) + crashTest + stackOverflowCrashTest + workerCrashTest;
-    const bool unattended             = RedXeIsUnattendedRun(selfTest, screenshotSwitch) || crashModes != 0;
+    const bool unattended             = RedXeIsUnattendedRun(selfTest, screenshotSwitch) || crashModes != 0 || ! crashTestDirectory.empty();
     if (unattended)
     {
         RedXeFailureReports::RouteAwayFromDialogs();
@@ -264,25 +224,19 @@ int RunApplication(HINSTANCE instance, int showCommand) noexcept
     uint32_t screenshotWidgetOrdinal     = UINT32_MAX;
     if (! screenshotDelay.empty())
     {
-        wchar_t* end               = nullptr;
-        const unsigned long parsed = std::wcstoul(screenshotDelay.data(), &end, 10);
-        if (! end || *end != L'\0' || parsed == 0 || parsed > 120'000UL)
+        if (! RedXeParseDecimal(screenshotDelay, 1, 120'000, screenshotDelayMilliseconds))
         {
             ReportCommandLineError(IDS_USAGE_CAPTURE_DELAY, unattended);
             return 2;
         }
-        screenshotDelayMilliseconds = static_cast<uint32_t>(parsed);
     }
     if (! screenshotWidget.empty())
     {
-        wchar_t* end               = nullptr;
-        const unsigned long parsed = std::wcstoul(screenshotWidget.data(), &end, 10);
-        if (! end || *end != L'\0' || parsed >= 1024UL)
+        if (! RedXeParseDecimal(screenshotWidget, 0, 1023, screenshotWidgetOrdinal))
         {
             ReportCommandLineError(IDS_USAGE_CAPTURE_WIDGET, unattended);
             return 2;
         }
-        screenshotWidgetOrdinal = static_cast<uint32_t>(parsed);
     }
     // A capture run (the self-test ignores --screenshot): unattended, and exit 8 whenever it wrote no PNG.
     const bool screenshotRun = ! screenshotPath.empty() && ! selfTest;
@@ -314,14 +268,15 @@ int RunApplication(HINSTANCE instance, int showCommand) noexcept
             }
         }
     }
-    if (! validCrashProbe || crashModes > 1)
+    if (! validCrashProbe || ! validCrashDirectory || crashModes > 1 || (! crashTestDirectory.empty() && (crashModes == 0 || crashProbe)))
     {
         ReportCommandLineError(IDS_USAGE_CRASH_PROBE, unattended);
         return 2;
     }
     if (crashModes == 1)
     {
-        if (ConfigureCrashTestDirectoryOverride(arguments.get(), argumentCount, crashProbeDirectory) != CrashDirectoryOverrideStatus::Configured)
+        const auto directory = crashProbe ? crashProbeDirectory : crashTestDirectory;
+        if (directory.empty() || FAILED(CrashHandler::SetCrashDirectoryForTesting(directory.data())))
         {
             ReportCommandLineError(IDS_USAGE_CRASH_PROBE, true);
             return 2;
@@ -424,6 +379,11 @@ int RunApplication(HINSTANCE instance, int showCommand) noexcept
         RedXeResources::MessageBoxResource(nullptr, nullptr, message, IDS_PRODUCT_TITLE, MB_OK | MB_ICONERROR);
     }
     return exitCode;
+}
+catch (...)
+{
+    OutputDebugStringW(L"RedXe could not complete its startup or command-line operation.\n");
+    return 1;
 }
 
 int RunWithCrashBoundary(HINSTANCE instance, int showCommand) noexcept

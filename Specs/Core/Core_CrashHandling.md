@@ -85,11 +85,9 @@ before presenting a one-shot prompt. The prompt MUST identify the saved dump whe
 offer to open the crash directory. Opening the directory requires an explicit user choice; RedXe MUST NOT execute or
 open a path read from the marker itself.
 
-The titled and fullscreen windows own the prompt, which follows their show. A dock MUST NOT own it: the bar is shown
-without activation and presents nothing until the frame loop runs, so an owned prompt would stand over a topmost bar
-with no frame and, when it closes, activate the bar, which keeps an autohide bar revealed with the keyboard focus. For
-a dock the prompt has no owner and is answered before the bar is shown (`Specs/UI/UI_Windowing.md`
-"Window").
+Ordinary titled and fullscreen windows own the prompt after their show. A dock or isolated XENEON tool window
+shows the unowned prompt before the window appears. Dismissal of an owned prompt would activate that topmost
+window and keep an autohide dock revealed while it held keyboard focus. Hidden startup leaves the marker pending.
 
 The settings directory watcher MUST start after this prompt returns. The watcher startup catch-up notification MUST
 reconcile settings edits made while the prompt was open without permitting live reload to run inside the prompt's
@@ -165,5 +163,5 @@ test. ARM64 cross-build validation is sufficient on an x64 host; running ARM64 b
 
 The previous-crash notice has no automated check, because self-tests MUST NOT show or consume the user's marker and
 the prompt takes the foreground. A change to it requires a manual launch with a marker in the normal crash
-directory: for a dock, the prompt appears with no bar on screen, and after it closes the bar appears without taking
-the focus and an autohide bar collapses after its hide delay.
+directory. A dock or isolated XENEON shows the prompt first and then shows its window without taking focus.
+An autohide bar collapses after its hide delay.

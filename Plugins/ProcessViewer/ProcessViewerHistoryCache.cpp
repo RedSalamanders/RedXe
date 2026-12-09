@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
+#include <wil/resource.h>
 #include <windows.h>
 
 namespace ProcessViewerCache
@@ -69,7 +71,7 @@ TelemetryHistoryCacheStore g_cacheStore{};
     return kFreq;
 }
 
-void ApplySharedMetadata(CachedLogGraphSnapshot& dst, LogGraphKind kind, const SharedMetricSample& sample, double tertiary, bool tertiaryValid) noexcept
+void ApplySharedMetadata(CachedLogGraphSnapshot& dst, const SharedMetricSample& sample, double tertiary, bool tertiaryValid) noexcept
 {
     dst.primaryCurr    = sample.primary;
     dst.primaryValid   = sample.primaryValid;
@@ -78,14 +80,6 @@ void ApplySharedMetadata(CachedLogGraphSnapshot& dst, LogGraphKind kind, const S
     dst.tertiaryCurr   = tertiary;
     dst.tertiaryValid  = tertiaryValid;
     dst.edgeStartQpc   = sample.qpcTicks;
-    if (sample.primaryValid)
-    {
-        dst.observedPeak = std::max(dst.observedPeak, sample.primary);
-    }
-    if (sample.secondaryValid && kind == LogGraphKind::NetworkGraph)
-    {
-        dst.observedPeak = std::max(dst.observedPeak, sample.secondary);
-    }
     if (sample.hasLogicalCores)
     {
         dst.logicalCores = sample.logicalCores;
@@ -114,24 +108,6 @@ void ApplySharedMetadata(CachedLogGraphSnapshot& dst, LogGraphKind kind, const S
     {
         dst.powerSourceKind = sample.powerSourceKind;
     }
-}
-
-[[nodiscard]] uint8_t BuildValidMask(bool pOk, bool sOk, bool tOk) noexcept
-{
-    uint8_t mask = 0;
-    if (pOk)
-    {
-        mask |= CachedTracePoint::kPrimaryValid;
-    }
-    if (sOk)
-    {
-        mask |= CachedTracePoint::kSecondaryValid;
-    }
-    if (tOk)
-    {
-        mask |= CachedTracePoint::kTertiaryValid;
-    }
-    return mask;
 }
 
 [[nodiscard]] uint64_t MixHashBytes(uint64_t hash, const uint8_t* bytes, size_t count) noexcept
@@ -169,7 +145,8 @@ uint64_t HashBytes(const void* data, size_t sizeBytes) noexcept
 void ResetAll() noexcept
 {
     AcquireSRWLockExclusive(&g_cacheLock);
-    g_cacheStore = TelemetryHistoryCacheStore{};
+    std::destroy_at(&g_cacheStore);
+    std::construct_at(&g_cacheStore);
     ReleaseSRWLockExclusive(&g_cacheLock);
 }
 
@@ -213,8 +190,8 @@ void AppendSharedMetricSample(LogGraphKind kind, uintptr_t hostKey, const Shared
         return;
     }
 
-    const int64_t halfSecondQpc = QueryQpcFreqCached() / 2;
-    AcquireSRWLockExclusive(&g_cacheLock);
+    const int64_t secondQpc = QueryQpcFreqCached();
+    const auto lock         = wil::AcquireSRWLockExclusive(&g_cacheLock);
     LogGraphCacheSlot& slot = g_cacheStore.logGraphs[idx];
     if (slot.hostKey != hostKey)
     {
@@ -225,50 +202,33 @@ void AppendSharedMetricSample(LogGraphKind kind, uintptr_t hostKey, const Shared
     CachedLogGraphSnapshot& dst = slot.snapshot;
     const bool tValid           = sample.tertiaryValid || (kind == LogGraphKind::CpuGraph && dst.tertiaryValid);
     const double tVal           = sample.tertiaryValid ? sample.tertiary : dst.tertiaryCurr;
+    const CachedTracePoint point{sample.qpcTicks,
+                                 sample.primaryValid ? static_cast<float>(sample.primary) : CachedTracePoint::kUnavailable,
+                                 sample.secondaryValid ? static_cast<float>(sample.secondary) : CachedTracePoint::kUnavailable};
 
     if (slot.populated && dst.count > 0)
     {
-        if (sample.priority == slot.lastPriority && sample.sequence != 0 && slot.hasSequence && slot.lastSequence == sample.sequence)
-        {
-            ReleaseSRWLockExclusive(&g_cacheLock);
+        if (sample.qpcTicks < slot.lastQpcTicks ||
+            (sample.priority == slot.lastPriority && sample.sequence != 0 && slot.hasSequence && slot.lastSequence == sample.sequence))
             return;
-        }
-        if (sample.qpcTicks >= slot.lastQpcTicks && (sample.qpcTicks - slot.lastQpcTicks) < halfSecondQpc)
+        const auto elapsed = sample.qpcTicks - slot.lastQpcTicks;
+        if (sample.priority < slot.lastPriority && elapsed <= secondQpc)
+            return;
+        if (sample.priority > slot.lastPriority && elapsed < secondQpc / 2)
         {
-            if (sample.priority < slot.lastPriority)
-            {
-                ReleaseSRWLockExclusive(&g_cacheLock);
-                return;
-            }
-            if (sample.priority > slot.lastPriority)
-            {
-                const uint32_t latestIdx = (dst.head + dst.count - 1U) % kLogGraphMaxSamples;
-                dst.ring[latestIdx]      = CachedTracePoint{
-                    sample.qpcTicks,
-                    static_cast<float>(sample.primary),
-                    static_cast<float>(sample.secondary),
-                    static_cast<float>(tVal),
-                    BuildValidMask(sample.primaryValid, sample.secondaryValid, tValid),
-                };
-                ApplySharedMetadata(dst, kind, sample, tVal, tValid);
-                slot.lastSequence = sample.sequence;
-                slot.hasSequence  = (sample.sequence != 0);
-                slot.lastQpcTicks = sample.qpcTicks;
-                slot.lastPriority = sample.priority;
-                ReleaseSRWLockExclusive(&g_cacheLock);
-                return;
-            }
+            const uint32_t latestIdx = (dst.head + dst.count - 1U) % kLogGraphMaxSamples;
+            dst.ring[latestIdx]      = point;
+            ApplySharedMetadata(dst, sample, tVal, tValid);
+            slot.lastSequence = sample.sequence;
+            slot.hasSequence  = (sample.sequence != 0);
+            slot.lastQpcTicks = sample.qpcTicks;
+            slot.lastPriority = sample.priority;
+            return;
         }
     }
 
     const uint32_t writeIdx = (dst.head + dst.count) % kLogGraphMaxSamples;
-    dst.ring[writeIdx]      = CachedTracePoint{
-        sample.qpcTicks,
-        static_cast<float>(sample.primary),
-        static_cast<float>(sample.secondary),
-        static_cast<float>(tVal),
-        BuildValidMask(sample.primaryValid, sample.secondaryValid, tValid),
-    };
+    dst.ring[writeIdx]      = point;
     if (dst.count < kLogGraphMaxSamples)
     {
         ++dst.count;
@@ -280,14 +240,13 @@ void AppendSharedMetricSample(LogGraphKind kind, uintptr_t hostKey, const Shared
 
     dst.primaryEdgeStart   = dst.primaryValid ? dst.primaryCurr : sample.primary;
     dst.secondaryEdgeStart = dst.secondaryValid ? dst.secondaryCurr : sample.secondary;
-    ApplySharedMetadata(dst, kind, sample, tVal, tValid);
+    ApplySharedMetadata(dst, sample, tVal, tValid);
 
     slot.lastSequence = sample.sequence;
     slot.hasSequence  = (sample.sequence != 0);
     slot.lastQpcTicks = sample.qpcTicks;
     slot.lastPriority = sample.priority;
     slot.populated    = true;
-    ReleaseSRWLockExclusive(&g_cacheLock);
 }
 
 void UpdateSharedCpuThermal(uintptr_t hostKey, double maxTempC) noexcept

@@ -44,11 +44,14 @@ HRESULT Renderer::Initialize(HWND window, bool forceWarp, DashboardHost& dashboa
         return HRESULT_FROM_WIN32(GetLastError());
     }
 
-    _window        = window;
-    _forceWarp     = forceWarp;
-    _dashboardHost = &dashboardHost;
-    _dpi           = dpi;
-    return CreateDeviceResources();
+    _window              = window;
+    _forceWarp           = forceWarp;
+    _dashboardHost       = &dashboardHost;
+    _dpi                 = dpi;
+    const HRESULT result = CreateDeviceResources();
+    if (FAILED(result))
+        Shutdown();
+    return result;
 }
 
 void Renderer::SetDockPresentation(bool enabled, UINT width, UINT height) noexcept
@@ -61,14 +64,15 @@ void Renderer::SetDockPresentation(bool enabled, UINT width, UINT height) noexce
 void Renderer::Shutdown() noexcept
 {
     ReleaseDeviceResources();
-    _window                  = nullptr;
-    _dashboardHost           = nullptr;
-    _transitionDashboardHost = nullptr;
-    _forceWarp               = false;
-    _recoveryWarp            = false;
-    _recoveryAttempts        = 0;
-    _lastPresentResult       = E_UNEXPECTED;
-    _lastPresentationOutcome = PresentationOutcome::Skipped;
+    _window                    = nullptr;
+    _dashboardHost             = nullptr;
+    _transitionDashboardHost   = nullptr;
+    _forceWarp                 = false;
+    _recoveryWarp              = false;
+    _recoveryAttempts          = 0;
+    _lastPresentResult         = E_UNEXPECTED;
+    _lastPresentationOutcome   = PresentationOutcome::Skipped;
+    _lastFramePresentAttempted = false;
 #if defined(REDXE_HOST_PLUGIN_TESTS)
     _presentResultOverride.reset();
 #endif
@@ -813,7 +817,15 @@ HRESULT Renderer::CreateRenderTarget(UINT width, UINT height) noexcept
     _width     = width;
     _height    = height;
     _suspended = false;
-    return UpdateCachedViewports();
+    result     = UpdateCachedViewports();
+    if (FAILED(result))
+    {
+        _renderTarget.reset();
+        _width     = 0;
+        _height    = 0;
+        _suspended = true;
+    }
+    return result;
 }
 
 #if defined(_DEBUG)
@@ -1115,33 +1127,40 @@ HRESULT Renderer::Resize(UINT width, UINT height) noexcept
         return S_OK;
     }
 
-    if (_dockPresentation)
-    {
-        // The dock is only ever resized to its full bar; a later device rebuild recreates the buffer at this size.
-        _dockWidth  = width;
-        _dockHeight = height;
-    }
     if (width == _width && height == _height && _renderTarget)
     {
         _suspended = false;
         return S_OK;
     }
 
+    const UINT previousWidth  = _width;
+    const UINT previousHeight = _height;
     _context->OMSetRenderTargets(0, nullptr, nullptr);
     _renderTarget.reset();
+    _width               = 0;
+    _height              = 0;
+    _suspended           = true;
     const HRESULT result = _swapChain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, kSwapChainFlags);
-    if (IsDeviceLost(result))
+    if (FAILED(result) && ! IsDeviceLost(result))
     {
-        return RecoverDevice(result);
-    }
-    if (FAILED(result))
-    {
+        // The failed resize left the original buffers in place. Restore their target when one was active.
+        if (previousWidth != 0 && previousHeight != 0)
+            (void)CreateRenderTarget(previousWidth, previousHeight);
         return result;
     }
 
+    if (_dockPresentation)
+    {
+        // The dock resizes to its full bar. A device rebuild uses that size even while the client is the strip.
+        _dockWidth  = width;
+        _dockHeight = height;
+    }
+    if (IsDeviceLost(result))
+        return RecoverDevice(result);
     ++_swapChainGeneration;
 
-    return CreateRenderTarget(width, height);
+    const HRESULT targetResult = CreateRenderTarget(width, height);
+    return IsDeviceLost(targetResult) ? RecoverDevice(targetResult) : targetResult;
 }
 
 HRESULT Renderer::RefreshLayout() noexcept
@@ -1155,10 +1174,11 @@ HRESULT Renderer::PrepareWidgets(size_t observedWidget, bool* observedChanged, u
         *observedChanged = false;
     if (changedWidgets)
         *changedWidgets = 0;
-    // A hidden autohide dock presents one grip frame with no widget work: preparation is suppressed like any other
-    // hidden frame.
-    if (_suspended || _hostChromeState.dockHidden)
+    if (_suspended)
         return S_FALSE;
+    // The hidden dock has a grip frame ready to draw without preparing its widgets.
+    if (_hostChromeState.dockHidden)
+        return S_OK;
     if (! _context || ! _dashboardHost || ! _gpuWidgetsDeviceReady)
         return E_UNEXPECTED;
     bool unbound       = false;
@@ -1236,6 +1256,7 @@ HRESULT Renderer::PrepareWidgets(size_t observedWidget, bool* observedChanged, u
 
 HRESULT Renderer::Render(float elapsedSeconds, float deltaSeconds, PresentationOutcome* outcome) noexcept
 {
+    _lastFramePresentAttempted      = false;
     const auto publishOutcome       = wil::scope_exit([this, outcome]() noexcept
     {
         if (outcome)
@@ -1458,6 +1479,7 @@ RECT Renderer::RaisedContentRect() const noexcept
 
 HRESULT Renderer::PresentFrame() noexcept
 {
+    _lastFramePresentAttempted = true;
 #if defined(REDXE_HOST_PLUGIN_TESTS)
     _lastPresentResult = _presentResultOverride ? *_presentResultOverride : _swapChain->Present(1, 0);
 #else
@@ -1533,7 +1555,6 @@ void Renderer::ReleaseDeviceResources() noexcept
     if (_context)
     {
         _context->ClearState();
-        _context->Flush();
     }
     NotifyDeviceLost();
 
@@ -1541,6 +1562,11 @@ void Renderer::ReleaseDeviceResources() noexcept
     _renderTarget.reset();
     _frameLatencyWaitable.reset();
     _swapChain.reset();
+    if (_context)
+    {
+        // Release the back buffer and swap chain before flushing their deferred destruction.
+        _context->Flush();
+    }
     _context1.reset();
     _context.reset();
     _device.reset();

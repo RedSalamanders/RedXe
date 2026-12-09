@@ -4,8 +4,11 @@
 #include "LogTraceGpu.h"
 #include "PlugInterfaces/Data.h"
 #include "PlugInterfaces/FactoryImpl.h"
+#include "ProcessViewer.Tests.Contract.h"
 #include "ProcessViewerHistoryCache.h"
+#include "ViewerData.h"
 #include "ViewerGpu.h"
+#include "ViewerOptions.h"
 
 #include <algorithm>
 #include <array>
@@ -28,16 +31,16 @@
 
 namespace
 {
-constexpr char kSystemDataPluginId[]           = "builtin.system-data";
-constexpr uint32_t kRingCapacity               = ProcessViewerCache::kLogGraphMaxSamples;
-constexpr uint32_t kMaxSplinePoints            = 1024;
+constexpr char kSystemDataPluginId[] = "builtin.system-data";
+constexpr uint32_t kRingCapacity     = ProcessViewerCache::kLogGraphMaxSamples;
+constexpr uint32_t kMaxSplinePoints  = kRingCapacity + 32U;
+constexpr uint32_t kMaxGridTicks     = 64;
+// Two filled ribbons at 12 vertices per segment, both level pointers, and up to 67 grid quads.
+static_assert(2U * (kMaxSplinePoints - 1U) * 12U + 2U * 12U + (kMaxGridTicks + 3U) * 6U <= kTraceMaxVertices);
 constexpr float kPanelInset                    = 4.0f;
 constexpr float kPadFloorPx                    = 10.0f;
 constexpr float kHairline                      = 0.22f;
 constexpr float kMuted                         = 0.62f;
-constexpr float kTextR                         = 0.92f;
-constexpr float kTextG                         = 0.92f;
-constexpr float kTextB                         = 0.94f;
 constexpr double kLogKneeSeconds               = kLogTraceDefaultKneeSeconds;
 constexpr double kEdgeEaseSeconds              = 0.25;
 constexpr double kNetLogFloorBytes             = 1024.0;
@@ -45,31 +48,18 @@ constexpr uint64_t kIfOperStatusUp             = 1;
 constexpr uint64_t kMediaConnectStateConnected = 1;
 constexpr uint64_t kIfTypeSoftwareLoopback     = 24;
 
-struct PanelColor final
-{
-    float r = 0.0f;
-    float g = 0.0f;
-    float b = 0.0f;
-};
+using ViewerOptions::PanelColor;
 
-[[nodiscard]] PanelColor PanelColorFromOptions(const RedXeFactoryOptions* options) noexcept
-{
-    const uint32_t rgb = RedXeBackgroundRgb(options);
-    return {static_cast<float>((rgb >> 16U) & 0xFFU) / 255.0f, static_cast<float>((rgb >> 8U) & 0xFFU) / 255.0f, static_cast<float>(rgb & 0xFFU) / 255.0f};
-}
-
-[[nodiscard]] bool ParseQuotedString(std::string_view value, std::string_view& out) noexcept
-{
-    if (value.size() < 2 || value.front() != '"' || value.back() != '"')
-    {
-        return false;
-    }
-    out = value.substr(1, value.size() - 2);
-    return true;
-}
+#if defined(ENABLE_TESTS)
+int64_t g_graphTestQpc = 0;
+#endif
 
 [[nodiscard]] int64_t QueryQpcNow() noexcept
 {
+#if defined(ENABLE_TESTS)
+    if (g_graphTestQpc != 0)
+        return g_graphTestQpc;
+#endif
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
     return now.QuadPart;
@@ -82,31 +72,11 @@ struct PanelColor final
     return freq.QuadPart > 0 ? static_cast<double>(freq.QuadPart) : 10000000.0;
 }
 
-[[nodiscard]] float SmootherStep(float t) noexcept
-{
-    t = std::clamp(t, 0.0f, 1.0f);
-    return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
-}
+using ProcessViewerData::SmootherStep;
 
-[[nodiscard]] bool TakeU64(const RedXeDataValue& value, uint64_t& out) noexcept
-{
-    if (value.valueType != RedXeDataValueTypeUInt64 || value.quality != RedXeDataQualityGood)
-    {
-        return false;
-    }
-    out = value.uint64Value;
-    return true;
-}
-
-[[nodiscard]] bool TakeF64(const RedXeDataValue& value, double& out) noexcept
-{
-    if (value.valueType != RedXeDataValueTypeFloat64 || value.quality != RedXeDataQualityGood || ! std::isfinite(value.float64Value))
-    {
-        return false;
-    }
-    out = value.float64Value;
-    return true;
-}
+using ProcessViewerData::RowValues;
+using ProcessViewerData::TakeF64;
+using ProcessViewerData::TakeU64;
 
 [[nodiscard]] bool ContainsInsensitive(const wchar_t* text, uint32_t characters, const wchar_t* needle) noexcept
 {
@@ -127,13 +97,6 @@ struct PanelColor final
         }
     }
     return false;
-}
-
-[[nodiscard]] bool IsFilterAdapterName(const wchar_t* text, uint32_t characters) noexcept
-{
-    return ContainsInsensitive(text, characters, L"WFP") || ContainsInsensitive(text, characters, L"QoS Packet") ||
-           ContainsInsensitive(text, characters, L"Native MAC") || ContainsInsensitive(text, characters, L"Lightweight Filter") ||
-           ContainsInsensitive(text, characters, L"LightWeight Filter") || ContainsInsensitive(text, characters, L"Kernel Debug");
 }
 
 void FormatBitsPerSecond(wchar_t* buffer, uint32_t capacity, double bytesPerSec, bool available) noexcept
@@ -188,10 +151,8 @@ struct TracePointSample final
     int64_t qpcTicks    = 0;
     double primary      = 0.0;
     double secondary    = 0.0;
-    double tertiary     = 0.0;
     bool primaryValid   = false;
     bool secondaryValid = false;
-    bool tertiaryValid  = false;
 };
 
 struct GraphState final
@@ -218,7 +179,6 @@ struct GraphState final
     uint64_t memCachedBytes    = 0;
     double commitPercent       = 0.0;
     bool commitValid           = false;
-    double observedPeak        = 0.0;
     uint32_t activeInterfaces  = 0;
     uint64_t powerSourceKind   = 0;
 };
@@ -305,11 +265,9 @@ public:
 
     [[nodiscard]] HRESULT Initialize(IRedXeDataProvider& provider) noexcept
     {
-        _state     = std::make_unique<GraphState>();
-        _quadList  = std::make_unique<ViewerDrawList>();
-        _traceList = std::make_unique<TraceDrawList>();
-        _scratch   = std::make_unique<LogGraphScratch>();
-        if (! _state || ! _quadList || ! _traceList || ! _scratch)
+        _state.reset(new (std::nothrow) GraphState);
+        _scratch.reset(new (std::nothrow) LogGraphScratch);
+        if (! _state || ! _scratch)
         {
             return E_OUTOFMEMORY;
         }
@@ -436,9 +394,8 @@ public:
         return S_OK;
     }
 
-    HRESULT STDMETHODCALLTYPE SetRaised(BOOL raised) noexcept override
+    HRESULT STDMETHODCALLTYPE SetRaised(BOOL) noexcept override
     {
-        _raised = raised != FALSE;
         return S_OK;
     }
 
@@ -480,8 +437,8 @@ public:
         {
             return E_NOTIMPL;
         }
-        HRESULT result = ViewerGpuAcquire(context->device);
-        if (SUCCEEDED(result))
+        HRESULT result = ViewerGpuAcquire(context->device, _gpuHeld.load(std::memory_order_acquire));
+        if (result == S_OK)
         {
             result = LogTraceGpuAcquire(context->device);
             if (FAILED(result))
@@ -490,7 +447,6 @@ public:
                 return result;
             }
             _gpuHeld.store(true, std::memory_order_release);
-            _staticGlyphsPrepared = false;
         }
         return result;
     }
@@ -502,7 +458,6 @@ public:
             LogTraceGpuRelease();
             ViewerGpuRelease();
         }
-        _staticGlyphsPrepared = false;
     }
 
     HRESULT STDMETHODCALLTYPE OnTargetSizeChanged(const RedXeGpuTargetSizeContext* context) noexcept override
@@ -528,25 +483,8 @@ public:
         {
             return E_UNEXPECTED;
         }
-        if (_staticGlyphsPrepared)
-        {
-            return S_FALSE;
-        }
-        ViewerGpuResources* resources = ViewerGpuGet();
-        if (! resources)
-        {
-            return E_UNEXPECTED;
-        }
-        const auto releaseFonts           = wil::scope_exit([resources]() noexcept { resources->ReleasePreparationFonts(); });
-        constexpr wchar_t kCommonGlyphs[] = L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.,:/%-\u00B0\u00B7 ";
-        HRESULT res                       = resources->EnsureGlyphs(kCommonGlyphs, static_cast<uint32_t>(wcslen(kCommonGlyphs)));
-        if (FAILED(res))
-        {
-            return res;
-        }
-        resources->UploadDirtyGlyphs();
-        _staticGlyphsPrepared = true;
-        return S_OK;
+        // Graph labels use the ASCII, degree and middle dot glyphs reserved by ViewerGpu.
+        return S_FALSE;
     }
 
     HRESULT STDMETHODCALLTYPE Render(const RedXeGpuFrameContext* context) noexcept override
@@ -564,6 +502,8 @@ public:
         {
             return S_OK;
         }
+        if (! _gpuHeld.load(std::memory_order_acquire))
+            return E_UNEXPECTED;
         ViewerGpuResources* viewerGpu = ViewerGpuGet();
         if (! viewerGpu)
         {
@@ -574,18 +514,20 @@ public:
         const float height   = static_cast<float>(frame.heightPixels);
         const int64_t nowQpc = QueryQpcNow();
 
-        _quadList->Reset();
-        _traceList->Reset();
+        ViewerDrawList& quads = viewerGpu->DrawScratch();
+        TraceDrawList& trace  = LogTraceDrawScratch();
+        quads.Reset();
+        trace.Reset();
 
         AcquireSRWLockShared(&_lock);
-        BuildFrame(*viewerGpu, *_quadList, *_traceList, width, height, frame.dpi, nowQpc);
+        BuildFrame(*viewerGpu, quads, trace, width, height, frame.dpi, nowQpc, context->viewId == 1);
         ReleaseSRWLockShared(&_lock);
 
         // Draw chrome + typography first, then overlay logarithmic traces & grid inside plot box
-        HRESULT res = viewerGpu->Render(context->deviceContext, width, height, *_quadList);
-        if (SUCCEEDED(res) && _traceList->Count() >= 3)
+        HRESULT res = viewerGpu->Render(context->deviceContext, width, height, quads);
+        if (SUCCEEDED(res) && trace.Count() >= 3)
         {
-            res = LogTraceGpuRender(context->deviceContext, width, height, *_traceList);
+            res = LogTraceGpuRender(context->deviceContext, width, height, trace);
         }
         return res;
     }
@@ -597,7 +539,7 @@ private:
         {
             return;
         }
-        auto cacheScratch = std::make_unique<ProcessViewerCache::CachedLogGraphSnapshot>();
+        const auto cacheScratch = std::unique_ptr<ProcessViewerCache::CachedLogGraphSnapshot>{new (std::nothrow) ProcessViewerCache::CachedLogGraphSnapshot};
         if (! cacheScratch)
         {
             return;
@@ -608,7 +550,6 @@ private:
             return;
         }
         GraphState& st        = *_state;
-        st                    = GraphState{};
         st.count              = std::min(src.count, kRingCapacity);
         st.head               = src.head % kRingCapacity;
         st.primaryCurr        = src.primaryCurr;
@@ -628,29 +569,27 @@ private:
         st.memCachedBytes     = src.memCachedBytes;
         st.commitPercent      = src.commitPercent;
         st.commitValid        = src.commitValid;
-        st.observedPeak       = src.observedPeak;
         st.activeInterfaces   = src.activeInterfaces;
         st.powerSourceKind    = src.powerSourceKind;
-        for (uint32_t i = 0; i < kRingCapacity; ++i)
+        for (uint32_t i = 0; i < st.count; ++i)
         {
-            const ProcessViewerCache::CachedTracePoint& pt = src.ring[i];
-            st.ring[i]                                     = TracePointSample{
+            const uint32_t index                           = (st.head + i) % kRingCapacity;
+            const ProcessViewerCache::CachedTracePoint& pt = src.ring[index];
+            st.ring[index]                                 = TracePointSample{
                 pt.qpcTicks,
                 static_cast<double>(pt.primary),
                 static_cast<double>(pt.secondary),
-                static_cast<double>(pt.tertiary),
                 pt.PrimaryValid(),
                 pt.SecondaryValid(),
-                pt.TertiaryValid(),
             };
         }
     }
 
-    void PushSample(double primary, bool pOk, double secondary, bool sOk, double tertiary, bool tOk, int64_t nowQpc) noexcept
+    void PushSample(double primary, bool pOk, double secondary, bool sOk, int64_t nowQpc) noexcept
     {
         GraphState& st     = *_state;
         const uint32_t idx = (st.head + st.count) % kRingCapacity;
-        st.ring[idx]       = TracePointSample{nowQpc, primary, secondary, tertiary, pOk, sOk, tOk};
+        st.ring[idx]       = TracePointSample{nowQpc, primary, secondary, pOk, sOk};
         if (st.count < kRingCapacity)
         {
             ++st.count;
@@ -665,17 +604,7 @@ private:
         st.primaryValid       = pOk;
         st.secondaryCurr      = secondary;
         st.secondaryValid     = sOk;
-        st.tertiaryCurr       = tertiary;
-        st.tertiaryValid      = tOk;
         st.edgeStartQpc       = nowQpc;
-        if (pOk)
-        {
-            st.observedPeak = std::max(st.observedPeak, primary);
-        }
-        if (sOk && _kind == LogGraphKind::NetworkGraph)
-        {
-            st.observedPeak = std::max(st.observedPeak, secondary);
-        }
     }
 
     [[nodiscard]] HRESULT IngestCpu(const RedXeDataSnapshot* snapshot, int64_t nowQpc) noexcept
@@ -684,30 +613,30 @@ private:
         {
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
-        const RedXeDataRow& row = snapshot->rows[0];
-        if (row.sizeBytes != sizeof(RedXeDataRow) || ! row.values || row.valueCount < 11)
+        const RedXeDataValue* values = RowValues(snapshot->rows[0], 11);
+        if (! values)
         {
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
         double total        = 0.0;
         double kernel       = 0.0;
-        const bool pOk      = TakeF64(row.values[0], total);
-        const bool kOk      = TakeF64(row.values[2], kernel);
+        const bool pOk      = TakeF64(values[0], total);
+        const bool kOk      = TakeF64(values[2], kernel);
         uint64_t cores      = 0;
         uint64_t mhz        = 0;
-        const bool hasCores = TakeU64(row.values[6], cores);
+        const bool hasCores = TakeU64(values[6], cores);
         if (hasCores)
         {
             _state->logicalCores = cores;
         }
-        const bool hasMhz = TakeU64(row.values[10], mhz);
+        const bool hasMhz = TakeU64(values[10], mhz);
         if (hasMhz)
         {
             _state->freqMhz = mhz;
         }
         const double clampedTotal  = std::clamp(total, 0.0, 100.0);
         const double clampedKernel = std::clamp(kernel, 0.0, 100.0);
-        PushSample(clampedTotal, pOk, clampedKernel, kOk, _state->tertiaryCurr, _state->tertiaryValid, nowQpc);
+        PushSample(clampedTotal, pOk, clampedKernel, kOk, nowQpc);
 
         ProcessViewerCache::SharedMetricSample shared{};
         shared.qpcTicks        = nowQpc;
@@ -737,11 +666,10 @@ private:
         bool hasTemp   = false;
         for (uint32_t i = 0; i < snapshot->rowCount; ++i)
         {
-            const RedXeDataRow& r = snapshot->rows[i];
-            if (r.sizeBytes == sizeof(RedXeDataRow) && r.values && r.valueCount >= 4)
+            if (const RedXeDataValue* values = RowValues(snapshot->rows[i], 4))
             {
                 double t = 0.0;
-                if (TakeF64(r.values[3], t) && t > 0.0 && t < 150.0)
+                if (TakeF64(values[3], t) && t > 0.0 && t < 150.0)
                 {
                     maxTemp = hasTemp ? std::max(maxTemp, t) : t;
                     hasTemp = true;
@@ -763,8 +691,8 @@ private:
         {
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
-        const RedXeDataRow& row = snapshot->rows[0];
-        if (row.sizeBytes != sizeof(RedXeDataRow) || ! row.values || row.valueCount < 8)
+        const RedXeDataValue* values = RowValues(snapshot->rows[0], 8);
+        if (! values)
         {
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
@@ -774,12 +702,12 @@ private:
         uint64_t cLimitB = 0;
         uint64_t cUsedB  = 0;
         uint64_t cachedB = 0;
-        const bool okTot = TakeU64(row.values[0], totalB);
-        const bool okAvl = TakeU64(row.values[1], availB);
-        const bool okUse = TakeU64(row.values[2], usedB);
-        (void)TakeU64(row.values[3], cUsedB);
-        (void)TakeU64(row.values[4], cLimitB);
-        (void)TakeU64(row.values[6], cachedB);
+        const bool okTot = TakeU64(values[0], totalB);
+        const bool okAvl = TakeU64(values[1], availB);
+        const bool okUse = TakeU64(values[2], usedB);
+        (void)TakeU64(values[3], cUsedB);
+        (void)TakeU64(values[4], cLimitB);
+        (void)TakeU64(values[6], cachedB);
 
         if (okTot && totalB > 0)
         {
@@ -792,7 +720,7 @@ private:
             _state->memCachedBytes    = cachedB;
             _state->commitPercent     = std::clamp(cPct, 0.0, 100.0);
             _state->commitValid       = cLimitB > 0;
-            PushSample(pct, true, _state->commitPercent, cLimitB > 0, 0.0, false, nowQpc);
+            PushSample(pct, true, _state->commitPercent, cLimitB > 0, nowQpc);
 
             ProcessViewerCache::SharedMetricSample shared{};
             shared.qpcTicks          = nowQpc;
@@ -820,21 +748,21 @@ private:
         {
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
-        const RedXeDataRow& row = snapshot->rows[0];
-        if (row.sizeBytes != sizeof(RedXeDataRow) || ! row.values || row.valueCount < 5)
+        const RedXeDataValue* values = RowValues(snapshot->rows[0], 5);
+        if (! values)
         {
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
         double pkgW    = 0.0;
         double corW    = 0.0;
         uint64_t sk    = 0;
-        const bool pOk = TakeF64(row.values[0], pkgW);
-        const bool cOk = TakeF64(row.values[1], corW);
-        (void)TakeU64(row.values[3], sk);
+        const bool pOk = TakeF64(values[0], pkgW);
+        const bool cOk = TakeF64(values[1], corW);
+        (void)TakeU64(values[3], sk);
         _state->powerSourceKind = sk;
         const double clampedPkg = std::max(0.0, pkgW);
         const double clampedCor = std::max(0.0, corW);
-        PushSample(clampedPkg, pOk, clampedCor, cOk, 0.0, false, nowQpc);
+        PushSample(clampedPkg, pOk, clampedCor, cOk, nowQpc);
 
         ProcessViewerCache::SharedMetricSample shared{};
         shared.qpcTicks           = nowQpc;
@@ -860,32 +788,34 @@ private:
         double txRateSum  = 0.0;
         uint32_t upCount  = 0;
         bool anyAvailable = false;
+        bool hasValidRow  = false;
         for (uint32_t i = 0; i < snapshot->rowCount; ++i)
         {
-            const RedXeDataRow& r = snapshot->rows[i];
-            if (r.sizeBytes != sizeof(RedXeDataRow) || ! r.values || r.valueCount < 13)
+            const RedXeDataValue* values = RowValues(snapshot->rows[i], 13);
+            if (! values)
             {
                 continue;
             }
-            if ((r.values[1].valueType == RedXeDataValueTypeUtf16 && r.values[1].quality == RedXeDataQualityGood &&
-                 IsFilterAdapterName(r.values[1].utf16Value, r.values[1].utf16Characters)) ||
-                (r.values[2].valueType == RedXeDataValueTypeUtf16 && r.values[2].quality == RedXeDataQualityGood &&
-                 IsFilterAdapterName(r.values[2].utf16Value, r.values[2].utf16Characters)))
+            hasValidRow = true;
+            if ((values[1].valueType == RedXeDataValueTypeUtf16 && values[1].quality == RedXeDataQualityGood &&
+                 ProcessViewerData::IsFilterAdapterName(values[1].utf16Value, values[1].utf16Characters, ContainsInsensitive)) ||
+                (values[2].valueType == RedXeDataValueTypeUtf16 && values[2].quality == RedXeDataQualityGood &&
+                 ProcessViewerData::IsFilterAdapterName(values[2].utf16Value, values[2].utf16Characters, ContainsInsensitive)))
             {
                 continue;
             }
             uint64_t ifType = 0;
-            if (TakeU64(r.values[3], ifType) && ifType == kIfTypeSoftwareLoopback)
+            if (TakeU64(values[3], ifType) && ifType == kIfTypeSoftwareLoopback)
             {
                 continue;
             }
             uint64_t operStatus = 0;
-            if (! TakeU64(r.values[4], operStatus) || operStatus != kIfOperStatusUp)
+            if (! TakeU64(values[4], operStatus) || operStatus != kIfOperStatusUp)
             {
                 continue;
             }
             uint64_t media     = 0;
-            const bool mediaOk = TakeU64(r.values[5], media);
+            const bool mediaOk = TakeU64(values[5], media);
             if (mediaOk && media != 0 && media != kMediaConnectStateConnected)
             {
                 continue;
@@ -893,8 +823,8 @@ private:
             ++upCount;
             double rx       = 0.0;
             double tx       = 0.0;
-            const bool rxOk = TakeF64(r.values[11], rx);
-            const bool txOk = TakeF64(r.values[12], tx);
+            const bool rxOk = TakeF64(values[11], rx);
+            const bool txOk = TakeF64(values[12], tx);
             if (rxOk || txOk)
             {
                 rxRateSum += std::max(0.0, rx);
@@ -902,8 +832,10 @@ private:
                 anyAvailable = true;
             }
         }
+        if (snapshot->rowCount != 0 && ! hasValidRow)
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         _state->activeInterfaces = upCount;
-        PushSample(rxRateSum, anyAvailable, txRateSum, anyAvailable, 0.0, false, nowQpc);
+        PushSample(rxRateSum, anyAvailable, txRateSum, anyAvailable, nowQpc);
 
         ProcessViewerCache::SharedMetricSample shared{};
         shared.qpcTicks            = nowQpc;
@@ -932,16 +864,33 @@ private:
         return _kind == LogGraphKind::NetworkGraph;
     }
 
-    [[nodiscard]] double ComputeCeiling() const noexcept
+    [[nodiscard]] double VisiblePeak(int64_t nowQpc) const noexcept
     {
         const GraphState& st = *_state;
+        const auto oldest    = nowQpc - static_cast<int64_t>(static_cast<double>(_options.timeWindowSeconds) * _qpcFreq);
+        double peak          = 0.0;
+        for (uint32_t count = st.count; count != 0; --count)
+        {
+            const auto& sample = st.ring[(st.head + count - 1U) % kRingCapacity];
+            if (sample.qpcTicks < oldest)
+                break;
+            if (sample.primaryValid)
+                peak = std::max(peak, sample.primary);
+            if (_kind == LogGraphKind::NetworkGraph && sample.secondaryValid)
+                peak = std::max(peak, sample.secondary);
+        }
+        return peak;
+    }
+
+    [[nodiscard]] double ComputeCeiling(double observedPeak) const noexcept
+    {
         switch (_kind)
         {
             case LogGraphKind::CpuGraph:
             case LogGraphKind::MemoryGraph: return 100.0;
             case LogGraphKind::CpuPowerGraph:
             {
-                const double peak = std::max(st.observedPeak, 45.0);
+                const double peak = std::max(observedPeak, 45.0);
                 if (peak <= 65.0)
                     return 65.0;
                 if (peak <= 125.0)
@@ -952,7 +901,7 @@ private:
             }
             case LogGraphKind::NetworkGraph:
             {
-                const double peak = std::max(st.observedPeak, 128000.0); // min 1 Mbps scale
+                const double peak = std::max(observedPeak, 128000.0); // min 1 Mbps scale
                 double decade     = 10000.0;
                 while (decade < peak && decade < 1.0e11)
                 {
@@ -1206,8 +1155,14 @@ private:
         }
     }
 
-    void BuildFrame(
-        ViewerGpuResources& viewerGpu, ViewerDrawList& quads, TraceDrawList& trace, float width, float height, uint32_t dpi, int64_t nowQpc) const noexcept
+    void BuildFrame(ViewerGpuResources& viewerGpu,
+                    ViewerDrawList& quads,
+                    TraceDrawList& trace,
+                    float width,
+                    float height,
+                    uint32_t dpi,
+                    int64_t nowQpc,
+                    bool raised) const noexcept
     {
         const GraphState& st = *_state;
         const float pad      = std::clamp(std::min(width, height) * 0.045f, kPadFloorPx, 16.0f);
@@ -1235,7 +1190,8 @@ private:
 
         wchar_t hero[48]{};
         wchar_t subtitle[96]{};
-        const double ceiling = ComputeCeiling();
+        const double visiblePeak = (_kind == LogGraphKind::CpuPowerGraph || _kind == LogGraphKind::NetworkGraph) ? VisiblePeak(nowQpc) : 0.0;
+        const double ceiling     = ComputeCeiling(visiblePeak);
         const float edgeT =
             st.count > 0 ? SmootherStep(static_cast<float>(std::max(0.0, static_cast<double>(nowQpc - st.edgeStartQpc) / _qpcFreq) / kEdgeEaseSeconds)) : 1.0f;
         const double shownPrimary = st.primaryValid ? (st.primaryEdgeStart + (st.primaryCurr - st.primaryEdgeStart) * static_cast<double>(edgeT)) : 0.0;
@@ -1296,7 +1252,7 @@ private:
                 if (st.primaryValid)
                 {
                     (void)swprintf_s(hero, 48, L"%.1f W", shownPrimary);
-                    (void)swprintf_s(subtitle, 96, L"%s \u00B7 Peak %.0f W", st.powerSourceKind == 1 ? L"EMI" : L"Energy Meter", st.observedPeak);
+                    (void)swprintf_s(subtitle, 96, L"%s \u00B7 Peak %.0f W", st.powerSourceKind == 1 ? L"EMI" : L"Energy Meter", visiblePeak);
                 }
                 else
                 {
@@ -1313,7 +1269,8 @@ private:
                 wchar_t txBuf[24]{};
                 FormatBitsPerSecond(rxBuf, 24, shownPrimary, st.primaryValid);
                 FormatBitsPerSecond(txBuf, 24, shownSecondary, st.secondaryValid);
-                (void)swprintf_s(subtitle, 96, L"%u up \u00B7 RX %s \u00B7 TX %s \u00B7 Log Y", st.activeInterfaces, rxBuf, txBuf);
+                (void)swprintf_s(
+                    subtitle, 96, L"%u up \u00B7 RX %s \u00B7 TX %s \u00B7 %s Y", st.activeInterfaces, rxBuf, txBuf, UseLogY() ? L"Log" : L"Linear");
                 break;
             }
             case LogGraphKind::Count:
@@ -1321,7 +1278,7 @@ private:
         }
 
         // Reserve clear space on the top-right when raised so the host overlay '×' button never overlaps the KPI readout.
-        const float raisedRightReserve = _raised ? (36.0f * dpiScale) : 0.0f;
+        const float raisedRightReserve = raised ? (36.0f * dpiScale) : 0.0f;
         const uint32_t heroLen         = static_cast<uint32_t>(wcsnlen(hero, 48));
         const float heroW              = viewerGpu.MeasureText(hero, heroLen, titlePx);
         const float heroX              = std::max(pad + 8.0f + titleW + 10.0f, pad + innerW - raisedRightReserve - heroW);
@@ -1399,8 +1356,8 @@ private:
 
         // Base-10 logarithmic vertical gridlines (major decades 1/10/100s + subtle 60s landmark + minor 2..9 subdivisions)
         const double winSec = static_cast<double>(_options.timeWindowSeconds);
-        std::array<double, 64> tickAges{};
-        std::array<bool, 64> tickMajor{};
+        std::array<double, kMaxGridTicks> tickAges{};
+        std::array<bool, kMaxGridTicks> tickMajor{};
         const uint32_t tickCount = BuildLogTimeGridTicks(winSec, tickAges.data(), tickMajor.data(), static_cast<uint32_t>(tickAges.size()));
         float lastDrawnX         = plotX + plotW + 10.0f;
         float lastMajorX         = plotX + plotW + 10.0f;
@@ -1505,10 +1462,6 @@ private:
             const float pHalfH = std::clamp(plotH * 0.056f, 4.5f, 7.2f);
             trace.AddLevelPointer(tipX, primY, pointerGutterW, pHalfH, acR, acG, acB, 0.98f);
         }
-
-        (void)kTextR;
-        (void)kTextG;
-        (void)kTextB;
     }
 
     wil::com_ptr_nothrow<IRedXeWidgetProvider> _providerOwner;
@@ -1523,13 +1476,9 @@ private:
     uint32_t _subCount = 0;
     SRWLOCK _lock      = SRWLOCK_INIT;
     std::unique_ptr<GraphState> _state;
-    std::unique_ptr<ViewerDrawList> _quadList;
-    std::unique_ptr<TraceDrawList> _traceList;
     std::unique_ptr<LogGraphScratch> _scratch;
     std::atomic<bool> _visible{false};
     std::atomic<bool> _gpuHeld{false};
-    bool _staticGlyphsPrepared = false;
-    bool _raised               = false;
 };
 #pragma warning(pop)
 
@@ -1640,91 +1589,36 @@ private:
 #pragma warning(pop)
 } // namespace
 
+#if defined(ENABLE_TESTS)
+extern "C" void __stdcall RedXeProcessViewerSetGraphTestQpc(int64_t ticks) noexcept
+{
+    g_graphTestQpc = ticks;
+}
+#endif
+
 HRESULT ParseLogGraphOptions(const RedXeFactoryOptions* options, LogGraphOptions& parsed) noexcept
 {
-    parsed = LogGraphOptions{};
-    if (! options)
-    {
-        return S_OK;
-    }
-    if (options->sizeBytes != sizeof(RedXeFactoryOptions))
-    {
-        return E_INVALIDARG;
-    }
-    if (! options->configurationJsonUtf8 && options->configurationBytes == 0)
-    {
-        return S_OK;
-    }
-    if (! options->configurationJsonUtf8 || options->configurationBytes == 0 || options->configurationBytes > kRedXeMaximumFactoryConfigurationBytes)
-    {
-        return E_INVALIDARG;
-    }
+    parsed = {};
+    std::string_view members;
+    const HRESULT envelope = ViewerOptions::ReadInstance(options, members);
+    if (FAILED(envelope))
+        return envelope;
 
-    constexpr std::string_view prefix = R"json({"plugin":{},"instance":{)json";
-    constexpr std::string_view suffix = "}}";
-    const std::string_view json(options->configurationJsonUtf8, options->configurationBytes);
-    if (! json.starts_with(prefix) || ! json.ends_with(suffix) || json.size() < prefix.size() + suffix.size())
-    {
-        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-    }
-
-    std::string_view members  = json.substr(prefix.size(), json.size() - prefix.size() - suffix.size());
-    constexpr HRESULT invalid = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-    bool sawWindow            = false;
-    bool sawYScale            = false;
-
+    using namespace TelemetrySettings;
+    bool sawWindow = false;
+    bool sawYScale = false;
     while (! members.empty())
     {
-        const size_t comma            = members.find(',');
-        const std::string_view member = members.substr(0, comma);
-        members                       = (comma == std::string_view::npos) ? std::string_view{} : members.substr(comma + 1);
-        const size_t colon            = member.find(':');
-        if (colon == std::string_view::npos)
-        {
-            return invalid;
-        }
-        const std::string_view key   = member.substr(0, colon);
-        const std::string_view value = member.substr(colon + 1);
-
-        if (key == R"json("timeWindowSeconds")json" && ! sawWindow)
-        {
-            uint32_t sec   = 0;
-            const auto res = std::from_chars(value.data(), value.data() + value.size(), sec);
-            if (value.empty() || res.ec != std::errc{} || res.ptr != value.data() + value.size() || sec < 60U || sec > 1800U)
-            {
-                return invalid;
-            }
-            parsed.timeWindowSeconds = sec;
-            sawWindow                = true;
-            continue;
-        }
-        if (key == R"json("yScale")json" && ! sawYScale)
-        {
-            std::string_view text;
-            if (! ParseQuotedString(value, text))
-            {
-                return invalid;
-            }
-            if (text == "auto")
-            {
-                parsed.yScale = LogGraphYScale::Auto;
-            }
-            else if (text == "linear")
-            {
-                parsed.yScale = LogGraphYScale::Linear;
-            }
-            else if (text == "log")
-            {
-                parsed.yScale = LogGraphYScale::Log;
-            }
-            else
-            {
-                return invalid;
-            }
+        std::string_view key, value;
+        if (! ViewerOptions::TakeMember(members, key, value))
+            return ViewerOptions::kInvalid;
+        if (key == "timeWindowSeconds" && ! sawWindow &&
+            ViewerOptions::TakeUnsigned(value, kMinimumHistorySeconds, kMaximumHistorySeconds, parsed.timeWindowSeconds))
+            sawWindow = true;
+        else if (key == "yScale" && ! sawYScale && ViewerOptions::TakeChoice(value, kYScales, parsed.yScale))
             sawYScale = true;
-            continue;
-        }
-        return invalid;
+        else
+            return ViewerOptions::kInvalid;
     }
     return S_OK;
 }
@@ -1756,7 +1650,7 @@ HRESULT CreateLogGraphProviderFor(LogGraphKind kind, REFIID interfaceId, const R
     {
         return configurationResult;
     }
-    auto* provider = new (std::nothrow) LogGraphProvider(std::move(dataProvider), kind, parsed, PanelColorFromOptions(options), host);
+    auto* provider = new (std::nothrow) LogGraphProvider(std::move(dataProvider), kind, parsed, ViewerOptions::PanelColorFromOptions(options), host);
     if (! provider)
     {
         return E_OUTOFMEMORY;

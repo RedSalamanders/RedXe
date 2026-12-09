@@ -10,6 +10,7 @@
 #include "Plugins/Launcher/LauncherBindings.h"
 #include "Plugins/Launcher/LauncherPaging.h"
 #include "Plugins/Logicon/LogiconSettings.h"
+#include "Plugins/ProcessViewer/TelemetrySettings.h"
 #include "Plugins/StudioClock/StudioClockSettings.h"
 #include "SettingsJsonText.h"
 
@@ -57,13 +58,10 @@ constexpr char kAvControlPlugin[]      = "builtin.av-control";
 constexpr char kMatrixDefaults[] =
     R"json({"seed":1999,"glyphHeightDips":18,"densityPercent":70,"speedPercent":100,"trailLengthGlyphs":18,"mutationPerSecond":8,"headColor":"#F6FFF6","trailColor":"#33FF33","glowPercent":35})json";
 constexpr char kProcessViewerDefaults[] = R"json({"topN":10,"hideIdle":true})json";
-constexpr char kProcessMonitorDefaults[] =
-    R"json({"groupingMode":"appTree","hideIdle":true,"highlightDurationMs":1400,"sortBy":"cpu","columnMode":"auto"})json";
-constexpr char kLogGraphDefaults[]     = R"json({"timeWindowSeconds":300,"yScale":"auto"})json";
-constexpr char kRankedViewerDefaults[] = R"json({"topN":8})json";
-constexpr char kDeskClockDefaults[]    = R"json({"flipDurationMilliseconds":420,"cardColor":"#FF3B43","digitColor":"#FFFFFF","dateColor":"#D8D8D8"})json";
-constexpr char kWeatherDefaults[]      = R"json({"locationMode":"automatic","location":"","temperatureUnit":"celsius","windUnit":"kmh"})json";
-constexpr char kLauncherDefaults[]     = R"json({"shortcuts":[],"iconSize":"automatic"})json";
+constexpr char kRankedViewerDefaults[]  = R"json({"topN":8})json";
+constexpr char kDeskClockDefaults[]     = R"json({"flipDurationMilliseconds":420,"cardColor":"#FF3B43","digitColor":"#FFFFFF","dateColor":"#D8D8D8"})json";
+constexpr char kWeatherDefaults[]       = R"json({"locationMode":"automatic","location":"","temperatureUnit":"celsius","windUnit":"kmh"})json";
+constexpr char kLauncherDefaults[]      = R"json({"shortcuts":[],"iconSize":"automatic"})json";
 
 struct Declaration final
 {
@@ -408,22 +406,21 @@ struct DiagnosticSink final
     yyjson_obj_iter iterator = yyjson_obj_iter_with(object);
     while (yyjson_val* key = yyjson_obj_iter_next(&iterator))
     {
-        const char* text = yyjson_get_str(key);
-        bool known       = false;
+        const auto text = SettingsJsonString(key);
+        bool known      = false;
         for (const char* expected : keys)
         {
-            known = known || (text && std::strcmp(text, expected) == 0);
+            known = known || text == expected;
         }
         if (! known)
         {
-            return text;
+            return text.data();
         }
     }
     return nullptr;
 }
 
-[[nodiscard]] bool AcceptObjectMembers(
-    DiagnosticSink& sink, JsonPathBuffer& path, yyjson_val* object, std::span<const char* const> keys, bool allowUnknown) noexcept
+[[nodiscard]] bool AcceptObjectMembers(DiagnosticSink& sink, JsonPathBuffer& path, yyjson_val* object, std::span<const char* const> keys, bool allowUnknown)
 {
     if (! yyjson_is_obj(object))
     {
@@ -452,12 +449,12 @@ struct DiagnosticSink final
 }
 
 [[nodiscard]] bool AcceptObjectMembers(
-    DiagnosticSink& sink, JsonPathBuffer& path, yyjson_val* object, std::initializer_list<const char*> keys, bool allowUnknown) noexcept
+    DiagnosticSink& sink, JsonPathBuffer& path, yyjson_val* object, std::initializer_list<const char*> keys, bool allowUnknown)
 {
     return AcceptObjectMembers(sink, path, object, std::span(keys.begin(), keys.size()), allowUnknown);
 }
 
-[[nodiscard]] bool RejectDuplicateMembers(DiagnosticSink& sink, JsonPathBuffer& path, yyjson_val* value) noexcept
+[[nodiscard]] bool RejectDuplicateMembers(DiagnosticSink& sink, JsonPathBuffer& path, yyjson_val* value)
 {
     if (yyjson_is_obj(value))
     {
@@ -467,6 +464,8 @@ struct DiagnosticSink final
         while (yyjson_val* key = yyjson_obj_iter_next(&iterator))
         {
             const std::string_view name(yyjson_get_str(key), yyjson_get_len(key));
+            if (name.contains('\0'))
+                return sink.Fail(path.View(), "Object member names must not contain NUL.");
             if (! names.insert(name).second)
             {
                 const auto scope    = path.PushName(name);
@@ -701,7 +700,7 @@ struct DiagnosticSink final
     return sink.Fail(path.View(), "Expected a boolean.");
 }
 
-[[nodiscard]] bool ValidateMatrixSettings(yyjson_val* settings, DiagnosticSink& sink, JsonPathBuffer& path) noexcept
+[[nodiscard]] bool ValidateMatrixSettings(yyjson_val* settings, DiagnosticSink& sink, JsonPathBuffer& path)
 {
     if (! AcceptObjectMembers(
             sink,
@@ -722,7 +721,7 @@ struct DiagnosticSink final
            RejectColor(sink, path, settings, "headColor") && RejectColor(sink, path, settings, "trailColor");
 }
 
-[[nodiscard]] bool ValidateTopNSettings(yyjson_val* settings, uint32_t minimum, uint32_t maximum, DiagnosticSink& sink, JsonPathBuffer& path) noexcept
+[[nodiscard]] bool ValidateTopNSettings(yyjson_val* settings, uint32_t minimum, uint32_t maximum, DiagnosticSink& sink, JsonPathBuffer& path)
 {
     if (! AcceptObjectMembers(sink, path, settings, {"topN"}, false))
     {
@@ -733,7 +732,7 @@ struct DiagnosticSink final
     return RejectRange(sink, path, settings, "topN", minimum, maximum, message);
 }
 
-[[nodiscard]] bool ValidateProcessViewerSettings(yyjson_val* settings, DiagnosticSink& sink, JsonPathBuffer& path) noexcept
+[[nodiscard]] bool ValidateProcessViewerSettings(yyjson_val* settings, DiagnosticSink& sink, JsonPathBuffer& path)
 {
     if (! AcceptObjectMembers(sink, path, settings, {"topN", "hideIdle"}, false))
     {
@@ -747,61 +746,70 @@ struct DiagnosticSink final
     return plugin == kCpuGraphPlugin || plugin == kMemoryGraphPlugin || plugin == kCpuPowerGraphPlugin || plugin == kNetworkGraphPlugin;
 }
 
-[[nodiscard]] bool ValidateProcessMonitorSettings(yyjson_val* settings, DiagnosticSink& sink, JsonPathBuffer& path) noexcept
+[[nodiscard]] bool ValidateProcessMonitorSettings(yyjson_val* settings, DiagnosticSink& sink, JsonPathBuffer& path)
 {
-    if (! AcceptObjectMembers(sink, path, settings, {"groupingMode", "hideIdle", "highlightDurationMs", "sortBy", "columnMode"}, false) ||
-        yyjson_obj_size(settings) != 5)
+    if (! AcceptObjectMembers(sink, path, settings, TelemetrySettings::kProcessMonitorKeys, false) || yyjson_obj_size(settings) != 5)
     {
-        return yyjson_is_obj(settings) && yyjson_obj_size(settings) != 5 &&
-                       UnknownObjectMember(settings, {"groupingMode", "hideIdle", "highlightDurationMs", "sortBy", "columnMode"}) == nullptr
+        return yyjson_is_obj(settings) && yyjson_obj_size(settings) != 5 && UnknownObjectMember(settings, TelemetrySettings::kProcessMonitorKeys) == nullptr
                    ? sink.Fail(path.View(), "Process Monitor settings must include every required member.")
                    : false;
     }
     yyjson_val* groupingValue = yyjson_obj_get(settings, "groupingMode");
     const std::string_view grouping =
         yyjson_is_str(groupingValue) ? std::string_view(yyjson_get_str(groupingValue), yyjson_get_len(groupingValue)) : std::string_view{};
-    if (grouping != "appTree" && grouping != "strictTree" && grouping != "flat" && grouping != "byName")
+    if (TelemetrySettings::FindChoice(grouping, TelemetrySettings::kGroupingModes) == TelemetrySettings::kGroupingModes.size())
     {
         const auto scope = path.PushName("groupingMode");
         return sink.Fail(path.View(), "groupingMode must be appTree, strictTree, flat, or byName.");
     }
     yyjson_val* sortValue         = yyjson_obj_get(settings, "sortBy");
     const std::string_view sortBy = yyjson_is_str(sortValue) ? std::string_view(yyjson_get_str(sortValue), yyjson_get_len(sortValue)) : std::string_view{};
-    if (sortBy != "cpu" && sortBy != "memory")
+    if (TelemetrySettings::FindChoice(sortBy, TelemetrySettings::kSortModes) == TelemetrySettings::kSortModes.size())
     {
         const auto scope = path.PushName("sortBy");
         return sink.Fail(path.View(), "sortBy must be cpu or memory.");
     }
     yyjson_val* colValue        = yyjson_obj_get(settings, "columnMode");
     const std::string_view cols = yyjson_is_str(colValue) ? std::string_view(yyjson_get_str(colValue), yyjson_get_len(colValue)) : std::string_view{};
-    if (cols != "auto" && cols != "1" && cols != "2")
+    if (TelemetrySettings::FindChoice(cols, TelemetrySettings::kColumnModes) == TelemetrySettings::kColumnModes.size())
     {
         const auto scope = path.PushName("columnMode");
         return sink.Fail(path.View(), "columnMode must be auto, 1, or 2.");
     }
-    return RejectBool(sink, path, settings, "hideIdle") &&
-           RejectRange(sink, path, settings, "highlightDurationMs", 300, 5000, "highlightDurationMs must be an integer from 300 through 5000.");
+    return RejectBool(sink, path, settings, "hideIdle") && RejectRange(sink,
+                                                                       path,
+                                                                       settings,
+                                                                       "highlightDurationMs",
+                                                                       TelemetrySettings::kMinimumHighlightMs,
+                                                                       TelemetrySettings::kMaximumHighlightMs,
+                                                                       "highlightDurationMs must be an integer from 300 through 5000.");
 }
 
-[[nodiscard]] bool ValidateLogGraphSettings(yyjson_val* settings, DiagnosticSink& sink, JsonPathBuffer& path) noexcept
+[[nodiscard]] bool ValidateLogGraphSettings(yyjson_val* settings, DiagnosticSink& sink, JsonPathBuffer& path)
 {
-    if (! AcceptObjectMembers(sink, path, settings, {"timeWindowSeconds", "yScale"}, false) || yyjson_obj_size(settings) != 2)
+    if (! AcceptObjectMembers(sink, path, settings, TelemetrySettings::kLogGraphKeys, false) || yyjson_obj_size(settings) != 2)
     {
-        return yyjson_is_obj(settings) && yyjson_obj_size(settings) != 2 && UnknownObjectMember(settings, {"timeWindowSeconds", "yScale"}) == nullptr
+        return yyjson_is_obj(settings) && yyjson_obj_size(settings) != 2 && UnknownObjectMember(settings, TelemetrySettings::kLogGraphKeys) == nullptr
                    ? sink.Fail(path.View(), "Log graph settings must include every required member.")
                    : false;
     }
     yyjson_val* scaleValue       = yyjson_obj_get(settings, "yScale");
     const std::string_view scale = yyjson_is_str(scaleValue) ? std::string_view(yyjson_get_str(scaleValue), yyjson_get_len(scaleValue)) : std::string_view{};
-    if (scale != "auto" && scale != "linear" && scale != "log")
+    if (TelemetrySettings::FindChoice(scale, TelemetrySettings::kYScales) == TelemetrySettings::kYScales.size())
     {
         const auto scope = path.PushName("yScale");
         return sink.Fail(path.View(), "yScale must be auto, linear, or log.");
     }
-    return RejectRange(sink, path, settings, "timeWindowSeconds", 60, 1800, "timeWindowSeconds must be an integer from 60 through 1800.");
+    return RejectRange(sink,
+                       path,
+                       settings,
+                       "timeWindowSeconds",
+                       TelemetrySettings::kMinimumHistorySeconds,
+                       TelemetrySettings::kMaximumHistorySeconds,
+                       "timeWindowSeconds must be an integer from 60 through 1800.");
 }
 
-[[nodiscard]] bool ValidateStudioClockSettings(yyjson_val* settings, DiagnosticSink& sink, JsonPathBuffer& path) noexcept
+[[nodiscard]] bool ValidateStudioClockSettings(yyjson_val* settings, DiagnosticSink& sink, JsonPathBuffer& path)
 {
     if (! AcceptObjectMembers(sink, path, settings, StudioClock::kSettingsKeys, false) || yyjson_obj_size(settings) != StudioClock::kSettingsKeys.size())
     {
@@ -811,9 +819,9 @@ struct DiagnosticSink final
                    : false;
     }
     yyjson_val* dateFormatValue              = yyjson_obj_get(settings, "dateFormat");
-    const char* dateFormat                   = yyjson_is_str(dateFormatValue) ? yyjson_get_str(dateFormatValue) : nullptr;
+    const auto dateFormat                    = SettingsJsonString(dateFormatValue);
     StudioClock::DateFormat parsedDateFormat = StudioClock::DateFormat::DayMonthYear;
-    if (! dateFormat || ! StudioClock::TryParseDateFormat(dateFormat, parsedDateFormat))
+    if (! StudioClock::TryParseDateFormat(dateFormat, parsedDateFormat))
     {
         // The accepted values are the catalog's, so the message names exactly those. Built in a fixed buffer: the
         // validator is noexcept and allocates nothing.
@@ -847,7 +855,7 @@ struct DiagnosticSink final
            RejectRange(sink, path, settings, "glowPercent", StudioClock::kMinimumGlowPercent, StudioClock::kMaximumGlowPercent, glowMessage);
 }
 
-[[nodiscard]] bool ValidateShadersSettings(yyjson_val* settings, DiagnosticSink& sink, JsonPathBuffer& path) noexcept
+[[nodiscard]] bool ValidateShadersSettings(yyjson_val* settings, DiagnosticSink& sink, JsonPathBuffer& path)
 {
     if (! AcceptObjectMembers(sink, path, settings, {"mode", "shader", "intervalSeconds", "shuffle", "renderScalePercent"}, false) ||
         yyjson_obj_size(settings) != Shaders::kSettingsKeys.size())
@@ -895,7 +903,7 @@ struct DiagnosticSink final
                        "renderScalePercent must be an integer from 25 through 100.");
 }
 
-[[nodiscard]] bool ValidateDeskClockSettings(yyjson_val* settings, DiagnosticSink& sink, JsonPathBuffer& path) noexcept
+[[nodiscard]] bool ValidateDeskClockSettings(yyjson_val* settings, DiagnosticSink& sink, JsonPathBuffer& path)
 {
     if (! AcceptObjectMembers(sink, path, settings, {"flipDurationMilliseconds", "cardColor", "digitColor", "dateColor"}, false) ||
         yyjson_obj_size(settings) != 4)
@@ -921,7 +929,7 @@ struct DiagnosticSink final
     return sink.Fail(path.View(), "AV Control settings are invalid. Check profiles, device ids, and field types.");
 }
 
-[[nodiscard]] bool ValidateWeatherSettings(yyjson_val* settings, DiagnosticSink& sink, JsonPathBuffer& path) noexcept
+[[nodiscard]] bool ValidateWeatherSettings(yyjson_val* settings, DiagnosticSink& sink, JsonPathBuffer& path)
 {
     if (! AcceptObjectMembers(sink, path, settings, {"locationMode", "location", "temperatureUnit", "windUnit"}, false) || yyjson_obj_size(settings) != 4)
     {
@@ -934,10 +942,10 @@ struct DiagnosticSink final
     yyjson_val* locationValue     = yyjson_obj_get(settings, "location");
     yyjson_val* temperatureValue  = yyjson_obj_get(settings, "temperatureUnit");
     yyjson_val* windValue         = yyjson_obj_get(settings, "windUnit");
-    const char* locationMode      = yyjson_is_str(locationModeValue) ? yyjson_get_str(locationModeValue) : nullptr;
-    const char* temperatureUnit   = yyjson_is_str(temperatureValue) ? yyjson_get_str(temperatureValue) : nullptr;
-    const char* windUnit          = yyjson_is_str(windValue) ? yyjson_get_str(windValue) : nullptr;
-    if (! locationMode || (std::strcmp(locationMode, "automatic") != 0 && std::strcmp(locationMode, "manual") != 0))
+    const auto locationMode       = SettingsJsonString(locationModeValue);
+    const auto temperatureUnit    = SettingsJsonString(temperatureValue);
+    const auto windUnit           = SettingsJsonString(windValue);
+    if (locationMode != "automatic" && locationMode != "manual")
     {
         const auto scope = path.PushName("locationMode");
         return sink.Fail(path.View(), "locationMode must be automatic or manual.");
@@ -947,12 +955,12 @@ struct DiagnosticSink final
         const auto scope = path.PushName("location");
         return sink.Fail(path.View(), "location must be a string of at most 128 bytes.");
     }
-    if (! temperatureUnit || (std::strcmp(temperatureUnit, "celsius") != 0 && std::strcmp(temperatureUnit, "fahrenheit") != 0))
+    if (temperatureUnit != "celsius" && temperatureUnit != "fahrenheit")
     {
         const auto scope = path.PushName("temperatureUnit");
         return sink.Fail(path.View(), "temperatureUnit must be celsius or fahrenheit.");
     }
-    if (! windUnit || (std::strcmp(windUnit, "kmh") != 0 && std::strcmp(windUnit, "mph") != 0))
+    if (windUnit != "kmh" && windUnit != "mph")
     {
         const auto scope = path.PushName("windUnit");
         return sink.Fail(path.View(), "windUnit must be kmh or mph.");
@@ -960,7 +968,7 @@ struct DiagnosticSink final
     return true;
 }
 
-[[nodiscard]] bool ValidateLauncherSettings(yyjson_val* settings, DiagnosticSink& sink, JsonPathBuffer& path) noexcept
+[[nodiscard]] bool ValidateLauncherSettings(yyjson_val* settings, DiagnosticSink& sink, JsonPathBuffer& path)
 {
     if (! AcceptObjectMembers(sink, path, settings, {"shortcuts", "iconSize"}, false))
     {
@@ -970,9 +978,9 @@ struct DiagnosticSink final
     if (iconSize)
     {
         const auto iconScope    = path.PushName("iconSize");
-        const char* size        = yyjson_is_str(iconSize) ? yyjson_get_str(iconSize) : nullptr;
+        const auto size         = SettingsJsonString(iconSize);
         LauncherIconSize parsed = LauncherIconSize::Huge;
-        if (! size || ! TryParseLauncherIconSize(size, parsed))
+        if (! TryParseLauncherIconSize(size, parsed))
         {
             return sink.Fail(path.View(), "iconSize must be small, medium, large, huge, or automatic.");
         }
@@ -1024,7 +1032,7 @@ struct DiagnosticSink final
     return nullptr;
 }
 
-[[nodiscard]] bool AddUsedPlugin(AppSettings& settings, std::string_view plugin) noexcept
+[[nodiscard]] bool AddUsedPlugin(AppSettings& settings, std::string_view plugin)
 {
     for (uint32_t index = 0; index < settings.pluginCount; ++index)
     {
@@ -1117,7 +1125,7 @@ struct DiagnosticSink final
                                        WidgetInstanceSettings& widget,
                                        uint32_t instanceIndex,
                                        DiagnosticSink& sink,
-                                       JsonPathBuffer& path) noexcept
+                                       JsonPathBuffer& path)
 {
     const char* typeId = nullptr;
     if (! IsKnownPlugin(plugin, typeId))
@@ -1164,8 +1172,8 @@ struct DiagnosticSink final
     unique_doc effectiveImmutable;
     const char* defaultsText = plugin == kMatrixPlugin                                          ? kMatrixDefaults
                                : plugin == kProcessViewerPlugin                                 ? kProcessViewerDefaults
-                               : plugin == kProcessMonitorPlugin                                ? kProcessMonitorDefaults
-                               : IsLogGraphPlugin(plugin)                                       ? kLogGraphDefaults
+                               : plugin == kProcessMonitorPlugin                                ? TelemetrySettings::kProcessMonitorDefaults
+                               : IsLogGraphPlugin(plugin)                                       ? TelemetrySettings::kLogGraphDefaults
                                : plugin == kNetworkMeterPlugin || plugin == kGpuProcessesPlugin ? kRankedViewerDefaults
                                : plugin == kStudioClockPlugin                                   ? StudioClock::kDefaultsJson
                                : plugin == kDeskClockPlugin                                     ? kDeskClockDefaults
@@ -1217,7 +1225,7 @@ struct DiagnosticSink final
 }
 
 [[nodiscard]] bool ParseFlattenedPluginObject(
-    yyjson_val* definition, AppSettings& settings, WidgetInstanceSettings& widget, uint32_t instanceIndex, DiagnosticSink& sink, JsonPathBuffer& path) noexcept
+    yyjson_val* definition, AppSettings& settings, WidgetInstanceSettings& widget, uint32_t instanceIndex, DiagnosticSink& sink, JsonPathBuffer& path)
 {
     if (! RejectRetiredMembers(sink, path, definition) || ! RejectReservedSplitMembers(sink, path, definition) ||
         ! RejectNonFiniteNumbers(sink, path, definition))
@@ -1294,7 +1302,7 @@ struct DiagnosticSink final
 
 // One `services` member: a flattened plugin object naming a catalogued service plugin. The effective object is the
 // plugin's defaults merged with the authored keys, validated by the plugin's shared model, and stored compact.
-[[nodiscard]] bool ParseServiceEntry(std::string_view name, yyjson_val* definition, AppSettings& settings, DiagnosticSink& sink, JsonPathBuffer& path) noexcept
+[[nodiscard]] bool ParseServiceEntry(std::string_view name, yyjson_val* definition, AppSettings& settings, DiagnosticSink& sink, JsonPathBuffer& path)
 {
     if (! yyjson_is_obj(definition))
         return sink.Fail(path.View(), "A services entry must be a JSON object.");
@@ -1427,7 +1435,7 @@ struct DiagnosticSink final
                                            WidgetInstanceSettings& widget,
                                            uint32_t instanceIndex,
                                            DiagnosticSink& sink,
-                                           JsonPathBuffer& path) noexcept
+                                           JsonPathBuffer& path)
 {
     if (! RejectRetiredMembers(sink, path, authored) || ! RejectReservedSplitMembers(sink, path, authored))
         return false;
@@ -1504,7 +1512,7 @@ struct DiagnosticSink final
                                  WidgetInstanceSettings& widget,
                                  uint32_t instanceIndex,
                                  DiagnosticSink& sink,
-                                 JsonPathBuffer& path) noexcept
+                                 JsonPathBuffer& path)
 {
     if (yyjson_is_str(authored))
     {
@@ -1569,7 +1577,7 @@ struct DiagnosticSink final
                                    uint32_t& areaCount,
                                    uint32_t& instanceCount,
                                    DiagnosticSink& sink,
-                                   JsonPathBuffer& path) noexcept
+                                   JsonPathBuffer& path)
 {
     if (depth >= kMaximumLayoutDepth)
         return sink.Fail(path.View(), "Layout nesting exceeds eight container levels.");

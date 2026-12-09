@@ -82,7 +82,10 @@ if ($Phase -eq 'Production') {
 }
 if ($Platform -eq 'x64') { Run 'Tests/BuildProcessTests/Invoke-ToolingTests.ps1' }
 Run 'test.ps1' ($profile + @('-Full','-SkipTooling','-SkipBuild','-BuildNumber',$number))
-if ($Configuration -ne 'ASan Debug') { Run 'measure-av-views.ps1' @('-Configuration',$Configuration,'-SkipBuild','-OutputPath','.build/reports/av-native-views.json') }
+if ($Configuration -ne 'ASan Debug') {
+    $avReceipt = Join-Path $root ".build/reports/av-native-views-$Platform-$Configuration-$([guid]::NewGuid().ToString('N')).json"
+    Run 'measure-av-views.ps1' @('-Configuration',$Configuration,'-SkipBuild','-OutputPath',$avReceipt)
+}
 $probe = Invoke-CiAssertionProbe -Context $context -Executable ".build/$Platform/$Configuration/PluginContractTests.exe" -ExpectedExitCode 1
 if ($Phase -eq 'Qualification') { Write-Host 'Explicit native qualification finished.'; return }
 $evidence = Get-CiSuiteEvidence -Context $context -StartedAt $started
@@ -93,5 +96,4 @@ $countUnit=if($evidence.Contains('countUnit')){$evidence.countUnit}else{'suite'}
 $registered=if($evidence.Contains('registered')){[int]$evidence.registered}else{[int]$evidence.discovered}
 $expectedSkipped=if($evidence.Contains('expectedSkipped')){[int]$evidence.expectedSkipped}else{0}
 Write-CiRegressionReceipt -Context $context -Discovered $evidence.discovered -Executed $evidence.executed -AssertionProbePassed $probe -Artifacts $binaries -EvidenceDirectory $receiptDirectory -CanonicalEvidence $evidence.evidence -CountUnit $countUnit -Registered $registered -ExpectedSkipped $expectedSkipped
-if ($env:GITHUB_OUTPUT) { Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ('evidence_directory=' + $evidenceDirectory) }
 

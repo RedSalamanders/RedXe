@@ -61,3 +61,47 @@ foreach($phase in @('Static','ReleaseTestBuild','ReleaseTest','Production','Qual
     }}}
 }
 Write-Host "PASS hosted SDK adapter: $count actual role/profile/architecture/availability combinations; no native qualification."
+
+$measurement = @($ast.EndBlock.Statements | Where-Object {
+    $_ -is [Management.Automation.Language.IfStatementAst] -and $_.Extent.Text.Contains("Run 'measure-av-views.ps1'")
+})
+$evidenceWriters = @($ast.FindAll({
+    param($node)
+    $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Add-Content' -and
+        $node.Extent.Text.Contains('evidence_directory=')
+}, $true))
+if ($measurement.Count -ne 1 -or $evidenceWriters.Count -ne 1) { throw 'Expected one AV recipe and one evidence output writer.' }
+$measure = [scriptblock]::Create(@'
+param($root, $Platform, $Configuration)
+function Run([string] $Script, [string[]] $CommandArguments) {
+    if ($Script -cne 'measure-av-views.ps1' -or '-SkipBuild' -cnotin $CommandArguments) { throw 'Unexpected measurement recipe.' }
+    $CommandArguments[[Array]::IndexOf($CommandArguments, '-OutputPath') + 1]
+}
+'@ + "`n" + $measurement[0].Extent.Text)
+$first = & $measure $fixture x64 Release
+$second = & $measure $fixture x64 Release
+$arm = & $measure $fixture ARM64 Debug
+if ($first -ceq $second -or $first -notmatch 'av-native-views-x64-Release-[a-f0-9]{32}\.json$' -or
+    $second -notmatch 'av-native-views-x64-Release-[a-f0-9]{32}\.json$' -or
+    $arm -notmatch 'av-native-views-ARM64-Debug-[a-f0-9]{32}\.json$' -or
+    $null -ne (& $measure $fixture x64 'ASan Debug')) {
+    throw 'AV receipt names must bind the native profile and keep each run distinct.'
+}
+Write-Host 'PASS hosted AV receipts remain unique and evidence_directory is emitted once.'
+
+function Assert-MeasurementRefused([string] $Path, [string] $Reason) {
+    $message = ''
+    try { & (Join-Path $repo 'measure-av-views.ps1') -SkipBuild -OutputPath $Path }
+    catch { $message = $_.Exception.Message }
+    if (-not $message.Contains($Reason) -or [IO.File]::Exists($Path)) { throw "Measurement write boundary failed: $message" }
+}
+Assert-MeasurementRefused (Join-Path $repo 'Specs/invalid-av-receipt.json') 'contained repository/sandbox child'
+$target = Join-Path $fixture 'measurement-target'
+$link = Join-Path $fixture 'measurement-link'
+[void][IO.Directory]::CreateDirectory($target)
+[void](New-Item -ItemType Junction -Path $link -Target $target)
+try {
+    Assert-MeasurementRefused (Join-Path $link 'new/receipt.json') 'Reparse path refused'
+    if ([IO.Directory]::Exists((Join-Path $target 'new'))) { throw 'Measurement refusal created an output directory.' }
+} finally { [IO.Directory]::Delete($link) }
+Write-Host 'PASS AV measurement refuses output outside .build and through reparse paths.'

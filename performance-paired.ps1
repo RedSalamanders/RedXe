@@ -232,11 +232,13 @@ try {
             $build = $report.builds[$role]
             $name = "block-$($block + 1)-$($position + 1)-$role"
             $path = Join-Path $evidence "$name.json"
+            $worktreeReceipt = Join-Path $build.tree ".build/reports/av-views-$([guid]::NewGuid().ToString('N')).json"
             $arguments = @('-NoProfile', '-NonInteractive', '-File', (Join-Path $build.tree 'measure-av-views.ps1'),
-                '-Configuration', 'Release', '-SkipBuild', '-OutputPath', $path)
+                '-Configuration', 'Release', '-SkipBuild', '-OutputPath', $worktreeReceipt)
             $result = Invoke-CiProcess -FilePath $hostPath -Arguments $arguments -WorkingDirectory $build.tree -TimeoutSeconds 1200 -AllowFailure
             [IO.File]::WriteAllText((Join-Path $evidence "$name.stdout.log"), $result.stdout)
             [IO.File]::WriteAllText((Join-Path $evidence "$name.stderr.log"), $result.stderr)
+            if ([IO.File]::Exists($worktreeReceipt)) { [IO.File]::Copy($worktreeReceipt, $path) }
             if ($result.exitCode) { throw "The AV view fixture failed. $name (exit $($result.exitCode))" }
             $observed = Read-AvObservation $path $build
             if ($null -eq $report.environment) { $report.environment = $observed.environment }
