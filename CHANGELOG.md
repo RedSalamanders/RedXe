@@ -4,6 +4,11 @@ Entries are generated from [Changes](Changes/README.md). Existing release notes 
 
 ## Unreleased
 
+- Hardened RedXe dock and isolated XENEON window transitions, repaired frame readiness and renderer resize recovery, and aligned the Zoom and settings guidance.
+  Packaging and AV measurement now check their output paths before writing. CI keeps a fresh AV measurement receipt per run, and affected testing selects the ProcessViewer and shared action consumers.
+- Keep Process Monitor draws on one prepared sample, make grouped rows and GPU recovery deterministic, and validate telemetry records before displaying them. Graphs retain up to 30 minutes at one sample per second and use shared rendering buffers.
+- Bound lifetime and cancellation of RedXe's SystemData driver requests, preserve coherent power and disk counter history on failed batches, and validate energy-meter metadata and samples.
+- Validate complete settings strings and command-line values, send launcher errors to stderr, and match long executable paths while skipping cloaked windows.
 - Hardened targeted keyboard actions and timed chords against lost foreground ownership and stale timer
   notifications. Each chord stays within one input batch and a short send cancels the sequence. Crash
   retention now prunes unpaired dumps and handles missing markers safely. Regression coverage uses a hidden
