@@ -75,7 +75,7 @@ namespace
 
 void TestRuntimeProbe(bool& success) noexcept;
 bool TestCrashReportStore(const wchar_t* directory);
-void TestProcessViewerScheduling(bool& success) noexcept;
+void TestProcessViewerScheduling(bool& success, bool telemetryProfile = false) noexcept;
 void TestProcessViewerPixelReference(const wchar_t* path, bool& success) noexcept;
 void TestDataSourceLifetime(bool& success) noexcept;
 void TestConstructionWork(bool& success) noexcept;
@@ -9634,6 +9634,12 @@ int wmain(int argumentCount, wchar_t** arguments)
     {
         bool success = true;
         TestProcessViewerScheduling(success);
+        return success ? 0 : 1;
+    }
+    if (argumentCount == 2 && arguments[1] && std::wstring_view(arguments[1]) == L"--viewer-telemetry-profile")
+    {
+        bool success = true;
+        TestProcessViewerScheduling(success, true);
         return success ? 0 : 1;
     }
     if (argumentCount == 2 && arguments[1] && std::wstring_view(arguments[1]) == L"--gpu-resource-retirement")

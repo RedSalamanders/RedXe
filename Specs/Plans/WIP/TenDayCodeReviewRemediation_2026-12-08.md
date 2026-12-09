@@ -356,7 +356,11 @@ wake/present counts as applicable to each change. Use deterministic WARP output 
 [runtime probe](../../Core/Core_PerformanceAndResources.md#production-resource-probe) for application observations.
 Keep the receipts with the [run-evidence contract](../../Testing/Testing_RunEvidence.md) and attribute the result to
 the tested slice. The checkboxes record implementation. Matched product measurements are a separate part of
-the RV-50 qualification.
+the RV-50 qualification. The opt-in `HostPluginTests.exe --viewer-telemetry-profile` uses one shared WARP
+device with all four graph types, ProcessMonitor, and classic Viewer. Swap only the ProcessViewer DLL between
+four Release runs per revision to compare the same 2,048-row ingest, tile and raised frames, hide/reopen cycles,
+and hidden updates. Record the DLL and harness hashes. The application probe still owns real presentation
+statistics and hardware measurements.
 
 - [x] **RV-36** Share bounded `ViewerDrawList` and `TraceDrawList` scratch on their respective GPU resource owners.
   Copy the rows needed for the visible ProcessMonitor pages after `RV-16`. In `HostPlugin`, verify steady `Render`

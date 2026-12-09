@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <psapi.h>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -1700,9 +1701,158 @@ void CheckTelemetryWidgets(RedXeCreateFn create, Surface& surface)
                 "fresh cpu-meter did not inherit shared cpu-graph history");
     }
 }
+void ProfileTelemetryWidgets(RedXeCreateFn create, Surface& surface)
+{
+    Viewer monitor(
+        create, surface, "builtin.process-monitor", "process-monitor", R"json({"plugin":{},"instance":{"groupingMode":"strictTree","columnMode":"1"}})json");
+    wil::com_ptr_nothrow<IRedXeRaisedWidget> raised;
+    Require(SUCCEEDED(monitor.widget.query_to(raised.put())) && raised->SetRaised(TRUE) == S_OK, "profile monitor raise failed");
+    Viewer cpu(create, surface, "builtin.cpu-graph", "cpu-graph");
+    Viewer memory(create, surface, "builtin.memory-graph", "memory-graph");
+    Viewer power(create, surface, "builtin.cpu-power-graph", "cpu-power-graph");
+    Viewer network(create, surface, "builtin.network-graph", "network-graph");
+    Viewer classic(create, surface, "builtin.process-viewer", "process-viewer");
+    constexpr uint32_t rowCount = 2048;
+    std::vector<std::array<RedXeDataValue, 8>> values(rowCount);
+    std::vector<RedXeDataRow> rows(rowCount);
+    constexpr wchar_t name[] = L"Process";
+    for (uint32_t index = 0; index < rowCount; ++index)
+    {
+        auto& row = values[index];
+        for (auto& value : row)
+            value = {sizeof(value), RedXeDataValueTypeUInt64, RedXeDataQualityGood, {0}, 0};
+        row[0].uint64Value     = index + 10U;
+        row[1].valueType       = RedXeDataValueTypeUtf16;
+        row[1].utf16Value      = name;
+        row[1].utf16Characters = static_cast<uint32_t>(std::size(name) - 1);
+        row[2].valueType       = RedXeDataValueTypeFloat64;
+        row[2].float64Value    = static_cast<double>(index % 96);
+        row[3].uint64Value     = 262'144ULL * (index + 2U);
+        row[7].uint64Value     = (index % 16 == 0) ? 0 : (index / 16 * 16 + 10);
+        rows[index]            = {sizeof(RedXeDataRow), row.data(), static_cast<uint32_t>(row.size())};
+    }
+    RedXeDataSnapshot processes{sizeof(processes), 0, "process.activity", 1, 1, rows.data(), rowCount, 8};
+    Observation cpuSample("cpu.summary", 14);
+    cpuSample.Number(2, 8.5);
+    Observation memorySample("memory.summary", 12);
+    memorySample.Integer(0, 64ULL << 30);
+    memorySample.Integer(1, 21ULL << 30);
+    memorySample.Integer(2, 43ULL << 30);
+    memorySample.Integer(3, 35ULL << 30);
+    memorySample.Integer(4, 80ULL << 30);
+    Observation powerSample("cpu.power", 5);
+    powerSample.Number(0, 90.5);
+    powerSample.Number(1, 32.5);
+    powerSample.Integer(2, 2);
+    powerSample.Integer(3, 1);
+    powerSample.Text(4, L"EMI Package");
+    Observation networkSample("network.interface", 22);
+    networkSample.Text(1, L"Ethernet");
+    networkSample.Integer(3, 6);
+    networkSample.Integer(4, 1);
+    networkSample.Integer(5, 1);
+    networkSample.Number(11, 440000.0);
+    networkSample.Number(12, 1250000.0);
+
+    const auto ingest = [&](unsigned step)
+    {
+        ++processes.sequence;
+        ++processes.timestampFileTime100ns;
+        values[0][2].float64Value = static_cast<double>(step % 101);
+        Require(monitor.host.data->Deliver(processes) == S_OK && classic.host.data->Deliver(processes) == S_OK, "profile process ingest failed");
+        cpuSample.Number(0, 20.0 + static_cast<double>(step % 40));
+        cpu.Send(cpuSample);
+        memory.Send(memorySample);
+        power.Send(powerSample);
+        network.Send(networkSample);
+    };
+    constexpr uint32_t tileWidth  = 340;
+    constexpr uint32_t tileHeight = 180;
+    const RedXeGpuPreparationContext prep{sizeof(prep), 96, tileWidth, tileHeight, Surface::width, Surface::height, {}};
+    const std::array<Viewer*, 6> dashboard{&monitor, &cpu, &memory, &power, &network, &classic};
+    const auto render = [&](float time)
+    {
+        for (Viewer* viewer : dashboard)
+            Require(SUCCEEDED(viewer->prepared->Prepare(&prep)) && viewer->Draw(time, 0, 1.0f / 60.0f, false, tileWidth, tileHeight) == S_OK,
+                    "profile tile draw failed");
+        Require(monitor.Draw(time, 1, 1.0f / 60.0f, false) == S_OK, "profile raised draw failed");
+    };
+
+    LARGE_INTEGER frequency{};
+    Require(QueryPerformanceFrequency(&frequency), "profile clock unavailable");
+    const auto measure = [&](const char* phase, const auto& operation)
+    {
+        LARGE_INTEGER start{}, end{};
+        ULONG64 firstCycles = 0, lastCycles = 0;
+        Require(QueryThreadCycleTime(GetCurrentThread(), &firstCycles) && QueryPerformanceCounter(&start), "profile start failed");
+        operation();
+        Require(QueryPerformanceCounter(&end) && QueryThreadCycleTime(GetCurrentThread(), &lastCycles), "profile end failed");
+        PROCESS_MEMORY_COUNTERS_EX memoryCounters{};
+        memoryCounters.cb = sizeof(memoryCounters);
+        Require(GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memoryCounters), sizeof(memoryCounters)),
+                "profile process counters failed");
+        const double milliseconds = 1000.0 * static_cast<double>(end.QuadPart - start.QuadPart) / static_cast<double>(frequency.QuadPart);
+        std::cout << "telemetry_profile " << phase << " wall_ms=" << milliseconds << " thread_cycles=" << lastCycles - firstCycles
+                  << " private_bytes=" << memoryCounters.PrivateUsage << '\n';
+    };
+
+    for (unsigned step = 0; step < 3; ++step)
+        ingest(step);
+    render(1.0f);
+    measure("ingest_32x2048",
+            [&]
+    {
+        for (unsigned step = 0; step < 32; ++step)
+            ingest(step);
+    });
+    measure("tile_and_raised_64",
+            [&]
+    {
+        for (unsigned frame = 0; frame < 64; ++frame)
+            render(2.0f + static_cast<float>(frame) / 60.0f);
+        (void)surface.Pixels();
+    });
+
+    measure("page_switch_16",
+            [&]
+    {
+        for (unsigned turn = 0; turn < 16; ++turn)
+        {
+            for (Viewer* viewer : dashboard)
+                Require(viewer->widget->SetVisible(FALSE) == S_OK, "profile page hide failed");
+            for (Viewer* viewer : dashboard)
+                Require(viewer->widget->SetVisible(TRUE) == S_OK, "profile page reopen failed");
+            render(4.0f + static_cast<float>(turn) / 60.0f);
+        }
+        (void)surface.Pixels();
+    });
+
+    for (Viewer* viewer : dashboard)
+        Require(viewer->widget->SetVisible(FALSE) == S_OK, "profile final page hide failed");
+    const auto notificationCount = [&]() noexcept
+    {
+        uint64_t count = 0;
+        for (const Viewer* viewer : dashboard)
+            count += viewer->host.requests.load();
+        return count;
+    };
+    const uint64_t beforeUpdates = notificationCount();
+    measure("hidden_updates_32",
+            [&]
+    {
+        for (unsigned step = 0; step < 32; ++step)
+        {
+            ++processes.sequence;
+            Require(monitor.host.data->Deliver(processes) == S_FALSE, "profile hidden monitor remained subscribed");
+            Require(classic.host.data->Deliver(processes) == S_FALSE, "profile hidden viewer remained subscribed");
+        }
+    });
+    Require(notificationCount() == beforeUpdates && ! monitor.Moving() && ! classic.Moving(), "profile hidden telemetry requested a frame");
+    std::cout << "telemetry_profile hidden_notifications=0 hidden_fade_wakes=0\n";
+}
 } // namespace
 
-void TestProcessViewerScheduling(bool& success) noexcept
+void TestProcessViewerScheduling(bool& success, bool telemetryProfile) noexcept
 {
     std::wcout << L"[ RUN      ] Process Viewer sample-driven wakes, visible easing and pixel stability\n";
     try
@@ -1729,6 +1879,11 @@ void TestProcessViewerScheduling(bool& success) noexcept
             GetProcAddress(module.get(), "RedXeProcessViewerFailNextAtlasInitialization"));
         Require(failNext != nullptr, "viewer atlas fault export missing");
         Surface surface;
+        if (telemetryProfile)
+        {
+            ProfileTelemetryWidgets(create, surface);
+            return;
+        }
         if (! g_pixelReference.is_open())
         {
 // Named export is bound to its declared Windows/plugin ABI; GetProcAddress erases that type.
@@ -1802,7 +1957,7 @@ void TestProcessViewerPixelReference(const wchar_t* path, bool& success) noexcep
         g_pixelReference.open(std::filesystem::path(path), std::ios::trunc);
         Require(g_pixelReference.is_open(), "pixel reference file failed to open");
         const auto close = wil::scope_exit([]() noexcept { g_pixelReference.close(); });
-        TestProcessViewerScheduling(success);
+        TestProcessViewerScheduling(success, false);
         Require(g_pixelReference.good(), "pixel reference file failed to write");
     }
     catch (...)
