@@ -48,7 +48,10 @@ HRESULT Renderer::Initialize(HWND window, bool forceWarp, DashboardHost& dashboa
     _forceWarp     = forceWarp;
     _dashboardHost = &dashboardHost;
     _dpi           = dpi;
-    return CreateDeviceResources();
+    const HRESULT result = CreateDeviceResources();
+    if (FAILED(result))
+        Shutdown();
+    return result;
 }
 
 void Renderer::SetDockPresentation(bool enabled, UINT width, UINT height) noexcept
