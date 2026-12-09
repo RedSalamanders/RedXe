@@ -603,18 +603,19 @@ public:
         {
             return E_UNEXPECTED;
         }
-        _list.Reset();
-        (void)_list.AddFill(layout.panel.x, layout.panel.y, layout.panel.width, layout.panel.height, 0.07f, 0.07f, 0.08f, 1.0f, 8.0f);
-        HRESULT result = gpu->Render(context->deviceContext, width, height, _list);
+        ViewerDrawList& list = gpu->DrawScratch();
+        list.Reset();
+        (void)list.AddFill(layout.panel.x, layout.panel.y, layout.panel.width, layout.panel.height, 0.07f, 0.07f, 0.08f, 1.0f, 8.0f);
+        HRESULT result = gpu->Render(context->deviceContext, width, height, list);
         if (SUCCEEDED(result))
         {
             result = _gpu.DrawFaces(context->deviceContext, width, height, layout.grid);
         }
-        _list.Reset();
+        list.Reset();
         DrawOverlay(*gpu, layout);
         if (SUCCEEDED(result))
         {
-            result = gpu->Render(context->deviceContext, width, height, _list);
+            result = gpu->Render(context->deviceContext, width, height, list);
         }
         return result;
     }
@@ -779,7 +780,7 @@ private:
             }
             written += appended;
         }
-        AppendLine(gpu, _list, layout.metrics, layout.textX, y, layout.textWidth, text.data(), 0.72f, 0.92f, 0.72f);
+        AppendLine(gpu, gpu.DrawScratch(), layout.metrics, layout.textX, y, layout.textWidth, text.data(), 0.72f, 0.92f, 0.72f);
     }
 
     void DrawOverlay(ViewerGpuResources& gpu, const Layout& layout) noexcept
@@ -794,28 +795,28 @@ private:
             const bool pressed = (snapshot.keys & (1U << slot)) != 0;
             if (pressed)
             {
-                (void)_list.AddStroke(key.x - 2.0f, key.y - 2.0f, key.width + 4.0f, key.height + 4.0f, 1.0f, 0.85f, 0.2f, 1.0f, 6.0f, 3.0f);
+                (void)gpu.DrawScratch().AddStroke(key.x - 2.0f, key.y - 2.0f, key.width + 4.0f, key.height + 4.0f, 1.0f, 0.85f, 0.2f, 1.0f, 6.0f, 3.0f);
             }
             else if (snapshot.invalid[slot])
             {
-                (void)_list.AddStroke(key.x, key.y, key.width, key.height, 0.9f, 0.2f, 0.2f, 0.9f, 4.0f, 2.0f);
+                (void)gpu.DrawScratch().AddStroke(key.x, key.y, key.width, key.height, 0.9f, 0.2f, 0.2f, 0.9f, 4.0f, 2.0f);
             }
             else if (snapshot.overrides[slot].kind != OverrideKind::None)
             {
-                (void)_list.AddStroke(key.x, key.y, key.width, key.height, 0.3f, 0.7f, 1.0f, 0.9f, 4.0f, 2.0f);
+                (void)gpu.DrawScratch().AddStroke(key.x, key.y, key.width, key.height, 0.3f, 0.7f, 1.0f, 0.9f, 4.0f, 2.0f);
             }
             (void)swprintf_s(text.data(), text.size(), L"%u %S", slot + 1U, ActionLabel(snapshot.actions[slot]));
             const uint32_t characters = static_cast<uint32_t>(wcsnlen_s(text.data(), text.size()));
             const float labelWidth    = gpu.MeasureText(text.data(), characters, metrics.keyLabel);
-            (void)_list.AddFill(key.x + 2.0f, key.y + 2.0f, labelWidth + 8.0f, metrics.keyLabel + 4.0f, 0.0f, 0.0f, 0.0f, 0.55f, 4.0f);
-            (void)gpu.AppendText(_list, key.x + 6.0f, key.y + 4.0f, metrics.keyLabel, 1.0f, 1.0f, 1.0f, 1.0f, text.data(), characters);
+            (void)gpu.DrawScratch().AddFill(key.x + 2.0f, key.y + 2.0f, labelWidth + 8.0f, metrics.keyLabel + 4.0f, 0.0f, 0.0f, 0.0f, 0.55f, 4.0f);
+            (void)gpu.AppendText(gpu.DrawScratch(), key.x + 6.0f, key.y + 4.0f, metrics.keyLabel, 1.0f, 1.0f, 1.0f, 1.0f, text.data(), characters);
         }
         // Page buttons.
         for (uint32_t button = 0; button < 2; ++button)
         {
             const Rect& rect   = layout.pageButtons[button];
             const bool pressed = (snapshot.pageButtons & (1U << button)) != 0;
-            AppendChip(gpu, _list, metrics, rect, button == 0 ? L"< page" : L"page >", pressed);
+            AppendChip(gpu, gpu.DrawScratch(), metrics, rect, button == 0 ? L"< page" : L"page >", pressed);
         }
 
         // Status column.
@@ -825,7 +826,7 @@ private:
         const wchar_t* link  = snapshot.connected ? (snapshot.synthetic ? L"synthetic" : L"usb") : L"disconnected";
         (void)swprintf_s(
             text.data(), text.size(), L"Keypad %s · lane %s · access %s", link, snapshot.laneRunning ? L"on" : L"off", snapshot.deviceAccess ? L"yes" : L"no");
-        AppendLine(gpu, _list, metrics, x, y, maxWidth, text.data(), snapshot.connected ? 0.65f : 1.0f, snapshot.connected ? 1.0f : 0.55f, 0.65f);
+        AppendLine(gpu, gpu.DrawScratch(), metrics, x, y, maxWidth, text.data(), snapshot.connected ? 0.65f : 1.0f, snapshot.connected ? 1.0f : 0.55f, 0.65f);
         (void)swprintf_s(text.data(),
                          text.size(),
                          L"19A1@%02X 1B04@%02X 8040@%02X · ports %u · page %u/%u",
@@ -835,7 +836,7 @@ private:
                          snapshot.portCount,
                          snapshot.keyPage + 1U,
                          snapshot.keyPageCount);
-        AppendLine(gpu, _list, metrics, x, y, maxWidth, text.data(), kTextPrimary, kTextPrimary, kTextPrimary);
+        AppendLine(gpu, gpu.DrawScratch(), metrics, x, y, maxWidth, text.data(), kTextPrimary, kTextPrimary, kTextPrimary);
         (void)swprintf_s(text.data(),
                          text.size(),
                          L"bright %u · faces %u (gen %u) · img %u",
@@ -843,7 +844,7 @@ private:
                          snapshot.facesWritten,
                          snapshot.faceGeneration,
                          snapshot.counters.imagesWritten);
-        AppendLine(gpu, _list, metrics, x, y, maxWidth, text.data(), kTextPrimary, kTextPrimary, kTextPrimary);
+        AppendLine(gpu, gpu.DrawScratch(), metrics, x, y, maxWidth, text.data(), kTextPrimary, kTextPrimary, kTextPrimary);
         (void)swprintf_s(text.data(),
                          text.size(),
                          L"in %u · out %u · errors %u · hid++ 0x%02X",
@@ -851,7 +852,7 @@ private:
                          snapshot.counters.reportsOut,
                          snapshot.counters.commandErrors,
                          snapshot.counters.lastHidppError);
-        AppendLine(gpu, _list, metrics, x, y, maxWidth, text.data(), kTextPrimary, kTextPrimary, kTextPrimary);
+        AppendLine(gpu, gpu.DrawScratch(), metrics, x, y, maxWidth, text.data(), kTextPrimary, kTextPrimary, kTextPrimary);
         (void)swprintf_s(text.data(),
                          text.size(),
                          L"host %u/%u %s%s · actions %u (last %S)",
@@ -861,16 +862,16 @@ private:
                          (snapshot.host.flags & RedXeHostStateRaised) != 0 ? L" [raised]" : L"",
                          snapshot.actionsRequested,
                          snapshot.lastAction.data());
-        AppendLine(gpu, _list, metrics, x, y, maxWidth, text.data(), kTextPrimary, kTextPrimary, kTextPrimary);
+        AppendLine(gpu, gpu.DrawScratch(), metrics, x, y, maxWidth, text.data(), kTextPrimary, kTextPrimary, kTextPrimary);
         if (snapshot.competingWriter)
         {
-            AppendLine(gpu, _list, metrics, x, y, maxWidth, L"Logi Options+ is running: faces may be repainted", 1.0f, 0.78f, 0.35f);
+            AppendLine(gpu, gpu.DrawScratch(), metrics, x, y, maxWidth, L"Logi Options+ is running: faces may be repainted", 1.0f, 0.78f, 0.35f);
         }
         else if (FAILED(snapshot.lastFailure))
         {
             (void)swprintf_s(
                 text.data(), text.size(), L"last failure 0x%08X after %u attempt(s)", static_cast<unsigned>(snapshot.lastFailure), snapshot.connectAttempts);
-            AppendLine(gpu, _list, metrics, x, y, maxWidth, text.data(), 1.0f, 0.6f, 0.6f);
+            AppendLine(gpu, gpu.DrawScratch(), metrics, x, y, maxWidth, text.data(), 1.0f, 0.6f, 0.6f);
         }
         else if (snapshot.systemFeed)
         {
@@ -881,12 +882,12 @@ private:
                              snapshot.system.cpuPercent,
                              snapshot.system.memoryPercent,
                              snapshot.system.gpuPercent);
-            AppendLine(gpu, _list, metrics, x, y, maxWidth, text.data(), kTextSecondary, kTextSecondary, kTextSecondary);
+            AppendLine(gpu, gpu.DrawScratch(), metrics, x, y, maxWidth, text.data(), kTextSecondary, kTextSecondary, kTextSecondary);
         }
         else
         {
             AppendLine(gpu,
-                       _list,
+                       gpu.DrawScratch(),
                        metrics,
                        x,
                        y,
@@ -902,11 +903,11 @@ private:
         const wchar_t* modes[] = {L"Press", L"Color", L"Picture", L"Clear"};
         for (uint32_t index = 0; index < layout.modeChips.size(); ++index)
         {
-            AppendChip(gpu, _list, metrics, layout.modeChips[index], modes[index], static_cast<uint32_t>(_mode) == index);
+            AppendChip(gpu, gpu.DrawScratch(), metrics, layout.modeChips[index], modes[index], static_cast<uint32_t>(_mode) == index);
         }
-        AppendChip(gpu, _list, metrics, layout.syntheticChip, L"Synthetic", snapshot.synthetic);
-        AppendChip(gpu, _list, metrics, layout.brightnessDown, L"Bright -", false);
-        AppendChip(gpu, _list, metrics, layout.brightnessUp, L"Bright +", false);
+        AppendChip(gpu, gpu.DrawScratch(), metrics, layout.syntheticChip, L"Synthetic", snapshot.synthetic);
+        AppendChip(gpu, gpu.DrawScratch(), metrics, layout.brightnessDown, L"Bright -", false);
+        AppendChip(gpu, gpu.DrawScratch(), metrics, layout.brightnessUp, L"Bright +", false);
 
         // Dialpad: the HID++ vendor collection carries the four buttons; the dial and roller are the wheels of its
         // mouse collection, read through Raw Input.
@@ -920,17 +921,17 @@ private:
                              dialpad.features.reprogControls,
                              dialpad.counters.reportsIn,
                              dialpad.buttonPresses);
-            AppendLine(gpu, _list, metrics, x, y, maxWidth, text.data(), 0.65f, 1.0f, 0.65f);
+            AppendLine(gpu, gpu.DrawScratch(), metrics, x, y, maxWidth, text.data(), 0.65f, 1.0f, 0.65f);
         }
         else if (FAILED(dialpad.lastFailure) && dialpad.lastFailure != HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED))
         {
             (void)swprintf_s(
                 text.data(), text.size(), L"Dialpad failed 0x%08X after %u attempt(s)", static_cast<unsigned>(dialpad.lastFailure), dialpad.connectAttempts);
-            AppendLine(gpu, _list, metrics, x, y, maxWidth, text.data(), 1.0f, 0.6f, 0.6f);
+            AppendLine(gpu, gpu.DrawScratch(), metrics, x, y, maxWidth, text.data(), 1.0f, 0.6f, 0.6f);
         }
         else
         {
-            AppendLine(gpu, _list, metrics, x, y, maxWidth, L"Dialpad not connected (Bluetooth, PID BC00)", 1.0f, 0.55f, 0.65f);
+            AppendLine(gpu, gpu.DrawScratch(), metrics, x, y, maxWidth, L"Dialpad not connected (Bluetooth, PID BC00)", 1.0f, 0.55f, 0.65f);
         }
         const WheelState& wheels = dialpad.wheels;
         if (dialpad.wheelsListening)
@@ -945,7 +946,7 @@ private:
                              dialpad.turns[0].data(),
                              dialpad.turns[1].data(),
                              dialpad.wheelSteps);
-            AppendLine(gpu, _list, metrics, x, y, maxWidth, text.data(), kTextPrimary, kTextPrimary, kTextPrimary);
+            AppendLine(gpu, gpu.DrawScratch(), metrics, x, y, maxWidth, text.data(), kTextPrimary, kTextPrimary, kTextPrimary);
             (void)swprintf_s(text.data(),
                              text.size(),
                              L"roller %+d (raw %+d, %u ev) -> %S / %S",
@@ -954,16 +955,17 @@ private:
                              wheels.rollerEvents,
                              dialpad.turns[2].data(),
                              dialpad.turns[3].data());
-            AppendLine(gpu, _list, metrics, x, y, maxWidth, text.data(), kTextPrimary, kTextPrimary, kTextPrimary);
+            AppendLine(gpu, gpu.DrawScratch(), metrics, x, y, maxWidth, text.data(), kTextPrimary, kTextPrimary, kTextPrimary);
         }
         else if (dialpad.wheelsWanted)
         {
             // The dialpad is there and a turn is bound, yet the sink could not be registered.
-            AppendLine(gpu, _list, metrics, x, y, maxWidth, L"wheels: raw input unavailable", 1.0f, 0.78f, 0.35f);
+            AppendLine(gpu, gpu.DrawScratch(), metrics, x, y, maxWidth, L"wheels: raw input unavailable", 1.0f, 0.78f, 0.35f);
         }
         else
         {
-            AppendLine(gpu, _list, metrics, x, y, maxWidth, L"wheels: idle (no dialpad or no turn bound)", kTextSecondary, kTextSecondary, kTextSecondary);
+            AppendLine(
+                gpu, gpu.DrawScratch(), metrics, x, y, maxWidth, L"wheels: idle (no dialpad or no turn bound)", kTextSecondary, kTextSecondary, kTextSecondary);
         }
         // Unbound buttons are not diverted (they keep working as Back/Forward and their keyboard usages) and are
         // shown in brackets; a tap still injects the press so a binding can be exercised without hardware.
@@ -972,15 +974,19 @@ private:
         for (uint32_t button = 0; button < kDialpadButtonCount; ++button)
         {
             const bool diverted = (dialpad.divertedButtons & (1U << button)) != 0;
-            AppendChip(
-                gpu, _list, metrics, layout.dialButtons[button], diverted ? dialNames[button] : nativeNames[button], (dialpad.buttons & (1U << button)) != 0);
+            AppendChip(gpu,
+                       gpu.DrawScratch(),
+                       metrics,
+                       layout.dialButtons[button],
+                       diverted ? dialNames[button] : nativeNames[button],
+                       (dialpad.buttons & (1U << button)) != 0);
         }
 
         // Trace: the newest frames of both devices, merged by tick, as many as fit.
         y = layout.traceY;
         (void)swprintf_s(
             text.data(), text.size(), L"HID++ trace · mouse 0x%02X motion %u other %u", wheels.buttonMask, wheels.motionEvents, wheels.otherReports);
-        AppendLine(gpu, _list, metrics, x, y, maxWidth, text.data(), kTextSecondary, kTextSecondary, kTextSecondary);
+        AppendLine(gpu, gpu.DrawScratch(), metrics, x, y, maxWidth, text.data(), kTextSecondary, kTextSecondary, kTextSecondary);
         const uint32_t room  = y + metrics.line <= layout.bottom ? static_cast<uint32_t>((layout.bottom - y) / metrics.line) : 0U;
         const uint32_t lines = std::min(room, kTraceLines);
         // Pick the newest `lines` entries from the two oldest-first arrays, then print them oldest first.
@@ -1016,7 +1022,6 @@ private:
     IRedXeHost* _host;
     std::array<char, 128> _instanceId{};
     MonitorGpu _gpu;
-    ViewerDrawList _list;
     MonitorSnapshot _snapshot{};
     bool _snapshotValid     = false;
     bool _preparationFailed = false;

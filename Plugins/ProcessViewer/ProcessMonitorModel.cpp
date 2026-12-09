@@ -649,13 +649,24 @@ void ProcessMonitorModel::IngestSnapshot(const ProcessSampleInput* inputs, uint3
         }
     }
 
-    // Build parent indices for tree modes.
+    // Index by PID once so a full SystemData batch need not scan every row for each parent.
+    const bool treeMode = _options.groupingMode == ProcessGroupingMode::AppTree || _options.groupingMode == ProcessGroupingMode::StrictTree;
+    std::array<uint32_t, kMaxRawProcesses> pidIndex;
+    const auto pidEnd = pidIndex.begin() + _rawCount;
+    if (treeMode)
+    {
+        for (uint32_t i = 0; i < _rawCount; ++i)
+            pidIndex[i] = i;
+        std::sort(pidIndex.begin(), pidEnd, [&](uint32_t a, uint32_t b) noexcept {
+            return _raw[a].processId != _raw[b].processId ? _raw[a].processId < _raw[b].processId : a < b;
+        });
+    }
     for (uint32_t i = 0; i < _rawCount; ++i)
     {
         RawNode& node    = _raw[i];
         node.parentIndex = -1;
         node.rootIndex   = i;
-        if (_options.groupingMode == ProcessGroupingMode::Flat || _options.groupingMode == ProcessGroupingMode::ByName)
+        if (! treeMode)
         {
             continue;
         }
@@ -663,23 +674,17 @@ void ProcessMonitorModel::IngestSnapshot(const ProcessSampleInput* inputs, uint3
         {
             continue;
         }
-        for (uint32_t j = 0; j < _rawCount; ++j)
+        auto match = std::lower_bound(
+            pidIndex.begin(), pidEnd, node.parentProcessId, [&](uint32_t index, uint64_t pid) noexcept { return _raw[index].processId < pid; });
+        for (; match != pidEnd && _raw[*match].processId == node.parentProcessId; ++match)
         {
-            if (j == i)
-            {
+            const RawNode& parent = _raw[*match];
+            if (_options.groupingMode == ProcessGroupingMode::AppTree && parent.isBarrier)
                 continue;
-            }
-            if (_raw[j].processId == node.parentProcessId)
-            {
-                if (_options.groupingMode == ProcessGroupingMode::AppTree && _raw[j].isBarrier)
-                    continue;
-                if (node.createTime100ns != 0 && _raw[j].createTime100ns != 0 && _raw[j].createTime100ns > node.createTime100ns)
-                {
-                    continue;
-                }
-                node.parentIndex = static_cast<int32_t>(j);
-                break;
-            }
+            if (node.createTime100ns != 0 && parent.createTime100ns > node.createTime100ns)
+                continue;
+            node.parentIndex = static_cast<int32_t>(*match);
+            break;
         }
     }
 

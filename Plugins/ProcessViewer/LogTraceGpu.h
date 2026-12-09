@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <d3d11.h>
 
-inline constexpr uint32_t kTraceMaxVertices      = 24576;
+inline constexpr uint32_t kTraceMaxVertices      = 45'000;
 inline constexpr uint32_t kTraceGpuBatchVertices = 4096;
 
 struct TraceVertex final
@@ -38,7 +38,6 @@ public:
     }
 
     void AddQuad(float x, float y, float width, float height, float r, float g, float b, float a) noexcept;
-    void AddTriangle(float x0, float y0, float x1, float y1, float x2, float y2, float r, float g, float b, float a) noexcept;
     void AddLevelPointer(float tipX, float tipY, float width, float halfHeight, float r, float g, float b, float a) noexcept;
     void AddLineRibbonAndFill(const float* xs,
                               const float* ys,
@@ -80,4 +79,5 @@ void ComputeMonotoneCubicTangents(const float* xs, const float* ys, float* tange
 
 [[nodiscard]] HRESULT LogTraceGpuAcquire(ID3D11Device* device) noexcept;
 void LogTraceGpuRelease() noexcept;
+[[nodiscard]] TraceDrawList& LogTraceDrawScratch() noexcept;
 [[nodiscard]] HRESULT LogTraceGpuRender(ID3D11DeviceContext* context, float width, float height, const TraceDrawList& list) noexcept;

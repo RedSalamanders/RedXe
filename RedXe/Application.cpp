@@ -1328,6 +1328,38 @@ int Application::RunSelfTest(std::wstring_view settingsPath) noexcept
         return FailSelfTest(L"The window was created before it could hear TaskbarCreated.");
     }
 
+#if defined(ENABLE_TESTS)
+    {
+        // Use the real main-window dispatch. Device access is disabled, so the sequence only updates the counters.
+        const HWND fixtureWindow     = _window.get();
+        const auto* keyPress         = HostActionCatalog::Find("keys.press");
+        const uint32_t initialInputs = HostActions::CopyCounters().injectedInputs;
+        HostActions::SetHostWindow(fixtureWindow, nullptr);
+        _dockDashboardResizePending = true;
+        const auto clear            = wil::scope_exit([&]() noexcept
+        {
+            (void)KillTimer(fixtureWindow, kDockDashboardResizeTimerId);
+            HostActions::SetHostWindow(nullptr, nullptr);
+            _dockDashboardResizePending = false;
+        });
+        if (! keyPress || ! SetTimer(fixtureWindow, kDockDashboardResizeTimerId, 16, nullptr) ||
+            HostActions::Execute(*keyPress, "Ctrl+A,wait:35,Ctrl+B", false, nullptr) != S_FALSE ||
+            HostActions::CopyCounters().injectedInputs != initialInputs + 4)
+            return FailSelfTest(L"The dock resize and key sequence timers could not be armed together.");
+
+        const uint64_t deadline = GetTickCount64() + 1000;
+        while (GetTickCount64() < deadline && (_dockDashboardResizePending || HostActions::CopyCounters().injectedInputs != initialInputs + 8))
+        {
+            (void)MsgWaitForMultipleObjectsEx(0, nullptr, 50, QS_TIMER, MWMO_INPUTAVAILABLE);
+            MSG timer{};
+            if (PeekMessageW(&timer, fixtureWindow, WM_TIMER, WM_TIMER, PM_REMOVE))
+                DispatchMessageW(&timer);
+        }
+        if (_dockDashboardResizePending || HostActions::CopyCounters().injectedInputs != initialInputs + 8)
+            return FailSelfTest(L"The main window did not dispatch the dock resize and key sequence timers independently.");
+    }
+#endif
+
     RECT clientBounds{};
     const UINT windowDpi            = GetDpiForWindow(_window.get());
     const SIZE expectedClientSize   = ScaleXeneonClientSize(windowDpi);

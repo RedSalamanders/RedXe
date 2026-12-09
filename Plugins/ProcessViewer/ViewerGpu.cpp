@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstring>
 #include <dwrite.h>
+#include <new>
 
 #pragma warning(push)
 #pragma warning(disable : 4625 4626 5026 5027 28182)
@@ -30,9 +31,6 @@ SRWLOCK g_gpuLock = SRWLOCK_INIT;
 ViewerGpuResources g_resources;
 uint32_t g_users = 0;
 std::atomic<uint32_t> g_liveResourceSets{0};
-std::atomic<uint32_t> g_mapCount{0};
-std::atomic<uint32_t> g_drawCount{0};
-std::atomic<uint32_t> g_typographyCount{0};
 std::atomic<bool> g_failNextInitializationForTest{false};
 std::atomic<uint32_t> g_uploadCellCount{0};
 std::atomic<uint64_t> g_uploadBytes{0};
@@ -292,6 +290,9 @@ HRESULT ViewerGpuResources::Initialize(ID3D11Device* device) noexcept
     // Cold-only private test fault, after the CPU allocation and raster work, before committing GPU resources.
     if (g_failNextInitializationForTest.exchange(false, std::memory_order_relaxed))
         return E_OUTOFMEMORY;
+    auto scratch = std::unique_ptr<ViewerDrawList>{new (std::nothrow) ViewerDrawList};
+    if (! scratch)
+        return E_OUTOFMEMORY;
 
     wil::com_ptr_nothrow<ID3D11VertexShader> vertexShader;
     result = device->CreateVertexShader(g_ViewerVertexShader, sizeof(g_ViewerVertexShader), nullptr, vertexShader.put());
@@ -421,6 +422,7 @@ HRESULT ViewerGpuResources::Initialize(ID3D11Device* device) noexcept
     }
 
     ResetGpuResources();
+    _drawScratch    = std::move(scratch);
     _deviceIdentity = device;
     _vertexShader   = std::move(vertexShader);
     _pixelShader    = std::move(pixelShader);
@@ -443,6 +445,7 @@ void ViewerGpuResources::Reset() noexcept
     ReleasePreparationFonts();
     ResetGpuResources();
     _atlasPixels.reset();
+    _drawScratch.reset();
     _glyphCount = 0;
     _dirtyGlyphs.reset();
 }
@@ -520,7 +523,6 @@ HRESULT ViewerGpuResources::BuildStaticAtlas() noexcept
     }
     _dynamicCursor = _glyphCount;
     _dirtyGlyphs.reset(); // Initial texture creation already uploads the complete static atlas.
-    g_typographyCount.fetch_add(1, std::memory_order_relaxed);
     return S_OK;
 }
 
@@ -620,9 +622,12 @@ HRESULT ViewerGpuResources::EnsureGlyphs(const wchar_t* text, uint32_t character
         {
             _glyphCount = slot + 1;
         }
+        else
+        {
+            ++_evictionEpoch;
+        }
         _dirtyGlyphs.set(slot);
     }
-    g_typographyCount.fetch_add(1, std::memory_order_relaxed);
     return S_OK;
 }
 
@@ -770,9 +775,7 @@ HRESULT ViewerGpuResources::Render(ID3D11DeviceContext* context, float width, fl
         }
         std::memcpy(mapped.pData, list.Data() + quadOffset, sizeof(ViewerQuadInstance) * batchCount);
         context->Unmap(_instanceBuffer.get(), 0);
-        g_mapCount.fetch_add(1, std::memory_order_relaxed);
         context->DrawInstanced(6, batchCount, 0, 0);
-        g_drawCount.fetch_add(1, std::memory_order_relaxed);
     }
     return S_OK;
 }
@@ -850,14 +853,4 @@ void ViewerGpuFailNextGlyphPreparationForTest() noexcept
 void ViewerGpuFailNextInitializationForTest() noexcept
 {
     g_failNextInitializationForTest.store(true, std::memory_order_relaxed);
-}
-
-void ViewerGpuLock() noexcept
-{
-    AcquireSRWLockExclusive(&g_gpuLock);
-}
-
-void ViewerGpuUnlock() noexcept
-{
-    ReleaseSRWLockExclusive(&g_gpuLock);
 }

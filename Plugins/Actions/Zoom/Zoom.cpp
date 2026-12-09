@@ -22,8 +22,8 @@ namespace
 constexpr std::array kMetadata{
     RedXePluginMetadata{sizeof(RedXePluginMetadata),
                         Zoom::kPluginId,
-                        L"Zoom web",
-                        L"Open the Zoom web join page or a meeting invite in the default browser.",
+                        L"Zoom",
+                        L"Open Zoom web meetings and forward meeting shortcuts to the desktop client.",
                         L"RedXe",
                         L"1.0.0",
                         RedXePluginCapabilityActions},
@@ -143,22 +143,37 @@ constexpr std::array kZoomActions{
 struct ZoomForwardedAction final
 {
     size_t descriptorIndex;
+    std::string_view actionName;
     const char* hostAction;
     const char* defaultTarget;
 };
 constexpr std::array kZoomForwardedActions{
-    ZoomForwardedAction{2, "system.window.focus", "exe:Zoom.exe"},
-    ZoomForwardedAction{3, "keys.press", "Alt+A@exe:Zoom.exe"},
-    ZoomForwardedAction{4, "keys.press", "Alt+V@exe:Zoom.exe"},
-    ZoomForwardedAction{5, "keys.press", "Alt+S@exe:Zoom.exe"},
-    ZoomForwardedAction{6, "keys.press", "Alt+T@exe:Zoom.exe"},
-    ZoomForwardedAction{7, "keys.press", "Alt+R@exe:Zoom.exe"},
-    ZoomForwardedAction{8, "keys.press", "Alt+Y@exe:Zoom.exe"},
-    ZoomForwardedAction{9, "keys.press", "Alt+H@exe:Zoom.exe"},
-    ZoomForwardedAction{10, "keys.press", "Alt+U@exe:Zoom.exe"},
-    ZoomForwardedAction{11, "keys.press", "Alt+F1@exe:Zoom.exe"},
-    ZoomForwardedAction{12, "keys.press", "Alt+Q@exe:Zoom.exe"},
+    ZoomForwardedAction{2, "zoom.focus", "system.window.focus", "exe:Zoom.exe"},
+    ZoomForwardedAction{3, "zoom.mute", "keys.press", "Alt+A@exe:Zoom.exe"},
+    ZoomForwardedAction{4, "zoom.video", "keys.press", "Alt+V@exe:Zoom.exe"},
+    ZoomForwardedAction{5, "zoom.share", "keys.press", "Alt+S@exe:Zoom.exe"},
+    ZoomForwardedAction{6, "zoom.share.pause", "keys.press", "Alt+T@exe:Zoom.exe"},
+    ZoomForwardedAction{7, "zoom.record", "keys.press", "Alt+R@exe:Zoom.exe"},
+    ZoomForwardedAction{8, "zoom.raiseHand", "keys.press", "Alt+Y@exe:Zoom.exe"},
+    ZoomForwardedAction{9, "zoom.chat", "keys.press", "Alt+H@exe:Zoom.exe"},
+    ZoomForwardedAction{10, "zoom.participants", "keys.press", "Alt+U@exe:Zoom.exe"},
+    ZoomForwardedAction{11, "zoom.view", "keys.press", "Alt+F1@exe:Zoom.exe"},
+    ZoomForwardedAction{12, "zoom.leave", "keys.press", "Alt+Q@exe:Zoom.exe"},
 };
+consteval bool VerifyForwardedActions() noexcept
+{
+    std::array<bool, kZoomActions.size()> used{};
+    for (const auto& entry : kZoomForwardedActions)
+    {
+        if (entry.descriptorIndex < 2 || entry.descriptorIndex >= kZoomActions.size() || used[entry.descriptorIndex] ||
+            entry.actionName != kZoomActions[entry.descriptorIndex].name)
+            return false;
+        used[entry.descriptorIndex] = true;
+    }
+    return kZoomActions.size() == kZoomForwardedActions.size() + 2U;
+}
+static_assert(VerifyForwardedActions());
+
 constexpr std::array kZoomNamespaces{
     RedXeActionNamespace{sizeof(RedXeActionNamespace), static_cast<uint32_t>(kZoomActions.size()), Zoom::kActionNamespace, kZoomActions.data()}};
 constexpr RedXeActionContract kZoomActionContract{sizeof(RedXeActionContract), static_cast<uint32_t>(kZoomNamespaces.size()), kZoomNamespaces.data()};

@@ -1,5 +1,6 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot '../.ci-engine/Tools/Modules/Ci.Policy.psm1') -ErrorAction Stop
 
 function Get-CommonGitDirectory([string] $Tree) {
     $directory = git -C $Tree rev-parse --path-format=absolute --git-common-dir 2>$null
@@ -10,6 +11,8 @@ function Get-CommonGitDirectory([string] $Tree) {
 function Add-RedXePairedWorktree {
     param([string] $Repository, [string] $RunRoot, [ValidateSet('A','B')][string] $Role, [string] $Source,
           [Collections.Generic.List[object]] $Ownership)
+    $commit = git -C $Repository rev-parse --verify --end-of-options "$Source^{commit}" 2>$null
+    if ($LASTEXITCODE -ne 0) { throw "Could not resolve $Source to a commit in $Repository." }
     $tree = Assert-CiContainedPath -Root $RunRoot -Path (Join-Path $RunRoot $Role)
     if (Test-Path -LiteralPath $tree) { throw "The paired build path already exists: $tree" }
     $registered = @(git -C $Repository worktree list --porcelain)
@@ -17,9 +20,9 @@ function Add-RedXePairedWorktree {
         throw "The paired build path could not be reserved: $tree"
     }
     # Record the attempted path before Git creates it. A failure may leave a fully registered checkout behind.
-    $Ownership.Add([pscustomobject]@{ path = $tree; source = $Source; commonDirectory = (Get-CommonGitDirectory $Repository) })
-    git -C $Repository -c core.longpaths=true worktree add --quiet --detach $tree $Source
-    if ($LASTEXITCODE -ne 0) { throw "Could not check out $Role at $Source." }
+    $Ownership.Add([pscustomobject]@{ path = $tree; source = $commit; commonDirectory = (Get-CommonGitDirectory $Repository) })
+    git -C $Repository -c core.longpaths=true worktree add --quiet --detach $tree $commit
+    if ($LASTEXITCODE -ne 0) { throw "Could not check out $Role at $commit." }
     return $tree
 }
 
@@ -44,8 +47,12 @@ function Remove-RedXePairedWorktree {
         if ($LASTEXITCODE -ne 1) { throw 'The checkout is no longer detached.' }
         $changes = @(git -C $tree status --porcelain --untracked-files=normal)
         if ($LASTEXITCODE -ne 0 -or $changes.Count) { throw 'The checkout is dirty or could not be inspected.' }
-        $engine = Join-Path $tree '.ci-engine'
-        if (Test-Path -LiteralPath (Join-Path $engine '.git')) {
+        $engine = Assert-CiContainedPath -Root $tree -Path (Join-Path $tree '.ci-engine')
+        $engineGit = Assert-CiContainedPath -Root $tree -Path (Join-Path $engine '.git')
+        if (Test-Path -LiteralPath $engineGit) {
+            if (!(Test-Path -LiteralPath $engineGit -PathType Container) -or (Get-CommonGitDirectory $engine) -ine $engineGit) {
+                throw 'The nested engine checkout refers to an external Git directory.'
+            }
             $engineChanges = @(git -C $engine status --porcelain --untracked-files=normal)
             if ($LASTEXITCODE -ne 0 -or $engineChanges.Count) { throw 'The nested engine checkout is dirty or could not be inspected.' }
         }

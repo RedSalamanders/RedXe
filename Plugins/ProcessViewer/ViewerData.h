@@ -2,10 +2,22 @@
 
 #include "PlugInterfaces/Data.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace ProcessViewerData
 {
+[[nodiscard]] inline float SmootherStep(float t) noexcept
+{
+    t = std::clamp(t, 0.0f, 1.0f);
+    return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+}
+
+template <typename Contains> [[nodiscard]] bool IsFilterAdapterName(const wchar_t* text, uint32_t characters, Contains contains) noexcept
+{
+    return contains(text, characters, L"WFP") || contains(text, characters, L"QoS Packet") || contains(text, characters, L"Native MAC") ||
+           contains(text, characters, L"Lightweight Filter") || contains(text, characters, L"Kernel Debug");
+}
 [[nodiscard]] inline const RedXeDataValue* RowValues(const RedXeDataRow& row, uint32_t minimum) noexcept
 {
     if (row.sizeBytes != sizeof(RedXeDataRow) || ! row.values || row.valueCount < minimum)

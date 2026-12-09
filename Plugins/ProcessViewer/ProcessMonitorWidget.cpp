@@ -7,6 +7,7 @@
 #include "ProcessViewerHistoryCache.h"
 #include "ViewerData.h"
 #include "ViewerGpu.h"
+#include "ViewerOptions.h"
 #include "WheelDetent.h"
 
 #include <algorithm>
@@ -58,43 +59,7 @@ constexpr wchar_t kRightChevron[]              = L"\u25B8";
 constexpr wchar_t kDownChevron[]               = L"\u25BE";
 constexpr wchar_t kMiddleDot[]                 = L"\u00B7";
 
-struct PanelColor final
-{
-    float r = 0.0f;
-    float g = 0.0f;
-    float b = 0.0f;
-};
-
-[[nodiscard]] PanelColor PanelColorFromOptions(const RedXeFactoryOptions* options) noexcept
-{
-    const uint32_t rgb = RedXeBackgroundRgb(options);
-    return {static_cast<float>((rgb >> 16U) & 0xFFU) / 255.0f, static_cast<float>((rgb >> 8U) & 0xFFU) / 255.0f, static_cast<float>(rgb & 0xFFU) / 255.0f};
-}
-
-[[nodiscard]] bool ParseBoolLiteral(std::string_view value, bool& out) noexcept
-{
-    if (value == "true")
-    {
-        out = true;
-        return true;
-    }
-    if (value == "false")
-    {
-        out = false;
-        return true;
-    }
-    return false;
-}
-
-[[nodiscard]] bool ParseQuotedString(std::string_view value, std::string_view& out) noexcept
-{
-    if (value.size() < 2 || value.front() != '"' || value.back() != '"')
-    {
-        return false;
-    }
-    out = value.substr(1, value.size() - 2);
-    return true;
-}
+using ViewerOptions::PanelColor;
 
 void AppendClippedText(ViewerGpuResources& resources,
                        ViewerDrawList& list,
@@ -261,7 +226,9 @@ struct MonitorView final
     HitButtonRect memSortRect{};
     RedXePageIndicatorLayout dots{};
     RedXeWheelDetent wheelDetent{};
-    bool hitReady = false;
+    float inputScaleX = 1.0f;
+    float inputScaleY = 1.0f;
+    bool hitReady     = false;
 };
 
 struct MonitorGridLayout final
@@ -289,6 +256,14 @@ struct MonitorGridLayout final
     float chevPx        = 19.0f;
     uint32_t startIdx   = 0;
     uint32_t endIdx     = 0;
+};
+
+struct PreparedMonitorView final
+{
+    uint32_t width  = 0;
+    uint32_t height = 0;
+    uint32_t dpi    = 0;
+    MonitorGridLayout grid{};
 };
 
 [[nodiscard]] MonitorGridLayout ComputeMonitorGridLayout(
@@ -431,11 +406,10 @@ public:
     [[nodiscard]] HRESULT Initialize(IRedXeDataProvider& provider) noexcept
     {
         _model.reset(new (std::nothrow) ProcessMonitorModel);
-        _drawList.reset(new (std::nothrow) ViewerDrawList);
         _ingestScratch.reset(new (std::nothrow) std::array<ProcessSampleInput, ProcessMonitorModel::kMaxRawProcesses>);
         _preparedRows.reset(new (std::nothrow) std::array<ProcessDisplayRow, ProcessMonitorModel::kMaxDisplayRows>);
         _cacheScratch.reset(new (std::nothrow) ProcessViewerCache::CachedProcessMonitorSnapshot);
-        if (! _model || ! _drawList || ! _ingestScratch || ! _preparedRows || ! _cacheScratch)
+        if (! _model || ! _ingestScratch || ! _preparedRows || ! _cacheScratch)
         {
             return E_OUTOFMEMORY;
         }
@@ -506,7 +480,6 @@ public:
 
         AcquireSRWLockExclusive(&_lock);
         _model->IngestSnapshot(scratch.data(), parsedCount, nowMs);
-        SaveCacheLocked();
         _modelDirty = true;
         ++_modelRevision;
         ReleaseSRWLockExclusive(&_lock);
@@ -535,8 +508,7 @@ public:
         }
         ReleaseSRWLockExclusive(&_lock);
         _animationScheduled = false;
-        for (auto& view : _views)
-            view.hitReady = false;
+        ClearViewInput();
         if (_subscription)
         {
             const HRESULT result = _subscription->SetActive(show ? TRUE : FALSE);
@@ -586,6 +558,8 @@ public:
         }
         MonitorView& view        = _views[event->viewId == 1 ? 1U : 0U];
         const uint32_t pageCount = view.pageCount;
+        const float x            = event->x * view.inputScaleX;
+        const float y            = event->y * view.inputScaleY;
         if (event->phase == RedXePointerPhaseCancel)
         {
             _pointerDown = false;
@@ -628,13 +602,13 @@ public:
         {
             _pointerDown   = true;
             _pagePan       = false;
-            _pointerStartX = event->x;
-            _pointerStartY = event->y;
-            if (view.cpuSortRect.Contains(event->x, event->y) || view.memSortRect.Contains(event->x, event->y))
+            _pointerStartX = x;
+            _pointerStartY = y;
+            if (view.cpuSortRect.Contains(x, y) || view.memSortRect.Contains(x, y))
             {
                 return S_OK;
             }
-            return HitExpandableRow(view, event->x, event->y) != 0 ? S_OK : S_FALSE;
+            return HitExpandableRow(view, x, y) != 0 ? S_OK : S_FALSE;
         }
         if (event->phase == RedXePointerPhaseMove)
         {
@@ -643,8 +617,8 @@ public:
                 return S_FALSE;
             }
             const float threshold = 48.0f * static_cast<float>(event->dpi ? event->dpi : 96) / 96.0f;
-            const float dx        = event->x - _pointerStartX;
-            const float dy        = event->y - _pointerStartY;
+            const float dx        = x - _pointerStartX;
+            const float dy        = y - _pointerStartY;
             if (! _pagePan && (std::fabs(dx) >= threshold || std::fabs(dy) >= threshold))
             {
                 _pagePan = true;
@@ -655,14 +629,14 @@ public:
         {
             const bool panned  = _pagePan;
             const bool wasDown = _pointerDown;
-            const float dx     = event->x - _pointerStartX;
-            const float dy     = event->y - _pointerStartY;
+            const float dx     = x - _pointerStartX;
+            const float dy     = y - _pointerStartY;
             _pointerDown       = false;
             _pagePan           = false;
             if (! panned && wasDown)
             {
-                const bool clickCpu = view.cpuSortRect.Contains(event->x, event->y) && view.cpuSortRect.Contains(_pointerStartX, _pointerStartY);
-                const bool clickMem = view.memSortRect.Contains(event->x, event->y) && view.memSortRect.Contains(_pointerStartX, _pointerStartY);
+                const bool clickCpu = view.cpuSortRect.Contains(x, y) && view.cpuSortRect.Contains(_pointerStartX, _pointerStartY);
+                const bool clickMem = view.memSortRect.Contains(x, y) && view.memSortRect.Contains(_pointerStartX, _pointerStartY);
                 if (clickCpu || clickMem)
                 {
                     const ProcessSortBy nextSort = clickMem ? ProcessSortBy::Memory : ProcessSortBy::Cpu;
@@ -688,7 +662,7 @@ public:
                 }
                 if (pageCount > 1)
                 {
-                    const uint32_t dot = RedXePageIndicatorHit(view.dots, event->x, event->y);
+                    const uint32_t dot = RedXePageIndicatorHit(view.dots, x, y);
                     if (dot != UINT32_MAX && RedXePageIndicatorHit(view.dots, _pointerStartX, _pointerStartY) == dot)
                     {
                         view.page.store(dot, std::memory_order_relaxed);
@@ -702,7 +676,7 @@ public:
                         return S_OK;
                     }
                 }
-                const uint64_t upGroup   = HitExpandableRow(view, event->x, event->y);
+                const uint64_t upGroup   = HitExpandableRow(view, x, y);
                 const uint64_t downGroup = HitExpandableRow(view, _pointerStartX, _pointerStartY);
                 if (upGroup != 0 && upGroup == downGroup)
                 {
@@ -790,8 +764,7 @@ public:
         _animationScheduled = false;
         _paintReady         = false;
         _preparationFailed  = false;
-        for (auto& view : _views)
-            view.hitReady = false;
+        ClearViewInput();
     }
 
     HRESULT STDMETHODCALLTYPE OnTargetSizeChanged(const RedXeGpuTargetSizeContext* context) noexcept override
@@ -806,47 +779,50 @@ public:
     HRESULT STDMETHODCALLTYPE Prepare(const RedXeGpuPreparationContext* context) noexcept override
     {
         if (! context || context->sizeBytes != sizeof(RedXeGpuPreparationContext))
-        {
             return E_INVALIDARG;
-        }
         if (! _visible.load(std::memory_order_acquire))
-        {
             return S_FALSE;
-        }
         if (! _gpuHeld.load(std::memory_order_acquire))
-        {
             return E_UNEXPECTED;
-        }
         ViewerGpuResources* resources = ViewerGpuGet();
         if (! resources)
-        {
             return E_UNEXPECTED;
-        }
-        const std::array<uint32_t, 5> extents{
-            context->dpi, context->tileWidthPixels, context->tileHeightPixels, context->raisedWidthPixels, context->raisedHeightPixels};
+
+        const std::array<uint32_t, 7> viewInputs{context->dpi,
+                                                 context->tileWidthPixels,
+                                                 context->tileHeightPixels,
+                                                 context->raisedWidthPixels,
+                                                 context->raisedHeightPixels,
+                                                 _views[0].page.load(std::memory_order_relaxed),
+                                                 _views[1].page.load(std::memory_order_relaxed)};
         uint64_t revision = 0;
         {
             const auto guard = wil::AcquireSRWLockExclusive(&_lock);
             revision         = _modelRevision;
-            if (_preparationFailed && _failedRevision == revision && _failedExtents == extents)
+            if (_preparationFailed && _failedRevision == revision && _failedViewInputs == viewInputs)
                 return S_FALSE;
             const bool animationChanged = _model->HasActiveAnimations();
             if (animationChanged)
                 (void)_model->Tick(GetTickCount64());
-
-            const bool raised = context->raisedWidthPixels != 0 && context->raisedHeightPixels != 0;
-            const auto grid   = ComputeMonitorGridLayout(static_cast<float>(raised ? context->raisedWidthPixels : context->tileWidthPixels),
-                                                         static_cast<float>(raised ? context->raisedHeightPixels : context->tileHeightPixels),
-                                                         context->dpi,
-                                                         _model->RowCount(),
-                                                         _options.columns,
-                                                         _views[raised ? 1U : 0U].page.load(std::memory_order_relaxed));
-            _model->SetViewportWindow(grid.startIdx, grid.endIdx - grid.startIdx);
-            if (_paintReady && ! _modelDirty && ! animationChanged)
+            if (_paintReady && ! _modelDirty && ! animationChanged && _preparedViewInputs == viewInputs && _preparedGlyphEpoch == resources->EvictionEpoch())
                 return S_FALSE;
 
             _preparedCount = _model->RowCount();
-            std::copy_n(_model->Rows(), _preparedCount, _preparedRows->begin());
+            for (size_t index = 0; index < _preparedViews.size(); ++index)
+            {
+                auto& view = _preparedViews[index];
+                view       = {viewInputs[1U + index * 2U], viewInputs[2U + index * 2U], context->dpi, {}};
+                if (view.width != 0 && view.height != 0)
+                {
+                    view.grid = ComputeMonitorGridLayout(
+                        static_cast<float>(view.width), static_cast<float>(view.height), view.dpi, _preparedCount, _options.columns, viewInputs[5U + index]);
+                    const auto first = view.grid.startIdx;
+                    std::copy_n(_model->Rows() + first, view.grid.endIdx - first, _preparedRows->begin() + first);
+                }
+            }
+            const auto& raised = _preparedViews[1];
+            const auto& active = raised.width != 0 && raised.height != 0 ? raised.grid : _preparedViews[0].grid;
+            _model->SetViewportWindow(active.startIdx, active.endIdx - active.startIdx);
             _preparedProcesses = _model->ActiveProcessCount();
             _preparedGroups    = _model->GroupCount();
             _preparedSortBy    = _options.sortBy;
@@ -856,71 +832,64 @@ public:
 
         _paintReady             = false;
         const auto releaseFonts = wil::scope_exit([resources]() noexcept { resources->ReleasePreparationFonts(); });
-        HRESULT result          = resources->EnsureGlyphs(kProcessMonitorTypeName, static_cast<uint32_t>(wcslen(kProcessMonitorTypeName)));
-        if (SUCCEEDED(result))
+        for (const auto& view : _preparedViews)
         {
-            constexpr wchar_t kMonitorStaticGlyphs[] = L"0123456789.%KMGB grp proc CPUMEM\u25B2\u25BC\u25B8\u25BE\u00B7";
-            result                                   = resources->EnsureGlyphs(kMonitorStaticGlyphs, static_cast<uint32_t>(wcslen(kMonitorStaticGlyphs)));
-        }
-        for (uint32_t i = 0; i < _preparedCount && SUCCEEDED(result); ++i)
-        {
-            const ProcessDisplayRow& row = (*_preparedRows)[i];
-            if (row.nameCharacters > 0)
+            for (uint32_t i = view.grid.startIdx; i < view.grid.endIdx; ++i)
             {
-                result = resources->EnsureGlyphs(row.name.data(), row.nameCharacters);
+                const auto& row      = (*_preparedRows)[i];
+                const HRESULT result = resources->EnsureGlyphs(row.name.data(), row.nameCharacters);
+                if (FAILED(result))
+                {
+                    _animationScheduled = false;
+                    _preparationFailed  = true;
+                    _failedRevision     = revision;
+                    _failedViewInputs   = viewInputs;
+                    return result;
+                }
             }
         }
-        if (FAILED(result))
-        {
-            _animationScheduled = false;
-            _preparationFailed  = true;
-            _failedRevision     = revision;
-            _failedExtents      = extents;
-            return result;
-        }
         resources->UploadDirtyGlyphs();
-        _paintReady        = true;
-        _preparationFailed = false;
+        _preparedGlyphEpoch = resources->EvictionEpoch();
+        _preparedViewInputs = viewInputs;
+        _paintReady         = true;
+        _preparationFailed  = false;
         return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE Render(const RedXeGpuFrameContext* context) noexcept override
     {
         if (! context || context->sizeBytes != sizeof(RedXeGpuFrameContext) || ! context->widget || ! context->deviceContext)
-        {
             return E_INVALIDARG;
-        }
-        const RedXeWidgetFrameContext& frame = *context->widget;
+        const auto& frame = *context->widget;
         if (frame.sizeBytes != sizeof(RedXeWidgetFrameContext))
-        {
             return E_INVALIDARG;
-        }
         if (frame.widthPixels == 0 || frame.heightPixels == 0)
-        {
             return S_OK;
-        }
         if (! _paintReady)
-        {
             return S_FALSE;
-        }
         ViewerGpuResources* resources = ViewerGpuGet();
         if (! resources)
-        {
             return E_UNEXPECTED;
-        }
 
         const bool raised      = context->viewId == 1;
-        MonitorView& view      = _views[raised ? 1U : 0U];
-        const float width      = static_cast<float>(frame.widthPixels);
-        const float height     = static_cast<float>(frame.heightPixels);
-        const uint32_t reqPage = view.page.load(std::memory_order_relaxed);
-        const auto grid        = ComputeMonitorGridLayout(width, height, frame.dpi, _preparedCount, _options.columns, reqPage);
-        _drawList->Reset();
-        BuildScene(*resources, *_drawList, view, grid, raised, width, height, frame.dpi);
-        const HRESULT result = resources->Render(context->deviceContext, width, height, *_drawList);
+        const size_t viewIndex = raised ? 1U : 0U;
+        MonitorView& view      = _views[viewIndex];
+        const auto& prepared   = _preparedViews[viewIndex];
+        if (prepared.width == 0 || prepared.height == 0)
+            return S_FALSE;
+        const float width  = static_cast<float>(prepared.width);
+        const float height = static_cast<float>(prepared.height);
+        auto& list         = resources->DrawScratch();
+        list.Reset();
+        BuildScene(*resources, list, view, prepared.grid, raised, width, height, prepared.dpi);
+        const HRESULT result = resources->Render(context->deviceContext, width, height, list);
         view.hitReady        = SUCCEEDED(result);
         if (view.hitReady)
-            view.pageCount = grid.pageCount;
+        {
+            view.pageCount   = prepared.grid.pageCount;
+            view.inputScaleX = width / static_cast<float>(frame.widthPixels);
+            view.inputScaleY = height / static_cast<float>(frame.heightPixels);
+        }
         _animationScheduled = SUCCEEDED(result) && _preparedAnimation;
         return result;
     }
@@ -1311,30 +1280,43 @@ private:
     wil::com_ptr_nothrow<IRedXeDataSubscription> _subscription;
     SRWLOCK _lock = SRWLOCK_INIT;
     std::unique_ptr<ProcessMonitorModel> _model;
-    std::unique_ptr<ViewerDrawList> _drawList;
     std::unique_ptr<std::array<ProcessSampleInput, ProcessMonitorModel::kMaxRawProcesses>> _ingestScratch;
     std::unique_ptr<std::array<ProcessDisplayRow, ProcessMonitorModel::kMaxDisplayRows>> _preparedRows;
     std::unique_ptr<ProcessViewerCache::CachedProcessMonitorSnapshot> _cacheScratch;
     std::array<MonitorView, 2> _views{};
+    std::array<PreparedMonitorView, 2> _preparedViews{};
     uint32_t _preparedCount       = 0;
     uint32_t _preparedProcesses   = 0;
     uint32_t _preparedGroups      = 0;
     ProcessSortBy _preparedSortBy = ProcessSortBy::Cpu;
     bool _preparedAnimation       = false;
     std::atomic<bool> _visible{false};
+    void ClearViewInput() noexcept
+    {
+        _pointerDown = false;
+        _pagePan     = false;
+        for (auto& view : _views)
+        {
+            view.hitReady = false;
+            view.wheelDetent.Clear();
+        }
+    }
+
     std::atomic<bool> _gpuHeld{false};
-    bool _paintReady         = false;
-    bool _preparationFailed  = false;
-    bool _modelDirty         = false;
-    bool _animationScheduled = false;
-    bool _raised             = false;
-    bool _pointerDown        = false;
-    bool _pagePan            = false;
-    float _pointerStartX     = 0.0f;
-    float _pointerStartY     = 0.0f;
-    uint64_t _modelRevision  = 0;
-    uint64_t _failedRevision = 0;
-    std::array<uint32_t, 5> _failedExtents{};
+    bool _paintReady             = false;
+    bool _preparationFailed      = false;
+    bool _modelDirty             = false;
+    bool _animationScheduled     = false;
+    bool _raised                 = false;
+    bool _pointerDown            = false;
+    bool _pagePan                = false;
+    float _pointerStartX         = 0.0f;
+    float _pointerStartY         = 0.0f;
+    uint64_t _modelRevision      = 0;
+    uint64_t _failedRevision     = 0;
+    uint64_t _preparedGlyphEpoch = 0;
+    std::array<uint32_t, 7> _preparedViewInputs{};
+    std::array<uint32_t, 7> _failedViewInputs{};
 };
 #pragma warning(pop)
 
@@ -1446,153 +1428,36 @@ private:
 
 HRESULT ParseProcessMonitorOptions(const RedXeFactoryOptions* options, ProcessMonitorOptions& parsed) noexcept
 {
-    parsed = ProcessMonitorOptions{};
-    if (! options)
-    {
-        return S_OK;
-    }
-    if (options->sizeBytes != sizeof(RedXeFactoryOptions))
-    {
-        return E_INVALIDARG;
-    }
-    if (! options->configurationJsonUtf8 && options->configurationBytes == 0)
-    {
-        return S_OK;
-    }
-    if (! options->configurationJsonUtf8 || options->configurationBytes == 0 || options->configurationBytes > kRedXeMaximumFactoryConfigurationBytes)
-    {
-        return E_INVALIDARG;
-    }
+    parsed = {};
+    std::string_view members;
+    const HRESULT envelope = ViewerOptions::ReadInstance(options, members);
+    if (FAILED(envelope))
+        return envelope;
 
-    constexpr std::string_view prefix = R"json({"plugin":{},"instance":{)json";
-    constexpr std::string_view suffix = "}}";
-    const std::string_view json(options->configurationJsonUtf8, options->configurationBytes);
-    if (! json.starts_with(prefix) || ! json.ends_with(suffix) || json.size() < prefix.size() + suffix.size())
-    {
-        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-    }
-
-    std::string_view members  = json.substr(prefix.size(), json.size() - prefix.size() - suffix.size());
-    constexpr HRESULT invalid = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-    bool sawGrouping          = false;
-    bool sawHideIdle          = false;
-    bool sawDuration          = false;
-    bool sawSortBy            = false;
-    bool sawColumns           = false;
-
+    using namespace TelemetrySettings;
+    bool sawGrouping = false;
+    bool sawHideIdle = false;
+    bool sawDuration = false;
+    bool sawSortBy   = false;
+    bool sawColumns  = false;
     while (! members.empty())
     {
-        const size_t comma            = members.find(',');
-        const std::string_view member = members.substr(0, comma);
-        members                       = (comma == std::string_view::npos) ? std::string_view{} : members.substr(comma + 1);
-        const size_t colon            = member.find(':');
-        if (colon == std::string_view::npos)
-        {
-            return invalid;
-        }
-        const std::string_view key   = member.substr(0, colon);
-        const std::string_view value = member.substr(colon + 1);
-
-        if (key == R"json("groupingMode")json" && ! sawGrouping)
-        {
-            std::string_view text;
-            if (! ParseQuotedString(value, text))
-            {
-                return invalid;
-            }
-            if (text == "appTree")
-            {
-                parsed.groupingMode = ProcessGroupingMode::AppTree;
-            }
-            else if (text == "strictTree")
-            {
-                parsed.groupingMode = ProcessGroupingMode::StrictTree;
-            }
-            else if (text == "flat")
-            {
-                parsed.groupingMode = ProcessGroupingMode::Flat;
-            }
-            else if (text == "byName")
-            {
-                parsed.groupingMode = ProcessGroupingMode::ByName;
-            }
-            else
-            {
-                return invalid;
-            }
+        std::string_view key, value;
+        if (! ViewerOptions::TakeMember(members, key, value))
+            return ViewerOptions::kInvalid;
+        if (key == "groupingMode" && ! sawGrouping && ViewerOptions::TakeChoice(value, kGroupingModes, parsed.groupingMode))
             sawGrouping = true;
-            continue;
-        }
-        if (key == R"json("hideIdle")json" && ! sawHideIdle)
-        {
-            if (! ParseBoolLiteral(value, parsed.hideIdle))
-            {
-                return invalid;
-            }
+        else if (key == "hideIdle" && ! sawHideIdle && ViewerOptions::TakeBool(value, parsed.hideIdle))
             sawHideIdle = true;
-            continue;
-        }
-        if (key == R"json("highlightDurationMs")json" && ! sawDuration)
-        {
-            uint32_t ms    = 0;
-            const auto res = std::from_chars(value.data(), value.data() + value.size(), ms);
-            if (value.empty() || res.ec != std::errc{} || res.ptr != value.data() + value.size() || ms < 300U || ms > 5000U)
-            {
-                return invalid;
-            }
-            parsed.highlightDurationMs = ms;
-            sawDuration                = true;
-            continue;
-        }
-        if (key == R"json("sortBy")json" && ! sawSortBy)
-        {
-            std::string_view text;
-            if (! ParseQuotedString(value, text))
-            {
-                return invalid;
-            }
-            if (text == "cpu")
-            {
-                parsed.sortBy = ProcessSortBy::Cpu;
-            }
-            else if (text == "memory")
-            {
-                parsed.sortBy = ProcessSortBy::Memory;
-            }
-            else
-            {
-                return invalid;
-            }
+        else if (key == "highlightDurationMs" && ! sawDuration &&
+                 ViewerOptions::TakeUnsigned(value, kMinimumHighlightMs, kMaximumHighlightMs, parsed.highlightDurationMs))
+            sawDuration = true;
+        else if (key == "sortBy" && ! sawSortBy && ViewerOptions::TakeChoice(value, kSortModes, parsed.sortBy))
             sawSortBy = true;
-            continue;
-        }
-        if (key == R"json("columnMode")json" && ! sawColumns)
-        {
-            std::string_view text;
-            if (! ParseQuotedString(value, text))
-            {
-                return invalid;
-            }
-            if (text == "auto")
-            {
-                parsed.columns = ProcessColumnsMode::Auto;
-            }
-            else if (text == "1")
-            {
-                parsed.columns = ProcessColumnsMode::One;
-            }
-            else if (text == "2")
-            {
-                parsed.columns = ProcessColumnsMode::Two;
-            }
-            else
-            {
-                return invalid;
-            }
+        else if (key == "columnMode" && ! sawColumns && ViewerOptions::TakeChoice(value, kColumnModes, parsed.columns))
             sawColumns = true;
-            continue;
-        }
-        return invalid;
+        else
+            return ViewerOptions::kInvalid;
     }
     return S_OK;
 }
@@ -1630,7 +1495,8 @@ HRESULT CreateProcessMonitorProvider(REFIID interfaceId, const RedXeFactoryOptio
                                 static_cast<uint32_t>(parsed.sortBy),
                                 static_cast<uint32_t>(parsed.columns)};
     const uint64_t configHash = ProcessViewerCache::HashBytes(configData, sizeof(configData));
-    auto* provider            = new (std::nothrow) ProcessMonitorProvider(std::move(dataProvider), parsed, PanelColorFromOptions(options), host, configHash);
+    auto* provider =
+        new (std::nothrow) ProcessMonitorProvider(std::move(dataProvider), parsed, ViewerOptions::PanelColorFromOptions(options), host, configHash);
     if (! provider)
     {
         return E_OUTOFMEMORY;

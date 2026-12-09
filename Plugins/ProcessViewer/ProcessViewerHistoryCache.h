@@ -4,50 +4,43 @@
 #include "ProcessMonitorModel.h"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace ProcessViewerCache
 {
-inline constexpr uint32_t kLogGraphCount                 = static_cast<uint32_t>(LogGraphKind::Count);
-inline constexpr uint32_t kLogGraphMaxSamples            = 1024;
+inline constexpr uint32_t kLogGraphCount = static_cast<uint32_t>(LogGraphKind::Count);
+// 1,800 seconds at one sample per second, plus the endpoint and a knot outside the left edge.
+inline constexpr uint32_t kLogGraphMaxSamples            = 1802;
 inline constexpr uint32_t kClassicWidgetKindCount        = 10;
 inline constexpr uint32_t kClassicSampleMaxBytes         = 12000;
 inline constexpr uint32_t kProcessMonitorMaxCachedRows   = 128;
 inline constexpr uint32_t kProcessMonitorMaxBaselineKeys = 1024;
 
-inline constexpr size_t kLogGraphCapBytes       = 112ULL * 1024ULL;
+inline constexpr size_t kLogGraphCapBytes       = 116ULL * 1024ULL;
 inline constexpr size_t kClassicWidgetCapBytes  = 128ULL * 1024ULL;
 inline constexpr size_t kProcessMonitorCapBytes = 40ULL * 1024ULL;
 inline constexpr size_t kTotalCacheCapBytes     = 288ULL * 1024ULL;
 
 struct CachedTracePoint final
 {
-    static constexpr uint8_t kPrimaryValid   = 1U << 0U;
-    static constexpr uint8_t kSecondaryValid = 1U << 1U;
-    static constexpr uint8_t kTertiaryValid  = 1U << 2U;
-
-    int64_t qpcTicks  = 0;
-    float primary     = 0.0f;
-    float secondary   = 0.0f;
-    float tertiary    = 0.0f;
-    uint8_t validMask = 0;
-    uint8_t reserved[3]{};
+    static constexpr float kUnavailable = std::numeric_limits<float>::quiet_NaN();
+    int64_t qpcTicks                    = 0;
+    float primary                       = kUnavailable;
+    float secondary                     = kUnavailable;
 
     [[nodiscard]] bool PrimaryValid() const noexcept
     {
-        return (validMask & kPrimaryValid) != 0U;
+        return std::isfinite(primary);
     }
     [[nodiscard]] bool SecondaryValid() const noexcept
     {
-        return (validMask & kSecondaryValid) != 0U;
-    }
-    [[nodiscard]] bool TertiaryValid() const noexcept
-    {
-        return (validMask & kTertiaryValid) != 0U;
+        return std::isfinite(secondary);
     }
 };
-static_assert(sizeof(CachedTracePoint) == 24);
+static_assert(sizeof(CachedTracePoint) == 16);
 
 struct CachedLogGraphSnapshot final
 {

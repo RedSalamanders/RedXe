@@ -1,7 +1,7 @@
 # RedXe source layout
 
 Status: current normative repository map
-Last reviewed: 2026-11-18
+Last reviewed: 2026-12-09
 
 Where each part of RedXe lives and what each directory and top-level file owns. [`AGENTS.md`](../../AGENTS.md) keeps
 the ownership boundaries between these parts (which class owns the HWND, the process plugin runtime, the device
@@ -21,6 +21,7 @@ Common/Actions/
   WindowSelector.* Top-level window selection
   FluentGlyphNames.h, GlyphIcon.*  Segoe Fluent Icons name table and DirectWrite glyph rasterization shared by Logicon faces and Launcher tiles
 Common/
+  CommandLineOutput.h Unicode console and UTF-8 redirected output used by RedXe and the alias launcher
   MonitorDiagnostics.* RedXe's only RedMonitor adapter: ETW provider, log-level mapping, --redmonitor launch and --redmonitor-probe
 ThirdParty/RedMonitor/ Hash-pinned RedMonitor client header and licence (Dependencies/RedMonitor.lock.json; Verify-/Update-RedMonitorClient.ps1)
 Plugins/
@@ -29,6 +30,9 @@ Plugins/
   MatrixRain/       Production low-resource Direct3D digital-rain DLL
   5H4D3R5/          Build-time HLSL shader and demo catalog (twelve Shadertoy ports, the RedXe cosmic orb, Hillaire's sky atmosphere): single, random, or fading slideshow; ShadersSettings.h is the shared catalog/settings model; LICENSES.md the notices
   ProcessViewer/    System Data GPU viewers and logarithmic telemetry traces sharing one Direct3D DLL (ViewerGpu + LogTraceGpu, ProcessMonitorModel/Widget, LogGraphWidget)
+    ProcessViewerHistoryCache.*  Bounded, host-scoped telemetry history and widget-reopen state
+    TraceVertex.hlsl, TracePixel.hlsl  Logarithmic graph ribbon shaders
+  SystemData/        System metrics provider, including PowerSensors and NetStorage backed by the shared DeviceIo request owner
   Launcher/         GPU shortcut launcher with jumbo icons, glyph tiles, taskbar-pin fallback, and action bindings
   Weather/          GPU weather widget with host-owned network lane
   AVControl/        DxUi retained controls, isolated audio/camera helper, profiles and virtual-camera source
@@ -57,7 +61,7 @@ RedXe/
   Settings.*        Typed yyjson persistence, paths, recovery, stamps, and persist merge
   SettingsWatcher.* Event-blocked directory notification; posts to the UI thread only
   TrayIcon.*        Notification-area icon: hidden owner window, double-click edits the settings, Edit settings/Exit menu
-  XeneonIsolation.h Pure policy, monitor-rect collection, and nearest-edge point clamping for `isolateXeneonDisplay`
+  XeneonIsolation.h Pure monitor rectangle validation and window-chrome policy for `isolateXeneonDisplay`
   FluentIcons.h     Segoe Fluent Icons glyphs and font selection for all host chrome
   app.manifest      Per-monitor-v2 DPI and Windows compatibility metadata
 Tests/
@@ -70,6 +74,7 @@ Tests/
   LogiconTests/        HID++ framing, image stream, settings model, faces, synthetic keypad and dialpad sessions, raw-input helpers, and the shipped service DLL
   ZoomTests/           Meeting-link grammar, the retired services entry model, and the shipped Zoom action DLL
   BuildProcessTests/   Build preflight and the bounded process helper, DxUi provenance/restore/update, the scoped-test planner and receipts, and packaging (version, ZIP rules, winget manifest, in-package installer round-trip)
+    PairedWorktree.Tests.ps1  Source-ref resolution and cleanup of owned paired build trees
 Build/
   Versioning.psm1   major.minor from Common/Version.h plus the caller's build number
   Package.psm1      Portable ZIP and release symbols ZIP staging rules, CRT bundling from the build's own toolset, and the clean-extraction smoke
@@ -83,11 +88,13 @@ Build/
   BuildConsole.psm1 Engine module shim: the shared zero-warning gate grammar and the green result with terminal links (Tools/Modules/Ci.BuildConsole.psm1 in the pinned engine)
   BuildPresentation.psm1, BuildOutputProcess.psm1 build.ps1's banner, log, streamed colors, diagnostic summary and warned-project reset; the running-output check
   ScopedTesting.psm1 Scope planner behind Test-Changes.ps1: Git change discovery, scope rules, evidence identity and receipts, PR delegation
+  PairedWorktree.psm1 Checkout ownership and guarded cleanup for paired measurements
   StreamingProcess.psm1 Child-process runner of build.ps1, test.ps1 and the package smoke: one argument quoter, streamed log, budget in a kill-on-close job
   TestRunEvidence.psm1 Pinned shared engine binding for per-run evidence, file identity and create-only records (Testing_RunEvidence.md)
   SkillValidation.psm1, SkillPackageIntegrity.psm1, SkillText.psm1 Skill metadata grammar, package/reference checks, and their shared strict reads and Markdown fence/code-span grammar (validate-skills.ps1)
   RedMonitor.props  Pinned RedMonitor client include path and the RequirePinnedRedMonitorClient build gate
 Tools/
+  Invoke-ProjectCi.ps1 Project-specific hosted checks, including per-invocation AV evidence
   Test-Changelog.ps1, Fold-Changelog.ps1, Submit-ChangelogFold.ps1, Release-Changelog.ps1 Engine shims of the shared Changes workflow (Core_Changes.md): validate, fold, fold main through a pull request, cut a release
   Test-ChangelogWorkflow.ps1 Engine shim of that workflow's shared behaviour suite, which also checks these shims
 .github/actions/setup-msvc/ Hosted verification and bounded provisioning of the required MSVC 14.52 tools

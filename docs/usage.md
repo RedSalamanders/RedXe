@@ -49,8 +49,10 @@ Shipped layouts:
 
 | Build | First page | Other pages |
 | --- | --- | --- |
-| Release | Full-canvas Matrix Rain | Plugin Gallery, System, then a full-canvas 5H4D3R5 shader slideshow |
-| Debug | Development mix | Logicon, Plugin Gallery, System, then a full-canvas 5H4D3R5 shader slideshow |
+| Release | Full-canvas Matrix Rain | Plugin Gallery, System, Telemetry, then a full-canvas 5H4D3R5 shader slideshow |
+| Debug | Development mix | Logicon, Plugin Gallery, System, Telemetry, then a full-canvas 5H4D3R5 shader slideshow |
+
+Telemetry shows CPU, memory, CPU power, and network history alongside Process Monitor.
 
 The first page is selected on every launch. RedXe does not remember which page you were on.
 

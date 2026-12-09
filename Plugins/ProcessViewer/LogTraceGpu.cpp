@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
+#include <new>
 
 #pragma warning(push)
 #pragma warning(disable : 4625 4626 5026 5027 28182)
@@ -37,10 +39,13 @@ public:
         {
             return E_POINTER;
         }
-        if (_deviceIdentity == device && _vertexBuffer && _vertexShader && _pixelShader)
+        if (_vertexBuffer)
         {
-            return S_OK;
+            return _deviceIdentity == device ? S_OK : E_UNEXPECTED;
         }
+        auto scratch = std::unique_ptr<TraceDrawList>{new (std::nothrow) TraceDrawList};
+        if (! scratch)
+            return E_OUTOFMEMORY;
 
         wil::com_ptr_nothrow<ID3D11VertexShader> vertexShader;
         HRESULT result = device->CreateVertexShader(g_TraceVertexShader, sizeof(g_TraceVertexShader), nullptr, vertexShader.put());
@@ -132,6 +137,7 @@ public:
         }
 
         Reset();
+        _drawScratch    = std::move(scratch);
         _deviceIdentity = device;
         _vertexShader   = std::move(vertexShader);
         _pixelShader    = std::move(pixelShader);
@@ -146,6 +152,7 @@ public:
 
     void Reset() noexcept
     {
+        _drawScratch.reset();
         _vertexShader.reset();
         _pixelShader.reset();
         _inputLayout.reset();
@@ -155,6 +162,11 @@ public:
         _depthState.reset();
         _blendState.reset();
         _deviceIdentity = nullptr;
+    }
+
+    [[nodiscard]] TraceDrawList& DrawScratch() noexcept
+    {
+        return *_drawScratch;
     }
 
     [[nodiscard]] HRESULT Render(ID3D11DeviceContext* context, float width, float height, const TraceDrawList& list) noexcept
@@ -221,6 +233,7 @@ public:
 
 private:
     ID3D11Device* _deviceIdentity = nullptr;
+    std::unique_ptr<TraceDrawList> _drawScratch;
     wil::com_ptr_nothrow<ID3D11VertexShader> _vertexShader;
     wil::com_ptr_nothrow<ID3D11PixelShader> _pixelShader;
     wil::com_ptr_nothrow<ID3D11InputLayout> _inputLayout;
@@ -259,15 +272,6 @@ void TraceDrawList::AddQuad(float x, float y, float width, float height, float r
     const TraceVertex br{x + width, y + height, r, g, b, a, 1.0f, 2.0f};
     PushTriangle(tl, tr, bl);
     PushTriangle(bl, tr, br);
-}
-
-void TraceDrawList::AddTriangle(float x0, float y0, float x1, float y1, float x2, float y2, float r, float g, float b, float a) noexcept
-{
-    if (a <= 0.0f || _count + 3U > kTraceMaxVertices)
-    {
-        return;
-    }
-    PushTriangle(TraceVertex{x0, y0, r, g, b, a, 1.0f, 2.0f}, TraceVertex{x1, y1, r, g, b, a, 1.0f, 2.0f}, TraceVertex{x2, y2, r, g, b, a, 1.0f, 2.0f});
 }
 
 void TraceDrawList::AddLevelPointer(float tipX, float tipY, float width, float halfHeight, float r, float g, float b, float a) noexcept
@@ -589,6 +593,11 @@ void LogTraceGpuRelease() noexcept
         }
     }
     ReleaseSRWLockExclusive(&g_traceGpuLock);
+}
+
+TraceDrawList& LogTraceDrawScratch() noexcept
+{
+    return g_traceResources.DrawScratch();
 }
 
 HRESULT LogTraceGpuRender(ID3D11DeviceContext* context, float width, float height, const TraceDrawList& list) noexcept

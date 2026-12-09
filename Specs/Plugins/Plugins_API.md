@@ -1059,6 +1059,12 @@ local-sensitive), `power.summary` (1 row, 5 s), `battery.list` (32 rows, 5 s, lo
 `npu.engine` (128 rows, 1 s), `npu.process` (512 rows, 2 s, local-sensitive), `security.posture` (1 row, 60 s), and
 `cpu.power` (1 row, 1 s; `packageWatts`, `coreWatts`, `channelCount`, `sourceKind`, `sensorName` backed by EMI
 `GUID_DEVICE_ENERGY_METER` primary + PDH `\Energy Meter(*)\Power` fallback).
+EMI validates the complete channel metadata and admits up to 64 channels per device. A measurement I/O failure
+retires its device generation and delays rediscovery. PDH primes with one collection per sample and only uses
+finite rates. After an aborted batch, disk and EMI rollback preserve the last committed sample for the same
+device generation. PDH discards the advanced collection history and primes again.
+`SystemData.Tests.Contract.h` declares test-enabled module exports for the metadata bounds, EMI selection and
+cooldown, PDH priming and range checks, and batch rollback. Production packages omit those exports.
 It reads local counters with the
 caller's token, does not elevate or collect command lines, full executable paths, MAC or IP addresses, serial numbers,
 user names, or wireless identities, and degrades inaccessible per-process values to `Unavailable`. Network rows identify
