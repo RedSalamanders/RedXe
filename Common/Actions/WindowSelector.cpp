@@ -2,6 +2,9 @@
 
 #include <array>
 #include <cstring>
+#include <dwmapi.h>
+
+#pragma comment(lib, "dwmapi.lib")
 
 #pragma warning(push)
 #pragma warning(disable : 4625 4626 5026 5027 28182)
@@ -16,12 +19,13 @@ struct EnumerationState final
 {
     const WindowSelector* selector = nullptr;
     SelectedWindows* selected      = nullptr;
-    bool all                       = false;
+    std::array<wchar_t, 261> needle{};
+    bool all = false;
 };
 
 [[nodiscard]] bool Utf8ToWide(std::string_view text, wchar_t* buffer, int capacity) noexcept
 {
-    if (text.empty() || ! buffer || capacity <= 0)
+    if (text.empty() || text.contains('\0') || ! buffer || capacity <= 0)
     {
         return false;
     }
@@ -65,15 +69,16 @@ struct EnumerationState final
     {
         return false;
     }
-    std::array<wchar_t, MAX_PATH> path{};
+    std::array<wchar_t, 32'768> path;
     DWORD length = static_cast<DWORD>(path.size());
-    if (! QueryFullProcessImageNameW(process.get(), 0, path.data(), &length) || length == 0)
+    if (! QueryFullProcessImageNameW(process.get(), 0, path.data(), &length) || length == 0 || length >= path.size())
     {
         return false;
     }
-    const wchar_t* file = wcsrchr(path.data(), L'\\');
-    file                = file ? file + 1 : path.data();
-    return CompareStringOrdinal(file, -1, imageName, -1, TRUE) == CSTR_EQUAL;
+    const std::wstring_view image{path.data(), length};
+    const size_t separator = image.find_last_of(L'\\');
+    const auto file        = separator == std::wstring_view::npos ? image : image.substr(separator + 1U);
+    return CompareStringOrdinal(file.data(), static_cast<int>(file.size()), imageName, -1, TRUE) == CSTR_EQUAL;
 }
 
 BOOL CALLBACK EnumerateWindows(HWND window, LPARAM parameter) noexcept
@@ -88,27 +93,27 @@ BOOL CALLBACK EnumerateWindows(HWND window, LPARAM parameter) noexcept
     {
         return TRUE;
     }
-    std::array<wchar_t, 261> needle{};
-    if (! Utf8ToWide(state.selector->value, needle.data(), static_cast<int>(needle.size())))
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0)
     {
-        return FALSE;
+        return TRUE;
     }
     bool matched = false;
     switch (state.selector->kind)
     {
-        case WindowSelector::Kind::Executable: matched = ImageNameMatches(window, needle.data()); break;
+        case WindowSelector::Kind::Executable: matched = ImageNameMatches(window, state.needle.data()); break;
         case WindowSelector::Kind::Class:
         {
             std::array<wchar_t, 257> className{};
             const int length = GetClassNameW(window, className.data(), static_cast<int>(className.size()));
-            matched          = length > 0 && wcscmp(className.data(), needle.data()) == 0;
+            matched          = length > 0 && wcscmp(className.data(), state.needle.data()) == 0;
             break;
         }
         case WindowSelector::Kind::Title:
         {
             std::array<wchar_t, 513> title{};
             const int length = GetWindowTextW(window, title.data(), static_cast<int>(title.size()));
-            matched          = length > 0 && ContainsIgnoreCase(title.data(), needle.data());
+            matched          = length > 0 && ContainsIgnoreCase(title.data(), state.needle.data());
             break;
         }
         case ::RedXeActions::WindowSelector::Kind::Foreground:
@@ -139,6 +144,8 @@ bool SelectWindows(const WindowSelector& selector, bool all, SelectedWindows& se
         return true;
     }
     EnumerationState state{};
+    if (! Utf8ToWide(selector.value, state.needle.data(), static_cast<int>(state.needle.size())))
+        return false;
     state.selector = &selector;
     state.selected = &selected;
     state.all      = all;

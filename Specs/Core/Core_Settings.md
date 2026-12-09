@@ -77,8 +77,8 @@ the original text. Launcher shortcuts reject embedded NUL in their action, targe
 
 RedXe reads the user document with yyjson's JSON5 and UTF-8 BOM flags. Comments, trailing commas, single-quoted
 strings, unquoted member names, and extended number syntax are accepted. The typed settings contract still checks
-types, ranges and finite numeric values. Duplicate object members are rejected after decoding their names. The source
-MUST NOT exceed 1 MiB.
+types, ranges and finite numeric values. After decoding object member names, RedXe rejects duplicates and names
+containing NUL. Enumerated settings use the complete decoded string. The source MUST NOT exceed 1 MiB.
 
 The document is UTF-8. Every read of the user document (load, live reload, and the source the widget persist and the
 dock patches start from) MUST accept a leading UTF-8 byte order mark (BOM, `EF BB BF`), which Windows PowerShell 5.1

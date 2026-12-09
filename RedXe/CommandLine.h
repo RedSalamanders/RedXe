@@ -279,6 +279,26 @@ inline constexpr std::array<const wchar_t*, 4> kRedXeCommandLineGroups{L"General
     return nullptr;
 }
 
+[[nodiscard]] constexpr bool RedXeParseDecimal(std::wstring_view text, uint32_t minimum, uint32_t maximum, uint32_t& result) noexcept
+{
+    if (text.empty())
+        return false;
+    uint32_t value = 0;
+    for (const wchar_t digit : text)
+    {
+        if (digit < L'0' || digit > L'9' || value > maximum / 10U)
+            return false;
+        const auto digitValue = static_cast<uint32_t>(digit - L'0');
+        if (value == maximum / 10U && digitValue > maximum % 10U)
+            return false;
+        value = value * 10U + digitValue;
+    }
+    if (value < minimum)
+        return false;
+    result = value;
+    return true;
+}
+
 // Strict decimal, no whitespace/signs/suffixes and no repeated switch. Skip other switches' separate values so a
 // portable filename spelled --probe is never treated as an option. Zero means diagnostics are disabled.
 [[nodiscard]] inline bool RedXeParseProbeArguments(wchar_t* const* arguments, int count, uint32_t& seconds) noexcept
@@ -303,19 +323,8 @@ inline constexpr std::array<const wchar_t*, 4> kRedXeCommandLineGroups{L"General
             seconds = 5;
             continue;
         }
-        const auto value = token.substr(name.size() + 1);
-        if (value.empty())
+        if (! RedXeParseDecimal(token.substr(name.size() + 1), 1, 3600, seconds))
             return false;
-        uint32_t parsed = 0;
-        for (wchar_t digit : value)
-        {
-            if (digit < L'0' || digit > L'9' || parsed > 360)
-                return false;
-            parsed = parsed * 10 + static_cast<uint32_t>(digit - L'0');
-        }
-        if (parsed == 0 || parsed > 3600)
-            return false;
-        seconds = parsed;
     }
     return true;
 }
@@ -349,7 +358,8 @@ inline constexpr std::array<const wchar_t*, 4> kRedXeCommandLineGroups{L"General
             return true;
         index = RedXeNextArgument(index, argumentCount, entry);
     }
-    return false;
+    uint32_t probeSeconds = 0;
+    return ! RedXeParseProbeArguments(arguments, argumentCount, probeSeconds);
 }
 
 [[nodiscard]] inline const wchar_t* RedXeFindUnknownArgument(wchar_t* const* arguments, int argumentCount) noexcept

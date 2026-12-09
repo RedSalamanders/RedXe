@@ -60,6 +60,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\Common\Version.h" />
+    <ClInclude Include="..\Common\CommandLineOutput.h" />
   </ItemGroup>
   <ItemGroup>
     <Manifest Include="app.manifest" />

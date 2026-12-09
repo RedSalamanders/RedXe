@@ -105,6 +105,7 @@
     <ClInclude Include="ConstructionWorkQueue.h" />
     <ClInclude Include="DashboardHost.h" />
     <ClInclude Include="CommandLine.h" />
+    <ClInclude Include="..\Common\CommandLineOutput.h" />
     <ClInclude Include="DockOptions.h" />
     <ClInclude Include="DisplayEnumeration.h" />
     <ClInclude Include="DockPlacement.h" />

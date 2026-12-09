@@ -9,6 +9,11 @@
 
 inline constexpr yyjson_read_flag kSettingsJsonReadFlags = YYJSON_READ_JSON5 | YYJSON_READ_ALLOW_BOM;
 
+[[nodiscard]] inline std::string_view SettingsJsonString(const yyjson_val* value) noexcept
+{
+    return yyjson_is_str(value) ? std::string_view{yyjson_get_str(value), yyjson_get_len(value)} : std::string_view{};
+}
+
 // Locates tokens in yyjson-validated settings source without changing the authored bytes.
 // Diagnostic lines and byte columns are 1-based and advance to a new line at LF.
 struct JsonTextCursor final

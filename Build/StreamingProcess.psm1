@@ -380,7 +380,7 @@ function Invoke-RedXeStreamingProcess {
         # Decode the child's stdout and stderr with these encodings. A stream without one is decoded with the console
         # output code page, as Process.Start decodes it, so a build tool (MSBuild, cl) reads the same on both paths.
         # RedXe's own processes write both redirected streams as UTF-8: stderr carries Common/FailureReports.h's
-        # reports, stdout RedXe.exe's command-line text (--help, an argument error). test.ps1 and the package smoke
+        # reports and command-line errors, stdout RedXe.exe's command-line help. test.ps1 and the package smoke
         # therefore pass UTF-8 for both: a legacy code page would garble non-ASCII text (U+0141 or U+2014, say).
         [Text.Encoding] $StandardOutputEncoding,
 

@@ -259,7 +259,7 @@ constexpr std::string_view kActionNamePattern = "^[a-z][a-zA-Z0-9]*(\\.[a-z][a-z
         {
             // An action name (Action.h grammar); whether it resolves is the host validator's job.
             std::array<char, kRedXeMaximumActionNameBytes + 1> terminated{};
-            if (text.size() > kRedXeMaximumActionNameBytes)
+            if (text.empty() || text.size() > kRedXeMaximumActionNameBytes || text.contains('\0'))
                 return false;
             std::memcpy(terminated.data(), text.data(), text.size());
             return RedXeIsActionNameSyntax(terminated.data());

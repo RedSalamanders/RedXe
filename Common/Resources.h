@@ -45,17 +45,17 @@ namespace RedXeResources
                                : LoadStringResourceForLanguage(instance, id, MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US));
 }
 
-[[nodiscard]] inline std::wstring LoadEmbeddedStringResource(HMODULE module, UINT id) noexcept
+[[nodiscard]] inline std::wstring LoadEmbeddedStringResource(HMODULE module, UINT id)
 {
     return std::wstring(LoadEmbeddedStringResourceView(module, id));
 }
 
-[[nodiscard]] inline std::wstring LoadStringResource(HMODULE module, UINT id) noexcept
+[[nodiscard]] inline std::wstring LoadStringResource(HMODULE module, UINT id)
 {
     return LoadEmbeddedStringResource(module, id);
 }
 
-template <class... Args> [[nodiscard]] inline std::wstring FormatEmbeddedStringResource(HMODULE module, UINT id, Args&&... args) noexcept
+template <class... Args> [[nodiscard]] inline std::wstring FormatEmbeddedStringResource(HMODULE module, UINT id, Args&&... args)
 {
     std::wstring pattern = LoadEmbeddedStringResource(module, id);
     if (pattern.empty())
@@ -70,12 +70,13 @@ template <class... Args> [[nodiscard]] inline std::wstring FormatEmbeddedStringR
     }
 }
 
-template <class... Args> [[nodiscard]] inline std::wstring FormatStringResource(HMODULE module, UINT id, Args&&... args) noexcept
+template <class... Args> [[nodiscard]] inline std::wstring FormatStringResource(HMODULE module, UINT id, Args&&... args)
 {
     return FormatEmbeddedStringResource(module, id, std::forward<Args>(args)...);
 }
 
 template <class... Args> inline int MessageBoxResource(HWND owner, HMODULE module, UINT textId, UINT captionId, UINT type, Args&&... args) noexcept
+try
 {
     const auto text = [&]()
     {
@@ -86,5 +87,10 @@ template <class... Args> inline int MessageBoxResource(HWND owner, HMODULE modul
     }();
     const auto caption = LoadStringResource(module, captionId);
     return MessageBoxW(owner, text.c_str(), caption.c_str(), type);
+}
+catch (...)
+{
+    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return 0;
 }
 } // namespace RedXeResources

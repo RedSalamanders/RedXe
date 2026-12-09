@@ -225,7 +225,7 @@ bool IsRegisteredNamespace(std::string_view actionNamespace) noexcept
 
 bool IsKnownActionName(std::string_view actionName) noexcept
 {
-    if (actionName.size() > kRedXeMaximumActionNameBytes)
+    if (actionName.empty() || actionName.size() > kRedXeMaximumActionNameBytes || actionName.contains('\0'))
     {
         return false;
     }

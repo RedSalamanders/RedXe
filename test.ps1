@@ -270,6 +270,30 @@ $launcherUnknownExit = Invoke-RedXeStreamingProcess -FilePath $launcher -Argumen
 if ($launcherUnknownExit -ne 2 -or -not ([IO.File]::ReadAllText($launcherUnknownLog)).Contains('--no-such-switch', [StringComparison]::Ordinal)) {
     throw "RedXeLauncher.exe did not relay the unknown switch and exit code 2 (got $launcherUnknownExit): $launcherUnknownLog"
 }
+$launcherProbeLog = Join-Path $evidence.Path 'RedXeLauncher.probe-argument.log'
+$launcherProbeExit = Invoke-RedXeStreamingProcess -FilePath $launcher -Arguments @('--probe=') -WorkingDirectory $repoRoot `
+    -TimeoutSeconds 60 -LogPath $launcherProbeLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 -OutputLineCallback { param([string] $Line, [bool] $IsError) }
+if ($launcherProbeExit -ne 2 -or -not ([IO.File]::ReadAllText($launcherProbeLog)).Contains('--probe', [StringComparison]::Ordinal)) {
+    throw "The alias did not return the malformed probe diagnostic and exit code 2: $launcherProbeLog"
+}
+$missingLauncherDir = Join-Path $evidence.Path 'launcher-missing-target'
+$null = New-Item -ItemType Directory -Path $missingLauncherDir
+$missingLauncher = Join-Path $missingLauncherDir 'RedXeLauncher.exe'
+Copy-Item -LiteralPath $launcher -Destination $missingLauncher
+foreach ($runtime in @(Get-ChildItem -LiteralPath (Split-Path -Parent $launcher) -Filter 'clang_rt.asan_dynamic-*.dll' -File)) {
+    Copy-Item -LiteralPath $runtime.FullName -Destination $missingLauncherDir
+}
+$missingLauncherError = [Collections.Generic.List[string]]::new()
+$collectLauncherError = {
+    param([string] $Line, [bool] $IsError)
+    if ($IsError) { $missingLauncherError.Add($Line) }
+}.GetNewClosure()
+$missingLauncherLog = Join-Path $evidence.Path 'RedXeLauncher.missing-target.log'
+$missingLauncherExit = Invoke-RedXeStreamingProcess -FilePath $missingLauncher -Arguments @('--help') -WorkingDirectory $missingLauncherDir `
+    -TimeoutSeconds 60 -LogPath $missingLauncherLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 -OutputLineCallback $collectLauncherError
+if ($missingLauncherExit -ne 1 -or -not (($missingLauncherError -join "`n").Contains((Join-Path $missingLauncherDir 'RedXe.exe'), [StringComparison]::OrdinalIgnoreCase))) {
+    throw "The alias did not report its missing target on stderr: $missingLauncherLog"
+}
 
 
 }
@@ -764,9 +788,13 @@ foreach ($case in @(
         @{ Arguments = @('--self-test', '--probe', '--probe=5'); Usage = 'Use --probe or --probe=<seconds>, once, with 1 through 3600 whole seconds.' },
         @{ Arguments = @('--self-test', '--warp', '--settings'); Usage = 'Use --settings followed by exactly one settings file path.' },
         @{ Arguments = @('--screenshot', $unattendedPng, '--after', '0'); Usage = '--after takes a delay of 1 through 120000 milliseconds.' },
+        @{ Arguments = @('--screenshot', $unattendedPng, '--after', '+1'); Usage = '--after' },
+        @{ Arguments = @('--screenshot', $unattendedPng, '--widget', ' 0'); Usage = '--widget' },
         @{ Arguments = @('--capture', $unattendedPng, '--screenshot', $unattendedPng); Usage = 'Use --capture <file.png>' },
         @{ Arguments = @('--crash-probe'); Usage = 'Use --crash-probe <directory>' },
         @{ Arguments = @('--crash-probe', $evidence.Path, '--crash-test'); Usage = 'Use --crash-probe <directory>' },
+        @{ Arguments = @("--crash-test-directory=$($evidence.Path)"); Usage = '--crash-probe' },
+        @{ Arguments = @('--crash-test', "--crash-test-directory=$($evidence.Path)", "--crash-test-directory=$($evidence.Path)"); Usage = '--crash-probe' },
         @{ Arguments = @('--self-test', '--warp', '--dock', 'top@second'); Usage = '--dock takes none, top, bottom, left, or right, optionally followed by @primary, @secondary, @xeneon, @<n>, or @name:<substring>.' })) {
     $unattendedCase++
     $unattendedLog = Join-Path $evidence.Path "RedXe.unattended-error-$unattendedCase.log"
