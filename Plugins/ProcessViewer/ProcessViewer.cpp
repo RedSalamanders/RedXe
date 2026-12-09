@@ -10,6 +10,7 @@
 #include "ProcessMonitorWidget.h"
 #include "ProcessViewer.Tests.Contract.h"
 #include "ProcessViewerHistoryCache.h"
+#include "ViewerData.h"
 #include "ViewerGpu.h"
 #include "WheelDetent.h"
 
@@ -490,41 +491,9 @@ struct ViewerPanelColor final
            snapshot->columnCount >= minimumColumns && (snapshot->rowCount == 0 || snapshot->rows);
 }
 
-[[nodiscard]] const RedXeDataValue* RowValues(const RedXeDataRow& row, uint32_t minimum) noexcept
-{
-    if (row.sizeBytes != sizeof(RedXeDataRow) || ! row.values || row.valueCount < minimum)
-    {
-        return nullptr;
-    }
-    for (uint32_t index = 0; index < minimum; ++index)
-    {
-        if (row.values[index].sizeBytes != sizeof(RedXeDataValue))
-        {
-            return nullptr;
-        }
-    }
-    return row.values;
-}
-
-[[nodiscard]] bool TakeU64(const RedXeDataValue& value, uint64_t& out) noexcept
-{
-    if (value.valueType != RedXeDataValueTypeUInt64 || value.quality != RedXeDataQualityGood)
-    {
-        return false;
-    }
-    out = value.uint64Value;
-    return true;
-}
-
-[[nodiscard]] bool TakeF64(const RedXeDataValue& value, double& out) noexcept
-{
-    if (value.valueType != RedXeDataValueTypeFloat64 || value.quality != RedXeDataQualityGood || ! std::isfinite(value.float64Value))
-    {
-        return false;
-    }
-    out = value.float64Value;
-    return true;
-}
+using ProcessViewerData::RowValues;
+using ProcessViewerData::TakeF64;
+using ProcessViewerData::TakeU64;
 
 void CopyName(std::array<wchar_t, kMaximumNameCharacters + 1>& name, uint32_t& characters, const RedXeDataValue& value, const wchar_t* fallback) noexcept
 {
@@ -1321,8 +1290,7 @@ public:
           _panelColor(panelColor),
           _host(host),
           _instanceHash(instanceHash),
-          _configHash(configHash),
-          _drawList(std::make_unique<ViewerDrawList>())
+          _configHash(configHash)
     {
         g_liveWidgetCount.fetch_add(1, std::memory_order_relaxed);
         if (kind == ViewerKind::ProcessViewer)
@@ -1365,6 +1333,9 @@ public:
 
     [[nodiscard]] HRESULT InitializeSubscriptions(IRedXeDataProvider& provider) noexcept
     {
+        _drawList.reset(new (std::nothrow) ViewerDrawList);
+        if (! _drawList)
+            return E_OUTOFMEMORY;
         AcquireSRWLockExclusive(&_lock);
         uint32_t restoredPage      = 0;
         const bool restoredClassic = ProcessViewerCache::LoadClassicWidget(static_cast<uint32_t>(_kind),
@@ -1652,8 +1623,8 @@ public:
         {
             return E_NOTIMPL;
         }
-        const HRESULT result = ViewerGpuAcquire(context->device);
-        if (SUCCEEDED(result))
+        const HRESULT result = ViewerGpuAcquire(context->device, _gpuHeld.load(std::memory_order_acquire));
+        if (result == S_OK)
         {
             _gpuHeld.store(true, std::memory_order_release);
             _paintReady        = false;
@@ -4678,13 +4649,8 @@ HRESULT CreateViewerProviderFor(ViewerKind kind, REFIID interfaceId, const RedXe
     {
         return configurationResult;
     }
-    const struct
-    {
-        ViewerKind kind;
-        uint32_t topN;
-        bool hideIdle;
-    } configData{kind, topN, hideIdle};
-    const uint64_t configHash = ProcessViewerCache::HashBytes(&configData, sizeof(configData));
+    const uint32_t configData[]{static_cast<uint32_t>(kind), topN, static_cast<uint32_t>(hideIdle)};
+    const uint64_t configHash = ProcessViewerCache::HashBytes(configData, sizeof(configData));
     auto* provider = new (std::nothrow) ViewerProvider(std::move(dataProvider), kind, topN, hideIdle, PanelColorFromOptions(options), host, configHash);
     if (! provider)
     {
@@ -5190,6 +5156,43 @@ extern "C" HRESULT __stdcall RedXeProcessViewerRunTelemetryUnitTests() noexcept
         {
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
+    }
+
+    // Equal memory metrics and recycled PID parent chains have a deterministic display order.
+    {
+        auto model = std::make_unique<ProcessMonitorModel>();
+        ProcessMonitorOptions options{};
+        options.groupingMode = ProcessGroupingMode::StrictTree;
+        options.sortBy       = ProcessSortBy::Memory;
+        model->SetOptions(options);
+        std::array samples{
+            ProcessSampleInput{20, 10, 20, 0, 5.0, L"Child", 5, true, true},
+            ProcessSampleInput{30, 0, 40, 0, 10.0, L"Other", 5, true, true},
+            ProcessSampleInput{10, 20, 20, 0, 5.0, L"Root", 4, true, true},
+        };
+        model->IngestSnapshot(samples.data(), static_cast<uint32_t>(samples.size()), 1000);
+        if (model->RowCount() != 2 || model->Rows()[0].processId != 10 || model->Rows()[0].childCount != 1 || model->Rows()[1].processId != 30)
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+
+        options.groupingMode = ProcessGroupingMode::ByName;
+        model->SetOptions(options);
+        const std::array grouped{
+            ProcessSampleInput{10, 0, 20, 0, 5.0, L"Group", 5, true, true},
+            ProcessSampleInput{20, 0, 20, 0, 2.0, L"Group", 5, true, true},
+            ProcessSampleInput{30, 0, 20, 0, 1.0, L"Group", 5, true, true},
+        };
+        model->IngestSnapshot(grouped.data(), 2, 2000);
+        if (model->RowCount() != 1 || ! model->Rows()[0].isGroupAggregate || ! model->ToggleExpand(model->Rows()[0].groupKey))
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        model->IngestSnapshot(grouped.data(), 3, 2100);
+        const auto* rows = model->Rows();
+        const auto* end  = rows + model->RowCount();
+        if (std::none_of(rows, end, [](const ProcessDisplayRow& row) { return row.processId == 30 && row.appearAlpha > 0.0f; }))
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        model->IngestSnapshot(grouped.data(), 2, 2200);
+        model->IngestSnapshot(grouped.data(), 1, 2300);
+        if (model->RowCount() != 1 || model->Rows()[0].processId != 10 || model->Rows()[0].isExiting || model->Rows()[0].isGroupAggregate)
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     }
 
     // 5. Module-level capped history cache round-trip, byte budget, & shutdown cleanup

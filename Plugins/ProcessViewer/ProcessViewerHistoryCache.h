@@ -69,7 +69,6 @@ struct CachedLogGraphSnapshot final
     uint64_t memAvailableBytes = 0;
     uint64_t memCachedBytes    = 0;
     double commitPercent       = 0.0;
-    double observedPeak        = 0.0;
     uint64_t powerSourceKind   = 0;
     bool primaryValid          = false;
     bool secondaryValid        = false;
@@ -80,14 +79,14 @@ struct CachedLogGraphSnapshot final
 
 struct CachedProcessMonitorSnapshot final
 {
-    ProcessSortBy activeSortBy = ProcessSortBy::Cpu;
-    uint32_t overflowPage      = 0;
-    uint32_t rowCount          = 0;
-    uint32_t activeProcesses   = 0;
-    uint32_t groupCount        = 0;
-    uint32_t expandedCount     = 0;
-    uint32_t baselineKeyCount  = 0;
-    uint32_t reserved0         = 0;
+    ProcessSortBy activeSortBy  = ProcessSortBy::Cpu;
+    uint32_t overflowPage       = 0;
+    uint32_t rowCount           = 0;
+    uint32_t activeProcesses    = 0;
+    uint32_t groupCount         = 0;
+    uint32_t expandedCount      = 0;
+    uint32_t baselineKeyCount   = 0;
+    uint32_t raisedOverflowPage = 0;
     std::array<uint64_t, ProcessMonitorModel::kMaxExpanded> expandedKeys{};
     std::array<ProcessDisplayRow, kProcessMonitorMaxCachedRows> rows{};
     std::array<uint64_t, kProcessMonitorMaxBaselineKeys> baselineKeys{};

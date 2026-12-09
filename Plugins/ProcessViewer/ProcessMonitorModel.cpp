@@ -8,6 +8,17 @@ namespace
 {
 constexpr uint64_t kByNameKeyFlag = 0x8000000000000000ULL;
 
+[[nodiscard]] bool MetricBefore(ProcessSortBy sort, double cpuA, uint64_t memA, uint64_t pidA, double cpuB, uint64_t memB, uint64_t pidB) noexcept
+{
+    if (sort == ProcessSortBy::Memory && memA != memB)
+        return memA > memB;
+    if (cpuA != cpuB)
+        return cpuA > cpuB;
+    if (memA != memB)
+        return memA > memB;
+    return pidA < pidB;
+}
+
 [[nodiscard]] wchar_t FoldLower(wchar_t ch) noexcept
 {
     if (ch >= L'A' && ch <= L'Z')
@@ -83,7 +94,7 @@ void CopyTruncatedName(std::array<wchar_t, ProcessDisplayRow::kMaxNameCharacters
 {
     if (durationMs == 0 || nowMs <= startMs)
     {
-        return nowMs == startMs ? 1.0f : 1.0f;
+        return 1.0f;
     }
     const uint64_t elapsed = nowMs - startMs;
     if (elapsed >= durationMs)
@@ -461,33 +472,15 @@ void ProcessMonitorModel::Resort(uint64_t nowMs) noexcept
         keys[i]       = CachedOrderKey{rCpu, rMem, rPid, r.groupKey, i};
         sortedCopy[i] = r;
     }
-    auto metricOrder = [&](double cpuA, uint64_t memA, uint64_t pidA, double cpuB, uint64_t memB, uint64_t pidB) noexcept -> bool
-    {
-        if (_options.sortBy == ProcessSortBy::Memory)
-        {
-            if (memA != memB)
-            {
-                return memA > memB;
-            }
-            return cpuA > cpuB;
-        }
-        if (cpuA != cpuB)
-        {
-            return cpuA > cpuB;
-        }
-        if (memA != memB)
-        {
-            return memA > memB;
-        }
-        return pidA < pidB;
-    };
     std::sort(keys.begin(),
               keys.begin() + count,
               [&](const CachedOrderKey& ka, const CachedOrderKey& kb) noexcept
     {
         if (ka.groupKey != kb.groupKey)
         {
-            return metricOrder(ka.rootCpu, ka.rootMem, ka.rootPid, kb.rootCpu, kb.rootMem, kb.rootPid);
+            if (ka.rootCpu == kb.rootCpu && ka.rootMem == kb.rootMem && ka.rootPid == kb.rootPid)
+                return ka.groupKey < kb.groupKey;
+            return MetricBefore(_options.sortBy, ka.rootCpu, ka.rootMem, ka.rootPid, kb.rootCpu, kb.rootMem, kb.rootPid);
         }
         const ProcessDisplayRow& a = sortedCopy[ka.rowIdx];
         const ProcessDisplayRow& b = sortedCopy[kb.rowIdx];
@@ -495,7 +488,7 @@ void ProcessMonitorModel::Resort(uint64_t nowMs) noexcept
         {
             return a.indentLevel < b.indentLevel;
         }
-        return metricOrder(a.cpuPercent, a.workingSetBytes, a.processId, b.cpuPercent, b.workingSetBytes, b.processId);
+        return MetricBefore(_options.sortBy, a.cpuPercent, a.workingSetBytes, a.processId, b.cpuPercent, b.workingSetBytes, b.processId);
     });
     for (uint32_t i = 0; i < count; ++i)
     {
@@ -678,6 +671,8 @@ void ProcessMonitorModel::IngestSnapshot(const ProcessSampleInput* inputs, uint3
             }
             if (_raw[j].processId == node.parentProcessId)
             {
+                if (_options.groupingMode == ProcessGroupingMode::AppTree && _raw[j].isBarrier)
+                    continue;
                 if (node.createTime100ns != 0 && _raw[j].createTime100ns != 0 && _raw[j].createTime100ns > node.createTime100ns)
                 {
                     continue;
@@ -688,33 +683,41 @@ void ProcessMonitorModel::IngestSnapshot(const ProcessSampleInput* inputs, uint3
         }
     }
 
+    // Resolve each parent chain once. A recycled PID can form a cycle in process.activity.
+    // Make the lowest PID in the cycle the root independently of delivery order.
+    std::array<uint32_t, kMaxRawProcesses> visited{};
+    std::array<uint32_t, kMaxRawProcesses> path;
     for (uint32_t i = 0; i < _rawCount; ++i)
     {
-        if (_options.groupingMode == ProcessGroupingMode::Flat || _options.groupingMode == ProcessGroupingMode::ByName)
-        {
-            _raw[i].rootIndex = i;
+        if (visited[i] != 0)
             continue;
-        }
-        uint32_t cursor = i;
-        for (uint32_t depth = 0; depth < 32; ++depth)
+        const uint32_t walk = i + 1U;
+        uint32_t cursor     = i;
+        uint32_t length     = 0;
+        while (visited[cursor] == 0)
         {
-            const int32_t pIdx = _raw[cursor].parentIndex;
-            if (pIdx < 0)
-            {
+            visited[cursor]      = walk;
+            path[length++]       = cursor;
+            const int32_t parent = _raw[cursor].parentIndex;
+            if (parent < 0)
                 break;
-            }
-            const RawNode& parent = _raw[static_cast<uint32_t>(pIdx)];
-            if (_options.groupingMode == ProcessGroupingMode::AppTree && parent.isBarrier)
-            {
-                break;
-            }
-            if (static_cast<uint32_t>(pIdx) == i)
-            {
-                break;
-            }
-            cursor = static_cast<uint32_t>(pIdx);
+            cursor = static_cast<uint32_t>(parent);
         }
-        _raw[i].rootIndex = cursor;
+        uint32_t root = _raw[cursor].rootIndex;
+        if (visited[cursor] == walk && _raw[cursor].parentIndex >= 0)
+        {
+            uint32_t member = static_cast<uint32_t>(_raw[cursor].parentIndex);
+            while (member != cursor)
+            {
+                if (_raw[member].processId < _raw[root].processId ||
+                    (_raw[member].processId == _raw[root].processId && _raw[member].identityKey < _raw[root].identityKey))
+                    root = member;
+                member = static_cast<uint32_t>(_raw[member].parentIndex);
+            }
+            _raw[root].parentIndex = -1;
+        }
+        for (uint32_t j = 0; j < length; ++j)
+            _raw[path[j]].rootIndex = root;
     }
 
     // Mark child history entries unseen before scanning current groups.
@@ -763,6 +766,8 @@ void ProcessMonitorModel::IngestSnapshot(const ProcessSampleInput* inputs, uint3
             bucket.cpuAvailable    = bucket.cpuAvailable || node.cpuAvailable;
             bucket.memoryAvailable = bucket.memoryAvailable || node.memoryAvailable;
             ++bucket.childCount;
+            if (_hasBaseline && ! ContainsPrevLiveKey(node.identityKey))
+                RecordAppear(node.identityKey, nowMs);
             if (node.cpuPercent > _raw[bucket.leadRawIndex].cpuPercent)
             {
                 bucket.primaryProcessId = node.processId;
@@ -865,7 +870,7 @@ void ProcessMonitorModel::IngestSnapshot(const ProcessSampleInput* inputs, uint3
             bool stillPresent = false;
             for (uint32_t b = 0; b < _bucketCount; ++b)
             {
-                if (_buckets[b].groupKey == prev.identityKey)
+                if ((_raw[_buckets[b].leadRawIndex].nameHash | kByNameKeyFlag) == prev.identityKey)
                 {
                     stillPresent = true;
                     break;
@@ -969,23 +974,7 @@ void ProcessMonitorModel::RebuildDisplayRows(uint64_t nowMs) noexcept
     {
         const GroupBucket& a = _buckets[aIdx];
         const GroupBucket& b = _buckets[bIdx];
-        if (_options.sortBy == ProcessSortBy::Memory)
-        {
-            if (a.workingSetBytes != b.workingSetBytes)
-            {
-                return a.workingSetBytes > b.workingSetBytes;
-            }
-            return a.cpuPercent > b.cpuPercent;
-        }
-        if (a.cpuPercent != b.cpuPercent)
-        {
-            return a.cpuPercent > b.cpuPercent;
-        }
-        if (a.workingSetBytes != b.workingSetBytes)
-        {
-            return a.workingSetBytes > b.workingSetBytes;
-        }
-        return a.primaryProcessId < b.primaryProcessId;
+        return MetricBefore(_options.sortBy, a.cpuPercent, a.workingSetBytes, a.primaryProcessId, b.cpuPercent, b.workingSetBytes, b.primaryProcessId);
     });
 
     // Update exiting entries & purge expired ones.
@@ -1012,38 +1001,13 @@ void ProcessMonitorModel::RebuildDisplayRows(uint64_t nowMs) noexcept
         }
     }
 
-    auto metricBefore = [&](double cpuA, uint64_t memA, uint64_t pidA, double cpuB, uint64_t memB, uint64_t pidB) noexcept -> bool
-    {
-        if (_options.sortBy == ProcessSortBy::Memory)
-        {
-            if (memA != memB)
-            {
-                return memA > memB;
-            }
-            if (cpuA != cpuB)
-            {
-                return cpuA > cpuB;
-            }
-            return pidA < pidB;
-        }
-        if (cpuA != cpuB)
-        {
-            return cpuA > cpuB;
-        }
-        if (memA != memB)
-        {
-            return memA > memB;
-        }
-        return pidA < pidB;
-    };
-
     std::sort(exitOrder.begin(),
               exitOrder.begin() + exitCount,
               [&](uint32_t aIdx, uint32_t bIdx) noexcept
     {
         const ProcessDisplayRow& a = _exiting[aIdx].row;
         const ProcessDisplayRow& b = _exiting[bIdx].row;
-        return metricBefore(a.cpuPercent, a.workingSetBytes, a.processId, b.cpuPercent, b.workingSetBytes, b.processId);
+        return MetricBefore(_options.sortBy, a.cpuPercent, a.workingSetBytes, a.processId, b.cpuPercent, b.workingSetBytes, b.processId);
     });
 
     _displayCount = 0;
@@ -1109,7 +1073,7 @@ void ProcessMonitorModel::RebuildDisplayRows(uint64_t nowMs) noexcept
             {
                 const RawNode& a = _raw[lhs];
                 const RawNode& b = _raw[rhs];
-                return metricBefore(a.cpuPercent, a.workingSetBytes, a.processId, b.cpuPercent, b.workingSetBytes, b.processId);
+                return MetricBefore(_options.sortBy, a.cpuPercent, a.workingSetBytes, a.processId, b.cpuPercent, b.workingSetBytes, b.processId);
             });
             for (uint32_t c = 0; c < childLen && _displayCount < kMaxDisplayRows; ++c)
             {
@@ -1141,7 +1105,8 @@ void ProcessMonitorModel::RebuildDisplayRows(uint64_t nowMs) noexcept
         {
             const ProcessDisplayRow& ex = _exiting[exitOrder[exitCursor]].row;
             const GroupBucket& bkt      = _buckets[_bucketOrder[ordCursor]];
-            takeExit = metricBefore(ex.cpuPercent, ex.workingSetBytes, ex.processId, bkt.cpuPercent, bkt.workingSetBytes, bkt.primaryProcessId);
+            takeExit =
+                MetricBefore(_options.sortBy, ex.cpuPercent, ex.workingSetBytes, ex.processId, bkt.cpuPercent, bkt.workingSetBytes, bkt.primaryProcessId);
         }
         else if (exitCursor < exitCount)
         {

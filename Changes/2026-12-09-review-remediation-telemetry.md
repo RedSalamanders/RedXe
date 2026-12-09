@@ -1,0 +1,1 @@
+- Keep Process Monitor draws on one prepared sample, make grouped rows and GPU recovery deterministic, and validate telemetry records before displaying them.

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <windows.h>
 
 namespace ProcessViewerCache
@@ -69,7 +70,7 @@ TelemetryHistoryCacheStore g_cacheStore{};
     return kFreq;
 }
 
-void ApplySharedMetadata(CachedLogGraphSnapshot& dst, LogGraphKind kind, const SharedMetricSample& sample, double tertiary, bool tertiaryValid) noexcept
+void ApplySharedMetadata(CachedLogGraphSnapshot& dst, const SharedMetricSample& sample, double tertiary, bool tertiaryValid) noexcept
 {
     dst.primaryCurr    = sample.primary;
     dst.primaryValid   = sample.primaryValid;
@@ -78,14 +79,6 @@ void ApplySharedMetadata(CachedLogGraphSnapshot& dst, LogGraphKind kind, const S
     dst.tertiaryCurr   = tertiary;
     dst.tertiaryValid  = tertiaryValid;
     dst.edgeStartQpc   = sample.qpcTicks;
-    if (sample.primaryValid)
-    {
-        dst.observedPeak = std::max(dst.observedPeak, sample.primary);
-    }
-    if (sample.secondaryValid && kind == LogGraphKind::NetworkGraph)
-    {
-        dst.observedPeak = std::max(dst.observedPeak, sample.secondary);
-    }
     if (sample.hasLogicalCores)
     {
         dst.logicalCores = sample.logicalCores;
@@ -169,7 +162,8 @@ uint64_t HashBytes(const void* data, size_t sizeBytes) noexcept
 void ResetAll() noexcept
 {
     AcquireSRWLockExclusive(&g_cacheLock);
-    g_cacheStore = TelemetryHistoryCacheStore{};
+    std::destroy_at(&g_cacheStore);
+    std::construct_at(&g_cacheStore);
     ReleaseSRWLockExclusive(&g_cacheLock);
 }
 
@@ -250,7 +244,7 @@ void AppendSharedMetricSample(LogGraphKind kind, uintptr_t hostKey, const Shared
                     static_cast<float>(tVal),
                     BuildValidMask(sample.primaryValid, sample.secondaryValid, tValid),
                 };
-                ApplySharedMetadata(dst, kind, sample, tVal, tValid);
+                ApplySharedMetadata(dst, sample, tVal, tValid);
                 slot.lastSequence = sample.sequence;
                 slot.hasSequence  = (sample.sequence != 0);
                 slot.lastQpcTicks = sample.qpcTicks;
@@ -280,7 +274,7 @@ void AppendSharedMetricSample(LogGraphKind kind, uintptr_t hostKey, const Shared
 
     dst.primaryEdgeStart   = dst.primaryValid ? dst.primaryCurr : sample.primary;
     dst.secondaryEdgeStart = dst.secondaryValid ? dst.secondaryCurr : sample.secondary;
-    ApplySharedMetadata(dst, kind, sample, tVal, tValid);
+    ApplySharedMetadata(dst, sample, tVal, tValid);
 
     slot.lastSequence = sample.sequence;
     slot.hasSequence  = (sample.sequence != 0);

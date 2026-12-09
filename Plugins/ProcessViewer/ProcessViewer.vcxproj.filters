@@ -6,6 +6,10 @@
     <Filter Include="Shaders"><UniqueIdentifier>{A3C1E8B2-4D71-4F90-9C12-7E5A1B8D4F22}</UniqueIdentifier></Filter>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="LogGraphWidget.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="LogTraceGpu.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="ProcessMonitorModel.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="ProcessMonitorWidget.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="ProcessViewer.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="ProcessViewerHistoryCache.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="ViewerGpu.cpp"><Filter>Source Files</Filter></ClCompile>
@@ -17,6 +21,7 @@
   <ItemGroup>
     <ClInclude Include="ProcessViewer.Tests.Contract.h"><Filter>Public Interfaces</Filter></ClInclude>
     <ClInclude Include="ProcessViewerHistoryCache.h"><Filter>Source Files</Filter></ClInclude>
+    <ClInclude Include="ViewerData.h"><Filter>Source Files</Filter></ClInclude>
     <ClInclude Include="ViewerGpu.h"><Filter>Source Files</Filter></ClInclude>
     <ClInclude Include="..\..\Common\PlugInterfaces\Data.h"><Filter>Public Interfaces</Filter></ClInclude>
     <ClInclude Include="..\..\Common\PlugInterfaces\Factory.h"><Filter>Public Interfaces</Filter></ClInclude>

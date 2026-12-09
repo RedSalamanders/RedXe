@@ -273,9 +273,9 @@ HRESULT ViewerGpuResources::Initialize(ID3D11Device* device) noexcept
     {
         return E_POINTER;
     }
-    if (_deviceIdentity == device && _instanceBuffer)
+    if (_instanceBuffer)
     {
-        return S_OK;
+        return _deviceIdentity == device ? S_OK : E_UNEXPECTED;
     }
 
     const auto cleanup = wil::scope_exit([this]() noexcept
@@ -777,15 +777,16 @@ HRESULT ViewerGpuResources::Render(ID3D11DeviceContext* context, float width, fl
     return S_OK;
 }
 
-HRESULT ViewerGpuAcquire(ID3D11Device* device) noexcept
+HRESULT ViewerGpuAcquire(ID3D11Device* device, bool alreadyHeld) noexcept
 {
-    AcquireSRWLockExclusive(&g_gpuLock);
+    const auto guard     = wil::AcquireSRWLockExclusive(&g_gpuLock);
     const HRESULT result = g_resources.Initialize(device);
     if (SUCCEEDED(result))
     {
+        if (alreadyHeld)
+            return S_FALSE;
         ++g_users;
     }
-    ReleaseSRWLockExclusive(&g_gpuLock);
     return result;
 }
 

@@ -186,7 +186,7 @@ private:
     std::bitset<kViewerGlyphCapacity> _dirtyGlyphs;
 };
 
-[[nodiscard]] HRESULT ViewerGpuAcquire(ID3D11Device* device) noexcept;
+[[nodiscard]] HRESULT ViewerGpuAcquire(ID3D11Device* device, bool alreadyHeld = false) noexcept;
 void ViewerGpuRelease() noexcept;
 // Private test accounting includes the reusable CPU atlas, independently of context-held GPU bindings.
 [[nodiscard]] uint32_t ViewerGpuCpuAtlasBytes() noexcept;
