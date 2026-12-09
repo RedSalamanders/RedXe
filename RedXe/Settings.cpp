@@ -7,6 +7,7 @@
 #include "Plugins/AVControl/AVControlModel.h"
 #include "Plugins/Launcher/LauncherBindings.h"
 #include "Plugins/Launcher/LauncherPaging.h"
+#include "Plugins/ProcessViewer/TelemetrySettings.h"
 #include "Plugins/StudioClock/StudioClockSettings.h"
 #include "Resources.h"
 #include "SettingsJsonText.h"
@@ -476,33 +477,25 @@ template <size_t Count> [[nodiscard]] bool HasExactKeys(yyjson_val* object, cons
 
 [[nodiscard]] bool IsProcessMonitorPrivate(const JsonObjectSettings& settings) noexcept
 {
-    unique_yyjson_doc document = ParseStoredObject(settings);
-    yyjson_val* root           = document ? yyjson_doc_get_root(document.get()) : nullptr;
-    constexpr std::array keys{"groupingMode", "hideIdle", "highlightDurationMs", "sortBy", "columnMode"};
-    uint32_t duration    = 0;
-    yyjson_val* grpVal   = yyjson_obj_get(root, "groupingMode");
-    yyjson_val* sortVal  = yyjson_obj_get(root, "sortBy");
-    yyjson_val* colVal   = yyjson_obj_get(root, "columnMode");
-    const auto grp       = SettingsJsonString(grpVal);
-    const auto sortBy    = SettingsJsonString(sortVal);
-    const auto cols      = SettingsJsonString(colVal);
-    const bool validGrp  = grp == "appTree" || grp == "strictTree" || grp == "flat" || grp == "byName";
-    const bool validSort = sortBy == "cpu" || sortBy == "memory";
-    const bool validCols = cols == "auto" || cols == "1" || cols == "2";
-    return root && HasExactKeys(root, keys) && validGrp && validSort && validCols && yyjson_is_bool(yyjson_obj_get(root, "hideIdle")) &&
-           ReadUnsigned(root, "highlightDurationMs", 300, 5000, duration);
+    const auto document = ParseStoredObject(settings);
+    yyjson_val* root    = document ? yyjson_doc_get_root(document.get()) : nullptr;
+    uint32_t duration   = 0;
+    using namespace TelemetrySettings;
+    return root && HasExactKeys(root, kProcessMonitorKeys) &&
+           FindChoice(SettingsJsonString(yyjson_obj_get(root, "groupingMode")), kGroupingModes) < kGroupingModes.size() &&
+           FindChoice(SettingsJsonString(yyjson_obj_get(root, "sortBy")), kSortModes) < kSortModes.size() &&
+           FindChoice(SettingsJsonString(yyjson_obj_get(root, "columnMode")), kColumnModes) < kColumnModes.size() &&
+           yyjson_is_bool(yyjson_obj_get(root, "hideIdle")) && ReadUnsigned(root, "highlightDurationMs", kMinimumHighlightMs, kMaximumHighlightMs, duration);
 }
 
 [[nodiscard]] bool IsLogGraphPrivate(const JsonObjectSettings& settings) noexcept
 {
-    unique_yyjson_doc document = ParseStoredObject(settings);
-    yyjson_val* root           = document ? yyjson_doc_get_root(document.get()) : nullptr;
-    constexpr std::array keys{"timeWindowSeconds", "yScale"};
-    uint32_t window       = 0;
-    yyjson_val* scaleVal  = yyjson_obj_get(root, "yScale");
-    const auto scale      = SettingsJsonString(scaleVal);
-    const bool validScale = scale == "auto" || scale == "linear" || scale == "log";
-    return root && HasExactKeys(root, keys) && ReadUnsigned(root, "timeWindowSeconds", 60, 1800, window) && validScale;
+    const auto document = ParseStoredObject(settings);
+    yyjson_val* root    = document ? yyjson_doc_get_root(document.get()) : nullptr;
+    uint32_t window     = 0;
+    using namespace TelemetrySettings;
+    return root && HasExactKeys(root, kLogGraphKeys) && ReadUnsigned(root, "timeWindowSeconds", kMinimumHistorySeconds, kMaximumHistorySeconds, window) &&
+           FindChoice(SettingsJsonString(yyjson_obj_get(root, "yScale")), kYScales) < kYScales.size();
 }
 
 [[nodiscard]] bool IsRankedViewerPrivate(const JsonObjectSettings& settings) noexcept

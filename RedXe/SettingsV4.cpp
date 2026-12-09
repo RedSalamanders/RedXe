@@ -10,6 +10,7 @@
 #include "Plugins/Launcher/LauncherBindings.h"
 #include "Plugins/Launcher/LauncherPaging.h"
 #include "Plugins/Logicon/LogiconSettings.h"
+#include "Plugins/ProcessViewer/TelemetrySettings.h"
 #include "Plugins/StudioClock/StudioClockSettings.h"
 #include "SettingsJsonText.h"
 
@@ -57,13 +58,10 @@ constexpr char kAvControlPlugin[]      = "builtin.av-control";
 constexpr char kMatrixDefaults[] =
     R"json({"seed":1999,"glyphHeightDips":18,"densityPercent":70,"speedPercent":100,"trailLengthGlyphs":18,"mutationPerSecond":8,"headColor":"#F6FFF6","trailColor":"#33FF33","glowPercent":35})json";
 constexpr char kProcessViewerDefaults[] = R"json({"topN":10,"hideIdle":true})json";
-constexpr char kProcessMonitorDefaults[] =
-    R"json({"groupingMode":"appTree","hideIdle":true,"highlightDurationMs":1400,"sortBy":"cpu","columnMode":"auto"})json";
-constexpr char kLogGraphDefaults[]     = R"json({"timeWindowSeconds":300,"yScale":"auto"})json";
-constexpr char kRankedViewerDefaults[] = R"json({"topN":8})json";
-constexpr char kDeskClockDefaults[]    = R"json({"flipDurationMilliseconds":420,"cardColor":"#FF3B43","digitColor":"#FFFFFF","dateColor":"#D8D8D8"})json";
-constexpr char kWeatherDefaults[]      = R"json({"locationMode":"automatic","location":"","temperatureUnit":"celsius","windUnit":"kmh"})json";
-constexpr char kLauncherDefaults[]     = R"json({"shortcuts":[],"iconSize":"automatic"})json";
+constexpr char kRankedViewerDefaults[]  = R"json({"topN":8})json";
+constexpr char kDeskClockDefaults[]     = R"json({"flipDurationMilliseconds":420,"cardColor":"#FF3B43","digitColor":"#FFFFFF","dateColor":"#D8D8D8"})json";
+constexpr char kWeatherDefaults[]       = R"json({"locationMode":"automatic","location":"","temperatureUnit":"celsius","windUnit":"kmh"})json";
+constexpr char kLauncherDefaults[]      = R"json({"shortcuts":[],"iconSize":"automatic"})json";
 
 struct Declaration final
 {
@@ -750,56 +748,65 @@ struct DiagnosticSink final
 
 [[nodiscard]] bool ValidateProcessMonitorSettings(yyjson_val* settings, DiagnosticSink& sink, JsonPathBuffer& path)
 {
-    if (! AcceptObjectMembers(sink, path, settings, {"groupingMode", "hideIdle", "highlightDurationMs", "sortBy", "columnMode"}, false) ||
-        yyjson_obj_size(settings) != 5)
+    if (! AcceptObjectMembers(sink, path, settings, TelemetrySettings::kProcessMonitorKeys, false) || yyjson_obj_size(settings) != 5)
     {
-        return yyjson_is_obj(settings) && yyjson_obj_size(settings) != 5 &&
-                       UnknownObjectMember(settings, {"groupingMode", "hideIdle", "highlightDurationMs", "sortBy", "columnMode"}) == nullptr
+        return yyjson_is_obj(settings) && yyjson_obj_size(settings) != 5 && UnknownObjectMember(settings, TelemetrySettings::kProcessMonitorKeys) == nullptr
                    ? sink.Fail(path.View(), "Process Monitor settings must include every required member.")
                    : false;
     }
     yyjson_val* groupingValue = yyjson_obj_get(settings, "groupingMode");
     const std::string_view grouping =
         yyjson_is_str(groupingValue) ? std::string_view(yyjson_get_str(groupingValue), yyjson_get_len(groupingValue)) : std::string_view{};
-    if (grouping != "appTree" && grouping != "strictTree" && grouping != "flat" && grouping != "byName")
+    if (TelemetrySettings::FindChoice(grouping, TelemetrySettings::kGroupingModes) == TelemetrySettings::kGroupingModes.size())
     {
         const auto scope = path.PushName("groupingMode");
         return sink.Fail(path.View(), "groupingMode must be appTree, strictTree, flat, or byName.");
     }
     yyjson_val* sortValue         = yyjson_obj_get(settings, "sortBy");
     const std::string_view sortBy = yyjson_is_str(sortValue) ? std::string_view(yyjson_get_str(sortValue), yyjson_get_len(sortValue)) : std::string_view{};
-    if (sortBy != "cpu" && sortBy != "memory")
+    if (TelemetrySettings::FindChoice(sortBy, TelemetrySettings::kSortModes) == TelemetrySettings::kSortModes.size())
     {
         const auto scope = path.PushName("sortBy");
         return sink.Fail(path.View(), "sortBy must be cpu or memory.");
     }
     yyjson_val* colValue        = yyjson_obj_get(settings, "columnMode");
     const std::string_view cols = yyjson_is_str(colValue) ? std::string_view(yyjson_get_str(colValue), yyjson_get_len(colValue)) : std::string_view{};
-    if (cols != "auto" && cols != "1" && cols != "2")
+    if (TelemetrySettings::FindChoice(cols, TelemetrySettings::kColumnModes) == TelemetrySettings::kColumnModes.size())
     {
         const auto scope = path.PushName("columnMode");
         return sink.Fail(path.View(), "columnMode must be auto, 1, or 2.");
     }
-    return RejectBool(sink, path, settings, "hideIdle") &&
-           RejectRange(sink, path, settings, "highlightDurationMs", 300, 5000, "highlightDurationMs must be an integer from 300 through 5000.");
+    return RejectBool(sink, path, settings, "hideIdle") && RejectRange(sink,
+                                                                       path,
+                                                                       settings,
+                                                                       "highlightDurationMs",
+                                                                       TelemetrySettings::kMinimumHighlightMs,
+                                                                       TelemetrySettings::kMaximumHighlightMs,
+                                                                       "highlightDurationMs must be an integer from 300 through 5000.");
 }
 
 [[nodiscard]] bool ValidateLogGraphSettings(yyjson_val* settings, DiagnosticSink& sink, JsonPathBuffer& path)
 {
-    if (! AcceptObjectMembers(sink, path, settings, {"timeWindowSeconds", "yScale"}, false) || yyjson_obj_size(settings) != 2)
+    if (! AcceptObjectMembers(sink, path, settings, TelemetrySettings::kLogGraphKeys, false) || yyjson_obj_size(settings) != 2)
     {
-        return yyjson_is_obj(settings) && yyjson_obj_size(settings) != 2 && UnknownObjectMember(settings, {"timeWindowSeconds", "yScale"}) == nullptr
+        return yyjson_is_obj(settings) && yyjson_obj_size(settings) != 2 && UnknownObjectMember(settings, TelemetrySettings::kLogGraphKeys) == nullptr
                    ? sink.Fail(path.View(), "Log graph settings must include every required member.")
                    : false;
     }
     yyjson_val* scaleValue       = yyjson_obj_get(settings, "yScale");
     const std::string_view scale = yyjson_is_str(scaleValue) ? std::string_view(yyjson_get_str(scaleValue), yyjson_get_len(scaleValue)) : std::string_view{};
-    if (scale != "auto" && scale != "linear" && scale != "log")
+    if (TelemetrySettings::FindChoice(scale, TelemetrySettings::kYScales) == TelemetrySettings::kYScales.size())
     {
         const auto scope = path.PushName("yScale");
         return sink.Fail(path.View(), "yScale must be auto, linear, or log.");
     }
-    return RejectRange(sink, path, settings, "timeWindowSeconds", 60, 1800, "timeWindowSeconds must be an integer from 60 through 1800.");
+    return RejectRange(sink,
+                       path,
+                       settings,
+                       "timeWindowSeconds",
+                       TelemetrySettings::kMinimumHistorySeconds,
+                       TelemetrySettings::kMaximumHistorySeconds,
+                       "timeWindowSeconds must be an integer from 60 through 1800.");
 }
 
 [[nodiscard]] bool ValidateStudioClockSettings(yyjson_val* settings, DiagnosticSink& sink, JsonPathBuffer& path)
@@ -1165,8 +1172,8 @@ struct DiagnosticSink final
     unique_doc effectiveImmutable;
     const char* defaultsText = plugin == kMatrixPlugin                                          ? kMatrixDefaults
                                : plugin == kProcessViewerPlugin                                 ? kProcessViewerDefaults
-                               : plugin == kProcessMonitorPlugin                                ? kProcessMonitorDefaults
-                               : IsLogGraphPlugin(plugin)                                       ? kLogGraphDefaults
+                               : plugin == kProcessMonitorPlugin                                ? TelemetrySettings::kProcessMonitorDefaults
+                               : IsLogGraphPlugin(plugin)                                       ? TelemetrySettings::kLogGraphDefaults
                                : plugin == kNetworkMeterPlugin || plugin == kGpuProcessesPlugin ? kRankedViewerDefaults
                                : plugin == kStudioClockPlugin                                   ? StudioClock::kDefaultsJson
                                : plugin == kDeskClockPlugin                                     ? kDeskClockDefaults
