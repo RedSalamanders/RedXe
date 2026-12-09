@@ -1272,6 +1272,14 @@ void Run(bool benchmark, bool domains)
     Expect(readChannel(secondChannel, 10, &consumed, &unit, channelName, 8) && consumed == 10 && unit == 2 && std::wstring_view{channelName} == L"B",
            "a valid EMI v2 channel at an unaligned offset did not decode");
     Expect(! readChannel(secondChannel, 9, &consumed, &unit, channelName, 8), "a truncated EMI v2 name was accepted");
+    const auto readChannels = Resolve<SystemDataTestEmiV2ChannelsFn>(module.get(), kSystemDataTestEmiV2ChannelsExport);
+    std::array<uint8_t, 650> records{};
+    for (size_t index = 0; index < records.size(); index += 10)
+        std::copy_n(channelBytes.begin(), 10, records.begin() + static_cast<std::ptrdiff_t>(index));
+    Expect(readChannels(records.data(), 640, 64) && ! readChannels(records.data(), 650, 65) && ! readChannels(records.data(), 639, 64),
+           "EMI v2 accepted an oversized count or a truncated final channel");
+    const auto rateRollback = Resolve<SystemDataTestRateRollbackFn>(module.get(), kSystemDataTestRateRollbackExport);
+    Expect(rateRollback() == S_OK, "aborting external telemetry did not preserve the committed baselines");
 
     Expect(CollectOneSnapshot(*source, "cpu.power", &snapshot) == S_OK && snapshot, "cpu.power baseline collection failed");
     const uint32_t packageWattsColumn = FindColumn(*cpuPowerDescriptor, "packageWatts");

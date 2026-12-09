@@ -82,6 +82,21 @@ void CopyWideBounded(wchar_t* destination, size_t destinationCount, const wchar_
     return true;
 }
 
+template <typename Visitor> [[nodiscard]] bool ReadEmiV2Channels(std::span<const std::byte> bytes, uint16_t channels, Visitor visit) noexcept
+{
+    if (channels == 0 || channels > kRedXeMaximumEmiChannels)
+        return false;
+    for (uint16_t channel = 0; channel < channels; ++channel)
+    {
+        wchar_t name[kRedXePowerNameCharacters]{};
+        EMI_MEASUREMENT_UNIT unit{};
+        if (! ReadEmiV2Channel(bytes, unit, name))
+            return false;
+        visit(channel, unit, name);
+    }
+    return true;
+}
+
 void ResetEmiDevices(RedXePowerState& state) noexcept
 {
     for (auto& device : state.emiDevices)
@@ -237,12 +252,10 @@ void ResetEmiDevices(RedXePowerState& state) noexcept
             CopyWideBounded(sensorName, std::size(sensorName), metaV2->HardwareModel, EMI_NAME_MAX);
             auto records = std::span<const std::byte>{state.emiIoBuffer.data(), returned}.subspan(offsetof(EMI_METADATA_V2, Channels));
             wchar_t firstChannelName[kRedXePowerNameCharacters]{};
-            for (uint16_t channel = 0; channel < channels; ++channel)
+            const bool valid = ReadEmiV2Channels(records,
+                                                 channels,
+                                                 [&](uint16_t channel, EMI_MEASUREMENT_UNIT unit, const wchar_t* channelName) noexcept
             {
-                wchar_t channelName[kRedXePowerNameCharacters]{};
-                EMI_MEASUREMENT_UNIT unit{};
-                if (! ReadEmiV2Channel(records, unit, channelName))
-                    break;
                 if (channel == 0)
                 {
                     CopyWide(firstChannelName, std::size(firstChannelName), channelName);
@@ -265,10 +278,10 @@ void ResetEmiDevices(RedXePowerState& state) noexcept
                         totalChannel = static_cast<int32_t>(channel);
                     }
                 }
-                ++candidate.channelCount;
-            }
-            if (candidate.channelCount != channels)
+            });
+            if (! valid)
                 continue;
+            candidate.channelCount = channels;
             if (! hasPackage && ! hasCore && totalChannel < 0 && candidate.channelCount == 1 && firstChannelName[0] == L'\0')
             {
                 unnamedSingleChannel = true;
@@ -806,6 +819,11 @@ extern "C" __declspec(dllexport) BOOL WINAPI RedXeSystemDataTestReadEmiV2(
     *measurementUnit = static_cast<uint32_t>(unit);
     CopyWide(name, nameCapacity, decoded);
     return TRUE;
+}
+
+extern "C" __declspec(dllexport) BOOL WINAPI RedXeSystemDataTestEmiV2Channels(const void* data, uint32_t bytes, uint16_t channels) noexcept
+{
+    return data && ReadEmiV2Channels({static_cast<const std::byte*>(data), bytes}, channels, [](uint16_t, EMI_MEASUREMENT_UNIT, const wchar_t*) noexcept {});
 }
 #endif
 
