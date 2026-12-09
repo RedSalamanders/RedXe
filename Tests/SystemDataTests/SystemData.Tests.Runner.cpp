@@ -1246,6 +1246,9 @@ void Run(bool benchmark, bool domains)
     Expect(computeEmiWatts(500ULL, 400ULL, 100ULL, 200ULL, &emiWatts) == FALSE, "EMI watts accepted wrapped energy counter");
     Expect(computeEmiWatts(100ULL, 200ULL, 500ULL, 400ULL, &emiWatts) == FALSE, "EMI watts accepted wrapped timestamp");
 
+    Expect(computeEmiWatts(100ULL, 100ULL, 500ULL, 501ULL, &emiWatts) == TRUE && emiWatts == 0.0, "EMI refused a legitimate zero-watt sample");
+    Expect(computeEmiWatts(0ULL, 1'000'000ULL, 500ULL, 501ULL, &emiWatts) == FALSE, "EMI accepted a reading above 5000 W");
+
     const auto classifyChannel = Resolve<SystemDataTestClassifyCpuPowerChannelFn>(module.get(), kSystemDataTestClassifyCpuPowerChannelExport);
     Expect(classifyChannel(L"RAPL_Package0_Core0_CORE") == 2U, "RAPL Core0 channel misclassified as non-Core");
     Expect(classifyChannel(L"RAPL_Package0_Core15_CORE") == 2U, "RAPL Core15 channel misclassified as non-Core");
@@ -1278,6 +1281,10 @@ void Run(bool benchmark, bool domains)
         std::copy_n(channelBytes.begin(), 10, records.begin() + static_cast<std::ptrdiff_t>(index));
     Expect(readChannels(records.data(), 640, 64) && ! readChannels(records.data(), 650, 65) && ! readChannels(records.data(), 639, 64),
            "EMI v2 accepted an oversized count or a truncated final channel");
+    const auto emiSelection = Resolve<SystemDataTestEmiSelectionFn>(module.get(), kSystemDataTestEmiSelectionExport);
+    Expect(emiSelection() == S_OK, "EMI v1 metadata, fallback core selection, capped discovery, or measurement cooldown failed");
+    const auto pdhPower = Resolve<SystemDataTestPdhPowerFn>(module.get(), kSystemDataTestPdhPowerExport);
+    Expect(pdhPower() == S_OK, "PDH accepted an invalid reading or repeated oversized acquisition");
     const auto rateRollback = Resolve<SystemDataTestRateRollbackFn>(module.get(), kSystemDataTestRateRollbackExport);
     Expect(rateRollback() == S_OK, "aborting external telemetry did not preserve the committed baselines");
 
