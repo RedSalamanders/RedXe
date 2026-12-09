@@ -1,9 +1,13 @@
 #pragma once
 
+#include "DeviceIo.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <windows.h>
+
+#include <pdh.h>
 
 #pragma warning(push)
 #pragma warning(disable : 4625 4626 5026 5027 28182)
@@ -27,6 +31,7 @@ constexpr size_t kRedXeMaximumEmiDevices           = 4;
 constexpr size_t kRedXeMaximumEmiChannels          = 64;
 constexpr size_t kRedXeEmiIoBufferBytes            = 8192;
 constexpr size_t kRedXeCpuPowerPdhBufferBytes      = 8192;
+using RedXePdhQuery                                = wil::unique_any<PDH_HQUERY, decltype(&PdhCloseQuery), PdhCloseQuery>;
 
 enum class RedXeCpuPowerChannelRole : uint8_t
 {
@@ -143,7 +148,7 @@ struct RedXePowerState final
     RedXePowerState(const RedXePowerState&)            = delete;
     RedXePowerState& operator=(const RedXePowerState&) = delete;
 
-    wil::unique_handle ioctlEvent;
+    RedXeDeviceIo deviceIo;
     RedXePowerSummaryRow summary{};
     std::array<RedXeBatteryCache, kRedXeMaximumBatteries> batteryCache{};
     std::array<RedXeBatteryRow, kRedXeMaximumBatteries> batteries{};
@@ -157,17 +162,28 @@ struct RedXePowerState final
     RedXeCpuPowerRow cpuPower{};
     std::array<RedXeEmiDevice, kRedXeMaximumEmiDevices> emiDevices{};
     uint32_t emiDeviceCount = 0;
-    OVERLAPPED emiOverlapped{};
-    std::array<std::byte, kRedXeEmiIoBufferBytes> emiIoBuffer{};
+    union
+    {
+        uint64_t emiIoAlignment;
+        std::array<std::byte, kRedXeEmiIoBufferBytes> emiIoBuffer{};
+    };
     wchar_t emiSensorName[kRedXePowerNameCharacters]{};
-    bool emiHasPrev             = false;
-    bool emiPartialCoreSkipped  = false;
-    bool emiUnavailable         = false;
-    HANDLE cpuPowerPdhQuery     = nullptr;
-    HANDLE cpuPowerPdhCounter   = nullptr;
-    bool cpuPowerPdhReady       = false;
-    bool cpuPowerPdhUnavailable = false;
-    std::array<std::byte, kRedXeCpuPowerPdhBufferBytes> cpuPowerPdhBuffer{};
+    uint64_t emiGeneration     = 0;
+    ULONGLONG emiRetryAfter    = 0;
+    bool emiHasPrev            = false;
+    bool emiPartialCoreSkipped = false;
+    bool emiUnavailable        = false;
+    RedXePdhQuery cpuPowerPdhQuery;
+    PDH_HCOUNTER cpuPowerPdhCounter = nullptr;
+    uint64_t cpuPowerPdhCollections = 0;
+    ULONGLONG cpuPowerPdhRetryAfter = 0;
+    bool cpuPowerPdhHasPriorCollect = false;
+    bool cpuPowerPdhUnavailable     = false;
+    union
+    {
+        PDH_FMT_COUNTERVALUE_ITEM_W cpuPowerPdhAlignment;
+        std::array<std::byte, kRedXeCpuPowerPdhBufferBytes> cpuPowerPdhBuffer{};
+    };
 };
 
 [[nodiscard]] RedXeCpuPowerChannelRole RedXeClassifyCpuPowerChannel(const wchar_t* channelName) noexcept;

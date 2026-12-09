@@ -2,6 +2,7 @@
 #include "PlugInterfaces/Data.h"
 #include "PlugInterfaces/Factory.h"
 #include "PlugInterfaces/Widget.h"
+#include "Plugins/SystemData/DeviceIo.h"
 #include "Plugins/SystemData/SystemData.Tests.Contract.h"
 
 #include <algorithm>
@@ -48,6 +49,91 @@ void Expect(bool condition, const char* message)
     {
         throw std::runtime_error(message);
     }
+}
+
+struct DeviceIoProbe final
+{
+    OVERLAPPED* pending = nullptr;
+    const void* input   = nullptr;
+    void* output        = nullptr;
+    DWORD firstWait     = WAIT_TIMEOUT;
+    uint32_t issues     = 0;
+    uint32_t canceled   = 0;
+    bool completeNow    = false;
+};
+
+DeviceIoProbe g_deviceIoProbe;
+
+void TestDeviceIoCancellation()
+{
+    RedXeDeviceIoApi api{};
+    api.issue = [](HANDLE, DWORD, LPVOID input, DWORD, LPVOID output, DWORD, LPDWORD, LPOVERLAPPED overlapped) noexcept -> BOOL
+    {
+        ++g_deviceIoProbe.issues;
+        if (g_deviceIoProbe.completeNow)
+        {
+            *static_cast<uint32_t*>(output) = 73;
+            return TRUE;
+        }
+        g_deviceIoProbe.pending = overlapped;
+        g_deviceIoProbe.input   = input;
+        g_deviceIoProbe.output  = output;
+        overlapped->Internal    = STATUS_PENDING;
+        SetLastError(ERROR_IO_PENDING);
+        return FALSE;
+    };
+    api.wait   = [](HANDLE, DWORD milliseconds) noexcept -> DWORD { return milliseconds == 100 ? g_deviceIoProbe.firstWait : WAIT_TIMEOUT; };
+    api.cancel = [](HANDLE, LPOVERLAPPED overlapped) noexcept -> BOOL
+    {
+        if (overlapped == g_deviceIoProbe.pending)
+            ++g_deviceIoProbe.canceled;
+        return TRUE;
+    };
+    api.result = [](HANDLE, LPOVERLAPPED, LPDWORD bytes, BOOL) noexcept -> BOOL
+    {
+        if (! g_deviceIoProbe.completeNow)
+            return FALSE;
+        *bytes = sizeof(uint32_t);
+        return TRUE;
+    };
+    for (const DWORD waitResult : std::array<DWORD, 2>{WAIT_TIMEOUT, WAIT_FAILED})
+    {
+        g_deviceIoProbe           = {};
+        g_deviceIoProbe.firstWait = waitResult;
+        wil::unique_hfile device{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+        wil::unique_hfile nextDevice{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+        Expect(device && nextDevice, "device I/O fixture could not open its owned handle controls");
+        const HANDLE retired = device.get();
+        wil::unique_handle retiredIdentity;
+        Expect(DuplicateHandle(GetCurrentProcess(), retired, GetCurrentProcess(), retiredIdentity.put(), 0, FALSE, DUPLICATE_SAME_ACCESS),
+               "device I/O fixture could not retain the retired handle identity");
+        const uint32_t input = 42;
+        uint32_t output      = 7;
+        DWORD returned       = 11;
+        {
+            RedXeDeviceIo io(&api);
+            Expect(! io.Query(device, 0, &input, sizeof(input), &output, sizeof(output), &returned) && ! device && returned == 0 && output == 7 &&
+                       g_deviceIoProbe.canceled == 1,
+                   "timeout or failed wait must cancel and transfer device ownership without publishing caller bytes");
+            Expect(g_deviceIoProbe.pending && g_deviceIoProbe.input != &input && g_deviceIoProbe.output != &output,
+                   "only request-owned buffers may reach a pending driver");
+            Expect(! io.Query(nextDevice, 0, nullptr, 0, &output, sizeof(output), &returned) && g_deviceIoProbe.issues == 1,
+                   "a nonterminal completion blocks reuse of its slot");
+        }
+        DWORD flags = 0;
+        Expect(GetHandleInformation(retired, &flags) && GetHandleInformation(g_deviceIoProbe.pending->hEvent, &flags),
+               "pending driver ownership survives source destruction");
+        g_deviceIoProbe.pending->Internal = 0;
+        g_deviceIoProbe.completeNow       = true;
+        RedXeDeviceIo next(&api);
+        Expect(next.Query(nextDevice, 0, nullptr, 0, &output, sizeof(output), &returned) && output == 73 && returned == sizeof(output) &&
+                   g_deviceIoProbe.issues == 2,
+               "terminal completion releases the slot without publishing the discarded response");
+        // The numeric value can already belong to the replacement request's event.
+        (void)SetEvent(retired);
+        Expect(WaitForSingleObject(retiredIdentity.get(), 0) == WAIT_TIMEOUT, "a terminal retired device handle must close");
+    }
+    std::wcout << L"Device I/O cancellation retains its request through failed waits, shutdown, and late completion.\n";
 }
 
 template <typename Function> [[nodiscard]] Function Resolve(HMODULE module, const char* name)
@@ -1168,9 +1254,24 @@ void Run(bool benchmark, bool domains)
     Expect(classifyChannel(L"RAPL_Package0_DRAM") == 0U, "RAPL DRAM channel misclassified as Package/Core");
     Expect(classifyChannel(L"RAPL_Package0_PP0") == 2U, "RAPL PP0 channel misclassified");
     Expect(classifyChannel(L"RAPL_Package0_PP1") == 0U, "RAPL PP1 uncore channel misclassified");
+    for (const wchar_t* subdomain : {L"RAPL_Package0_PLATFORM", L"RAPL_Package0_SOC", L"RAPL_Package0_VDDCR_SOC", L"RAPL_Package0_L3", L"RAPL_Package0_IO"})
+        Expect(classifyChannel(subdomain) == 0U, "a package-named subdomain was counted as the whole package");
     Expect(classifyChannel(L"CPU Package") == 1U, "CPU Package channel misclassified");
     Expect(classifyChannel(L"_Total") == 3U, "_Total channel misclassified");
     Expect(classifyChannel(L"Battery0") == 0U, "unrelated Battery0 channel misclassified");
+
+    const auto readChannel = Resolve<SystemDataTestReadEmiV2Fn>(module.get(), kSystemDataTestReadEmiV2Export);
+    alignas(uint32_t) constexpr std::array<uint8_t, 20> channelBytes{1, 0, 0, 0, 4, 0, 'A', 0, 0, 0, 2, 0, 0, 0, 4, 0, 'B', 0, 0, 0};
+    uint32_t consumed = 0;
+    uint32_t unit     = 0;
+    wchar_t channelName[8]{};
+    Expect(readChannel(channelBytes.data(), static_cast<uint32_t>(channelBytes.size()), &consumed, &unit, channelName, 8) && consumed == 10 && unit == 1 &&
+               std::wstring_view{channelName} == L"A",
+           "the first EMI v2 channel did not preserve its name and unit");
+    const auto* secondChannel = channelBytes.data() + consumed;
+    Expect(readChannel(secondChannel, 10, &consumed, &unit, channelName, 8) && consumed == 10 && unit == 2 && std::wstring_view{channelName} == L"B",
+           "a valid EMI v2 channel at an unaligned offset did not decode");
+    Expect(! readChannel(secondChannel, 9, &consumed, &unit, channelName, 8), "a truncated EMI v2 name was accepted");
 
     Expect(CollectOneSnapshot(*source, "cpu.power", &snapshot) == S_OK && snapshot, "cpu.power baseline collection failed");
     const uint32_t packageWattsColumn = FindColumn(*cpuPowerDescriptor, "packageWatts");
@@ -1318,7 +1419,10 @@ int wmain(int argumentCount, wchar_t** arguments)
         Expect(argumentCount == 1 || benchmark || domains || processQuery, "unsupported SystemDataTests argument");
         TestNativeProcessQuery();
         if (! processQuery)
+        {
+            TestDeviceIoCancellation();
             Run(benchmark, domains);
+        }
         std::wcout << L"System data tests passed.\n";
         return 0;
     }

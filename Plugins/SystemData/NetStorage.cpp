@@ -19,8 +19,6 @@
 
 namespace
 {
-constexpr DWORD kDeviceIoctlTimeoutMs                   = 100;
-constexpr DWORD kCancelDrainMs                          = 1000;
 constexpr std::int64_t kDiskInventoryIntervalQpcSeconds = 5;
 constexpr std::int64_t kDiskPerformanceRetrySeconds     = 5;
 constexpr uint32_t kPhysicalDriveFallbackCount          = 16;
@@ -137,64 +135,6 @@ void CopyAnsiOffset(wchar_t* destination, size_t destinationCount, const STORAGE
     return nullptr;
 }
 
-[[nodiscard]] bool DeviceIoctl(
-    RedXeNetStorageState& state, HANDLE device, DWORD controlCode, void* input, DWORD inputBytes, void* output, DWORD outputBytes, DWORD* returned) noexcept
-{
-    if (returned)
-    {
-        *returned = 0;
-    }
-    if (! state.ioctlEvent || ! device || device == INVALID_HANDLE_VALUE)
-    {
-        return false;
-    }
-    if (ResetEvent(state.ioctlEvent.get()) == FALSE)
-    {
-        return false;
-    }
-    OVERLAPPED overlapped{};
-    overlapped.hEvent = state.ioctlEvent.get();
-    const BOOL issued = DeviceIoControl(device, controlCode, input, inputBytes, output, outputBytes, nullptr, &overlapped);
-    if (issued != FALSE)
-    {
-        DWORD bytes = 0;
-        if (GetOverlappedResult(device, &overlapped, &bytes, FALSE) == FALSE)
-        {
-            return false;
-        }
-        if (returned)
-        {
-            *returned = bytes;
-        }
-        return true;
-    }
-    if (GetLastError() != ERROR_IO_PENDING)
-    {
-        return false;
-    }
-    const DWORD wait = WaitForSingleObject(state.ioctlEvent.get(), kDeviceIoctlTimeoutMs);
-    if (wait == WAIT_TIMEOUT)
-    {
-        (void)CancelIoEx(device, &overlapped);
-        (void)WaitForSingleObject(state.ioctlEvent.get(), kCancelDrainMs);
-        return false;
-    }
-    if (wait != WAIT_OBJECT_0)
-    {
-        return false;
-    }
-    DWORD bytes = 0;
-    if (GetOverlappedResult(device, &overlapped, &bytes, FALSE) == FALSE)
-    {
-        return false;
-    }
-    if (returned)
-    {
-        *returned = bytes;
-    }
-    return true;
-}
-
 void QueryDiskIdentity(RedXeNetStorageState& state, RedXeStorageDiskCache& disk, uint32_t diskNumber) noexcept
 {
     disk.hasIdentity    = false;
@@ -211,16 +151,15 @@ void QueryDiskIdentity(RedXeNetStorageState& state, RedXeStorageDiskCache& disk,
     STORAGE_PROPERTY_QUERY query{};
     query.PropertyId = StorageDeviceProperty;
     query.QueryType  = PropertyStandardQuery;
-    std::array<std::byte, kStorageDescriptorBytes> buffer{};
+    alignas(STORAGE_DEVICE_DESCRIPTOR) std::array<std::byte, kStorageDescriptorBytes> buffer{};
     DWORD returned = 0;
-    if (DeviceIoctl(state,
-                    disk.handle.get(),
-                    IOCTL_STORAGE_QUERY_PROPERTY,
-                    &query,
-                    static_cast<DWORD>(sizeof(query)),
-                    buffer.data(),
-                    static_cast<DWORD>(buffer.size()),
-                    &returned) &&
+    if (state.deviceIo.Query(disk.handle,
+                             IOCTL_STORAGE_QUERY_PROPERTY,
+                             &query,
+                             static_cast<DWORD>(sizeof(query)),
+                             buffer.data(),
+                             static_cast<DWORD>(buffer.size()),
+                             &returned) &&
         returned >= sizeof(STORAGE_DEVICE_DESCRIPTOR))
     {
         const auto* descriptor = reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR*>(buffer.data());
@@ -251,14 +190,13 @@ void QueryDiskIdentity(RedXeNetStorageState& state, RedXeStorageDiskCache& disk,
     query.QueryType  = PropertyStandardQuery;
     DEVICE_SEEK_PENALTY_DESCRIPTOR seekPenalty{};
     returned = 0;
-    if (DeviceIoctl(state,
-                    disk.handle.get(),
-                    IOCTL_STORAGE_QUERY_PROPERTY,
-                    &query,
-                    static_cast<DWORD>(sizeof(query)),
-                    &seekPenalty,
-                    static_cast<DWORD>(sizeof(seekPenalty)),
-                    &returned) &&
+    if (state.deviceIo.Query(disk.handle,
+                             IOCTL_STORAGE_QUERY_PROPERTY,
+                             &query,
+                             static_cast<DWORD>(sizeof(query)),
+                             &seekPenalty,
+                             static_cast<DWORD>(sizeof(seekPenalty)),
+                             &returned) &&
         returned >= sizeof(seekPenalty))
     {
         disk.mediaKind   = seekPenalty.IncursSeekPenalty ? 1 : 2;
@@ -267,7 +205,7 @@ void QueryDiskIdentity(RedXeNetStorageState& state, RedXeStorageDiskCache& disk,
 
     GET_LENGTH_INFORMATION length{};
     returned = 0;
-    if (DeviceIoctl(state, disk.handle.get(), IOCTL_DISK_GET_LENGTH_INFO, nullptr, 0, &length, static_cast<DWORD>(sizeof(length)), &returned) &&
+    if (state.deviceIo.Query(disk.handle, IOCTL_DISK_GET_LENGTH_INFO, nullptr, 0, &length, static_cast<DWORD>(sizeof(length)), &returned) &&
         returned >= sizeof(length))
     {
         disk.capacityBytes = static_cast<uint64_t>(length.Length.QuadPart);
@@ -303,9 +241,10 @@ bool OpenPhysicalDrive(RedXeNetStorageState& state, uint32_t diskNumber) noexcep
         disk.open = false;
         return false;
     }
-    disk.open                   = true;
-    disk.skipPerformance        = false;
-    disk.hasPreviousPerformance = false;
+    disk.open               = true;
+    disk.skipPerformance    = false;
+    disk.rateHistory        = {};
+    disk.identityGeneration = ++state.nextDiskIdentityGeneration;
     QueryDiskIdentity(state, disk, diskNumber);
     return true;
 }
@@ -327,7 +266,7 @@ void CollectPresentDisksFromSetupApi(RedXeNetStorageState& state, std::array<boo
         {
             break;
         }
-        std::array<std::byte, kStorageDescriptorBytes> detailBuffer{};
+        alignas(SP_DEVICE_INTERFACE_DETAIL_DATA_W) std::array<std::byte, kStorageDescriptorBytes> detailBuffer{};
         auto* detail   = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(detailBuffer.data());
         detail->cbSize = static_cast<DWORD>(sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W));
         DWORD required = 0;
@@ -342,7 +281,7 @@ void CollectPresentDisksFromSetupApi(RedXeNetStorageState& state, std::array<boo
         }
         STORAGE_DEVICE_NUMBER number{};
         DWORD returned = 0;
-        if (! DeviceIoctl(state, handle.get(), IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &number, static_cast<DWORD>(sizeof(number)), &returned) ||
+        if (! state.deviceIo.Query(handle, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &number, static_cast<DWORD>(sizeof(number)), &returned) ||
             returned < sizeof(number) || number.DeviceNumber >= kRedXeMaximumStorageDisks)
         {
             continue;
@@ -352,9 +291,10 @@ void CollectPresentDisksFromSetupApi(RedXeNetStorageState& state, std::array<boo
         if (! disk.open || ! disk.handle)
         {
             disk.handle.reset(handle.release());
-            disk.open                   = true;
-            disk.skipPerformance        = false;
-            disk.hasPreviousPerformance = false;
+            disk.open               = true;
+            disk.skipPerformance    = false;
+            disk.rateHistory        = {};
+            disk.identityGeneration = ++state.nextDiskIdentityGeneration;
             QueryDiskIdentity(state, disk, number.DeviceNumber);
         }
     }
@@ -383,11 +323,10 @@ void CollectPresentDisksFromVolumes(RedXeNetStorageState& state, std::array<bool
             CreateFileW(openPath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr)};
         if (volume)
         {
-            std::array<std::byte, kVolumeExtentBytes> extentBuffer{};
+            alignas(VOLUME_DISK_EXTENTS) std::array<std::byte, kVolumeExtentBytes> extentBuffer{};
             auto* extents  = reinterpret_cast<VOLUME_DISK_EXTENTS*>(extentBuffer.data());
             DWORD returned = 0;
-            if (DeviceIoctl(
-                    state, volume.get(), IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0, extents, static_cast<DWORD>(extentBuffer.size()), &returned) &&
+            if (state.deviceIo.Query(volume, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0, extents, static_cast<DWORD>(extentBuffer.size()), &returned) &&
                 returned >= sizeof(DWORD) && extents->NumberOfDiskExtents > 0)
             {
                 const DWORD extentCount = (std::min)(extents->NumberOfDiskExtents,
@@ -450,8 +389,8 @@ void RefreshDiskInventory(RedXeNetStorageState& state) noexcept
         if (! present[index])
         {
             state.diskCache[index].handle.reset();
-            state.diskCache[index].open                   = false;
-            state.diskCache[index].hasPreviousPerformance = false;
+            state.diskCache[index].open                               = false;
+            state.diskCache[index].rateHistory.hasPreviousPerformance = false;
             continue;
         }
         (void)OpenPhysicalDrive(state, index);
@@ -532,7 +471,6 @@ void FillProtocolRow(RedXeNetworkProtocolRow& row,
 
 RedXeNetStorageState::RedXeNetStorageState() noexcept
 {
-    ioctlEvent.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
 }
 
 RedXeNetStorageState::~RedXeNetStorageState() noexcept
@@ -881,13 +819,13 @@ void RedXeNetStorageSampleDisks(RedXeNetStorageState& state) noexcept
         if (retryDue)
         {
             ioctlOk =
-                DeviceIoctl(state, cache.handle.get(), IOCTL_DISK_PERFORMANCE, nullptr, 0, &performance, static_cast<DWORD>(sizeof(performance)), &returned) &&
+                state.deviceIo.Query(cache.handle, IOCTL_DISK_PERFORMANCE, nullptr, 0, &performance, static_cast<DWORD>(sizeof(performance)), &returned) &&
                 returned >= sizeof(performance);
             if (! ioctlOk)
             {
-                cache.skipPerformance         = true;
-                cache.hasPreviousPerformance  = false;
-                cache.skipPerformanceUntilQpc = qpc.QuadPart + frequency.QuadPart * kDiskPerformanceRetrySeconds;
+                cache.skipPerformance                    = true;
+                cache.rateHistory.hasPreviousPerformance = false;
+                cache.skipPerformanceUntilQpc            = qpc.QuadPart + frequency.QuadPart * kDiskPerformanceRetrySeconds;
             }
             else
             {
@@ -910,50 +848,51 @@ void RedXeNetStorageSampleDisks(RedXeNetStorageState& state) noexcept
         const uint64_t writeTime    = static_cast<uint64_t>(performance.WriteTime.QuadPart);
         const uint64_t idleTime     = static_cast<uint64_t>(performance.IdleTime.QuadPart);
         const uint64_t splitCount   = static_cast<uint64_t>(performance.SplitCount);
-        if (cache.hasPreviousPerformance)
+        if (cache.rateHistory.hasPreviousPerformance)
         {
-            const double seconds = SecondsBetween(cache.previousQpc, qpc.QuadPart, frequency.QuadPart);
-            const bool reset = bytesRead < cache.bytesRead || bytesWritten < cache.bytesWritten || readCount < cache.readCount || writeCount < cache.writeCount;
+            const double seconds = SecondsBetween(cache.rateHistory.previousQpc, qpc.QuadPart, frequency.QuadPart);
+            const bool reset     = bytesRead < cache.rateHistory.bytesRead || bytesWritten < cache.rateHistory.bytesWritten ||
+                                   readCount < cache.rateHistory.readCount || writeCount < cache.rateHistory.writeCount;
             if (seconds > 0.0 && ! reset)
             {
-                row.readBytesPerSecond      = static_cast<double>(bytesRead - cache.bytesRead) / seconds;
-                row.writeBytesPerSecond     = static_cast<double>(bytesWritten - cache.bytesWritten) / seconds;
-                row.readOpsPerSecond        = static_cast<double>(readCount - cache.readCount) / seconds;
-                row.writeOpsPerSecond       = static_cast<double>(writeCount - cache.writeCount) / seconds;
-                row.splitCount              = splitCount >= cache.splitCount ? splitCount - cache.splitCount : 0;
+                row.readBytesPerSecond      = static_cast<double>(bytesRead - cache.rateHistory.bytesRead) / seconds;
+                row.writeBytesPerSecond     = static_cast<double>(bytesWritten - cache.rateHistory.bytesWritten) / seconds;
+                row.readOpsPerSecond        = static_cast<double>(readCount - cache.rateHistory.readCount) / seconds;
+                row.writeOpsPerSecond       = static_cast<double>(writeCount - cache.rateHistory.writeCount) / seconds;
+                row.splitCount              = splitCount >= cache.rateHistory.splitCount ? splitCount - cache.rateHistory.splitCount : 0;
                 row.ratesReady              = true;
                 const uint64_t elapsed100ns = static_cast<uint64_t>(seconds * 10'000'000.0);
-                if (elapsed100ns > 0 && idleTime >= cache.idleTime100ns)
+                if (elapsed100ns > 0 && idleTime >= cache.rateHistory.idleTime100ns)
                 {
-                    const uint64_t idleDelta   = idleTime - cache.idleTime100ns;
+                    const uint64_t idleDelta   = idleTime - cache.rateHistory.idleTime100ns;
                     const uint64_t idleClamped = (std::min)(idleDelta, elapsed100ns);
                     row.idlePercent            = std::clamp((static_cast<double>(idleClamped) * 100.0) / static_cast<double>(elapsed100ns), 0.0, 100.0);
                     row.activePercent          = std::clamp(100.0 - row.idlePercent, 0.0, 100.0);
                 }
-                const uint64_t readDelta  = readCount - cache.readCount;
-                const uint64_t writeDelta = writeCount - cache.writeCount;
-                if (readDelta > 0 && readTime >= cache.readTime100ns)
+                const uint64_t readDelta  = readCount - cache.rateHistory.readCount;
+                const uint64_t writeDelta = writeCount - cache.rateHistory.writeCount;
+                if (readDelta > 0 && readTime >= cache.rateHistory.readTime100ns)
                 {
-                    row.avgReadLatencyMs = (static_cast<double>(readTime - cache.readTime100ns) / 10'000.0) / static_cast<double>(readDelta);
+                    row.avgReadLatencyMs = (static_cast<double>(readTime - cache.rateHistory.readTime100ns) / 10'000.0) / static_cast<double>(readDelta);
                     row.hasLatency       = true;
                 }
-                if (writeDelta > 0 && writeTime >= cache.writeTime100ns)
+                if (writeDelta > 0 && writeTime >= cache.rateHistory.writeTime100ns)
                 {
-                    row.avgWriteLatencyMs = (static_cast<double>(writeTime - cache.writeTime100ns) / 10'000.0) / static_cast<double>(writeDelta);
+                    row.avgWriteLatencyMs = (static_cast<double>(writeTime - cache.rateHistory.writeTime100ns) / 10'000.0) / static_cast<double>(writeDelta);
                     row.hasLatency        = true;
                 }
             }
         }
-        cache.bytesRead              = bytesRead;
-        cache.bytesWritten           = bytesWritten;
-        cache.readCount              = readCount;
-        cache.writeCount             = writeCount;
-        cache.readTime100ns          = readTime;
-        cache.writeTime100ns         = writeTime;
-        cache.idleTime100ns          = idleTime;
-        cache.splitCount             = splitCount;
-        cache.previousQpc            = qpc.QuadPart;
-        cache.hasPreviousPerformance = true;
+        cache.rateHistory.bytesRead              = bytesRead;
+        cache.rateHistory.bytesWritten           = bytesWritten;
+        cache.rateHistory.readCount              = readCount;
+        cache.rateHistory.writeCount             = writeCount;
+        cache.rateHistory.readTime100ns          = readTime;
+        cache.rateHistory.writeTime100ns         = writeTime;
+        cache.rateHistory.idleTime100ns          = idleTime;
+        cache.rateHistory.splitCount             = splitCount;
+        cache.rateHistory.previousQpc            = qpc.QuadPart;
+        cache.rateHistory.hasPreviousPerformance = true;
         ++state.diskCount;
     }
 }
@@ -1034,11 +973,10 @@ void RedXeNetStorageSampleVolumes(RedXeNetStorageState& state) noexcept
             CreateFileW(openPath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr)};
         if (volume)
         {
-            std::array<std::byte, kVolumeExtentBytes> extentBuffer{};
+            alignas(VOLUME_DISK_EXTENTS) std::array<std::byte, kVolumeExtentBytes> extentBuffer{};
             auto* extents  = reinterpret_cast<VOLUME_DISK_EXTENTS*>(extentBuffer.data());
             DWORD returned = 0;
-            if (DeviceIoctl(
-                    state, volume.get(), IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0, extents, static_cast<DWORD>(extentBuffer.size()), &returned) &&
+            if (state.deviceIo.Query(volume, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0, extents, static_cast<DWORD>(extentBuffer.size()), &returned) &&
                 returned >= sizeof(DWORD))
             {
                 row.extentCount = extents->NumberOfDiskExtents;
@@ -1070,16 +1008,15 @@ void RedXeNetStorageSampleDiskTemperatures(RedXeNetStorageState& state) noexcept
         STORAGE_PROPERTY_QUERY query{};
         query.PropertyId = StorageDeviceTemperatureProperty;
         query.QueryType  = PropertyStandardQuery;
-        std::array<std::byte, kTemperatureBufferBytes> buffer{};
+        alignas(STORAGE_TEMPERATURE_DATA_DESCRIPTOR) std::array<std::byte, kTemperatureBufferBytes> buffer{};
         DWORD returned = 0;
-        if (! DeviceIoctl(state,
-                          cache.handle.get(),
-                          IOCTL_STORAGE_QUERY_PROPERTY,
-                          &query,
-                          static_cast<DWORD>(sizeof(query)),
-                          buffer.data(),
-                          static_cast<DWORD>(buffer.size()),
-                          &returned))
+        if (! state.deviceIo.Query(cache.handle,
+                                   IOCTL_STORAGE_QUERY_PROPERTY,
+                                   &query,
+                                   static_cast<DWORD>(sizeof(query)),
+                                   buffer.data(),
+                                   static_cast<DWORD>(buffer.size()),
+                                   &returned))
         {
             continue;
         }

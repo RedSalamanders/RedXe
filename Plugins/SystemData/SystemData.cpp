@@ -1954,8 +1954,13 @@ private:
         std::array<RedXeNetworkInterfacePrevious, kRedXeMaximumNetworkInterfaces> previousInterfaces{};
         uint32_t previousInterfaceCount = 0;
         std::array<RedXeNetworkProtocolPrevious, kRedXeNetworkProtocolCount> previousProtocols{};
-        std::array<std::int64_t, kRedXeMaximumStorageDisks> diskPreviousQpc{};
-        std::array<bool, kRedXeMaximumStorageDisks> diskHasPrevious{};
+        std::array<RedXeDiskRateHistory, kRedXeMaximumStorageDisks> diskRates{};
+        std::array<uint64_t, kRedXeMaximumStorageDisks> diskGenerations{};
+        std::array<std::array<uint64_t, kRedXeMaximumEmiChannels>, kRedXeMaximumEmiDevices> emiEnergy{};
+        std::array<std::array<uint64_t, kRedXeMaximumEmiChannels>, kRedXeMaximumEmiDevices> emiTime{};
+        uint64_t emiGeneration       = 0;
+        uint64_t pdhPowerCollections = 0;
+        bool emiHasPrevious          = false;
     };
 
     [[nodiscard]] static bool DatasetCommitsInternalRateHistory(const char* dataSetId) noexcept
@@ -1982,8 +1987,21 @@ private:
             history.previousProtocols      = Storage<SourceFamily::Net>()._netStorage.previousProtocols;
             for (uint32_t index = 0; index < kRedXeMaximumStorageDisks; ++index)
             {
-                history.diskPreviousQpc[index] = Storage<SourceFamily::Net>()._netStorage.diskCache[index].previousQpc;
-                history.diskHasPrevious[index] = Storage<SourceFamily::Net>()._netStorage.diskCache[index].hasPreviousPerformance;
+                const auto& disk               = Storage<SourceFamily::Net>()._netStorage.diskCache[index];
+                history.diskRates[index]       = disk.rateHistory;
+                history.diskGenerations[index] = disk.identityGeneration;
+            }
+        }
+        if (HasStorage(SourceFamily::Power))
+        {
+            const auto& power           = Storage<SourceFamily::Power>()._power;
+            history.emiGeneration       = power.emiGeneration;
+            history.emiHasPrevious      = power.emiHasPrev;
+            history.pdhPowerCollections = power.cpuPowerPdhCollections;
+            for (uint32_t index = 0; index < power.emiDeviceCount; ++index)
+            {
+                history.emiEnergy[index] = power.emiDevices[index].prevEnergy;
+                history.emiTime[index]   = power.emiDevices[index].prevTime;
             }
         }
     }
@@ -2004,9 +2022,33 @@ private:
             Storage<SourceFamily::Net>()._netStorage.previousProtocols      = history.previousProtocols;
             for (uint32_t index = 0; index < kRedXeMaximumStorageDisks; ++index)
             {
-                Storage<SourceFamily::Net>()._netStorage.diskCache[index].previousQpc            = history.diskPreviousQpc[index];
-                Storage<SourceFamily::Net>()._netStorage.diskCache[index].hasPreviousPerformance = history.diskHasPrevious[index];
+                auto& disk = Storage<SourceFamily::Net>()._netStorage.diskCache[index];
+                if (disk.open && disk.handle && disk.identityGeneration == history.diskGenerations[index])
+                {
+                    disk.rateHistory = history.diskRates[index];
+                    // Retry timing belongs to the actual I/O result, even when the consumer could not publish the sample.
+                    if (disk.skipPerformance)
+                        disk.rateHistory.hasPreviousPerformance = false;
+                }
+                else
+                    disk.rateHistory = {};
             }
+        }
+        if (HasStorage(SourceFamily::Power))
+        {
+            auto& power      = Storage<SourceFamily::Power>()._power;
+            power.emiHasPrev = power.emiGeneration == history.emiGeneration && history.emiHasPrevious;
+            if (power.emiHasPrev)
+            {
+                for (uint32_t index = 0; index < power.emiDeviceCount; ++index)
+                {
+                    power.emiDevices[index].prevEnergy = history.emiEnergy[index];
+                    power.emiDevices[index].prevTime   = history.emiTime[index];
+                }
+            }
+            // The PDH query owns its previous collection. Prime a fresh pair after discarding its latest sample.
+            if (power.cpuPowerPdhCollections != history.pdhPowerCollections)
+                power.cpuPowerPdhHasPriorCollect = false;
         }
     }
 
@@ -4380,6 +4422,7 @@ extern "C" HRESULT __stdcall RedXeGetPluginSettingsContract(const char* pluginId
     return RedXeGetStaticPluginSettingsContract(kPluginId, pluginId, &kSettingsContract, contract);
 }
 
+#if defined(REDXE_SYSTEMDATA_TEST_API)
 extern "C" __declspec(dllexport) HRESULT WINAPI RedXeSystemDataTestArenaOwnership(SystemDataTestArenaOwnership* ownership) noexcept
 {
     if (! ownership)
@@ -4427,3 +4470,4 @@ extern "C" __declspec(dllexport) uint32_t WINAPI RedXeSystemDataTestClassifyCpuP
 {
     return static_cast<uint32_t>(RedXeClassifyCpuPowerChannel(channelName));
 }
+#endif

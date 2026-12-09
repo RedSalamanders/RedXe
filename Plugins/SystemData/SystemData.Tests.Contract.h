@@ -48,11 +48,13 @@ inline constexpr char kSystemDataTestAllocationFaultExport[]         = "RedXeSys
 inline constexpr char kSystemDataTestDecodeWalkExport[]              = "RedXeSystemDataTestDecodeWalk";
 inline constexpr char kSystemDataTestComputeEmiWattsExport[]         = "RedXeSystemDataTestComputeEmiWatts";
 inline constexpr char kSystemDataTestClassifyCpuPowerChannelExport[] = "RedXeSystemDataTestClassifyCpuPowerChannel";
+inline constexpr char kSystemDataTestReadEmiV2Export[]               = "RedXeSystemDataTestReadEmiV2";
 using SystemDataTestArenaOwnershipFn                                 = HRESULT(WINAPI*)(SystemDataTestArenaOwnership*) noexcept;
 using SystemDataTestAllocationFaultFn                                = HRESULT(WINAPI*)(uint32_t) noexcept;
 using SystemDataTestDecodeWalkFn                                     = BOOL(WINAPI*)(const void*, uint32_t, RedXeNativeWalkSample*) noexcept;
 using SystemDataTestComputeEmiWattsFn                                = BOOL(WINAPI*)(uint64_t, uint64_t, uint64_t, uint64_t, double*) noexcept;
 using SystemDataTestClassifyCpuPowerChannelFn                        = uint32_t(WINAPI*)(const wchar_t*) noexcept;
+using SystemDataTestReadEmiV2Fn                                      = BOOL(WINAPI*)(const void*, uint32_t, uint32_t*, uint32_t*, wchar_t*, uint32_t) noexcept;
 
 interface __declspec(uuid("1D56CC3A-AB5C-4ED5-8877-AD2D0FD01858")) __declspec(novtable) IRedXeSystemDataTestSource : IUnknown
 {

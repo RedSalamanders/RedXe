@@ -1067,6 +1067,15 @@ enumerate endpoints. Disk activity uses overlapped `IOCTL_DISK_PERFORMANCE` wher
 issues `IOCTL_DISK_PERFORMANCE_OFF`; PDH `PhysicalDisk` instance names are not mapped because the mapping is unstable.
 Volume rows publish GUID, mount, filesystem, capacity, and extents and never copy whole-disk activity.
 
+Power and storage driver requests use one stable slot per acquisition owner from a pool of eight. Each slot owns its
+event, overlapped record and bounded I/O buffers. A timed-out or failed wait cancels the request. An incomplete
+cancellation retains the device handle and slot until terminal completion, including after the source shuts down.
+Later calls refuse when a slot is still pending or the pool is full. An abandoned batch restores the disk and EMI
+baselines for unchanged device identities. An advanced PDH query primes a fresh pair before publishing power again.
+EMI rejects incomplete metadata or more than 64 channels and backs off after a failed measurement. PDH drops
+nonfinite values and stops polling a counter array that exceeds its fixed buffer. Test-enabled builds expose the
+SystemData test controls for these contracts.
+
 Adapter rows are enumerated from the D3DKMT adapter list, not from DXGI, because DXGI enumerates only adapters with a
 Direct3D user-mode driver and therefore never returns a compute-only MCDM device. DXGI supplies description, vendor and
 device ID, and capacity for rows whose LUID it also reports; no DXGI match is a normal outcome, not an error, and no

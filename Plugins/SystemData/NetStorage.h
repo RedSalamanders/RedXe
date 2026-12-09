@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DeviceIo.h"
+
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -147,6 +149,20 @@ struct RedXeNetworkProtocolPrevious final
     bool valid        = false;
 };
 
+struct RedXeDiskRateHistory final
+{
+    uint64_t bytesRead          = 0;
+    uint64_t bytesWritten       = 0;
+    uint64_t readCount          = 0;
+    uint64_t writeCount         = 0;
+    uint64_t readTime100ns      = 0;
+    uint64_t writeTime100ns     = 0;
+    uint64_t idleTime100ns      = 0;
+    uint64_t splitCount         = 0;
+    std::int64_t previousQpc    = 0;
+    bool hasPreviousPerformance = false;
+};
+
 // Existing identity/RAII/reference traits intentionally delete these implicit operations.
 // Preserve aggregate and overload behavior. Owner: repository maintainers; review: 2027-01-31.
 #pragma warning(push)
@@ -155,24 +171,16 @@ struct RedXeStorageDiskCache final
 {
     wil::unique_hfile handle;
     wchar_t displayName[kRedXeDiskNameCharacters]{};
-    uint64_t busType                     = 0;
-    uint64_t mediaKind                   = 0;
-    uint64_t capacityBytes               = 0;
-    uint64_t bytesRead                   = 0;
-    uint64_t bytesWritten                = 0;
-    uint64_t readCount                   = 0;
-    uint64_t writeCount                  = 0;
-    uint64_t readTime100ns               = 0;
-    uint64_t writeTime100ns              = 0;
-    uint64_t idleTime100ns               = 0;
-    uint64_t splitCount                  = 0;
-    std::int64_t previousQpc             = 0;
+    uint64_t busType       = 0;
+    uint64_t mediaKind     = 0;
+    uint64_t capacityBytes = 0;
+    RedXeDiskRateHistory rateHistory{};
+    uint64_t identityGeneration          = 0;
     std::int64_t skipPerformanceUntilQpc = 0;
     bool open                            = false;
     bool hasIdentity                     = false;
     bool hasCapacity                     = false;
     bool skipPerformance                 = false;
-    bool hasPreviousPerformance          = false;
 };
 #pragma warning(pop)
 
@@ -185,8 +193,9 @@ struct RedXeNetStorageState final
 
     std::atomic<bool> networkTopologyDirty{true};
     HANDLE ipNotify = nullptr;
-    wil::unique_handle ioctlEvent;
-    std::int64_t lastDiskInventoryQpc = 0;
+    RedXeDeviceIo deviceIo;
+    std::int64_t lastDiskInventoryQpc   = 0;
+    uint64_t nextDiskIdentityGeneration = 0;
 
     std::array<RedXeNetworkInterfaceRow, kRedXeMaximumNetworkInterfaces> interfaces{};
     std::array<RedXeNetworkInterfacePrevious, kRedXeMaximumNetworkInterfaces> previousInterfaces{};
