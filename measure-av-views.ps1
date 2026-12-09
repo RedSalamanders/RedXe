@@ -30,11 +30,6 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
-Import-Module (Join-Path $RepoRoot '.ci-engine/Tools/Modules/Ci.EngineBinding.psm1') -Scope Local
-Import-Module (Resolve-CiPinnedEngineModule -ProjectRoot $RepoRoot -Name 'Policy.psm1') -Scope Local
-$OutputPath = [IO.Path]::GetFullPath($OutputPath, $RepoRoot)
-$OutputPath = Assert-CiContainedPath -Root (Join-Path $RepoRoot '.build') -Path $OutputPath
-if (Test-Path -LiteralPath $OutputPath) { throw "Keep prior measurements; output already exists: $OutputPath" }
 function Get-InputHashes([string[]] $Paths) {
     $result = [ordered] @{}
     foreach ($path in $Paths) {
@@ -49,6 +44,11 @@ $toolingPaths=@($PSCommandPath,(Join-Path $RepoRoot 'build.ps1'),
     (Join-Path $RepoRoot 'Build/DxUiProvenance.psm1'),(Join-Path $RepoRoot 'Build/DxUiRestore.psm1'),
     (Join-Path $RepoRoot 'Build/DxUiPaths.psm1'))
 $toolingInputs=Get-InputHashes $toolingPaths
+Import-Module (Join-Path $RepoRoot '.ci-engine/Tools/Modules/Ci.EngineBinding.psm1') -Scope Local
+Import-Module (Resolve-CiPinnedEngineModule -ProjectRoot $RepoRoot -Name 'Policy.psm1') -Scope Local
+$OutputPath = [IO.Path]::GetFullPath($OutputPath, $RepoRoot)
+$OutputPath = Assert-CiContainedPath -Root (Join-Path $RepoRoot '.build') -Path $OutputPath
+if (Test-Path -LiteralPath $OutputPath) { throw "Keep prior measurements; output already exists: $OutputPath" }
 $platform = switch ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()) {
     'X64' { 'x64' }
     'Arm64' { 'ARM64' }
