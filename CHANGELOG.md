@@ -4,6 +4,7 @@ Entries are generated from [Changes](Changes/README.md). Existing release notes 
 
 ## Unreleased
 
+- Resume the release from its existing version PR after a shared engine pin update. Read the verified merge commit from GitHub's current pull request events.
 - Add the shared release picker and action for RedXe. The version PR precedes qualification, and the operator can publish the qualified ZIPs with or without a WinGet submission.
 - Hardened RedXe dock and isolated XENEON window transitions, repaired frame readiness and renderer resize recovery, and aligned the Zoom and settings guidance.
   Packaging and AV measurement now check their output paths before writing. CI keeps a fresh AV measurement receipt per run, and affected testing selects the ProcessViewer and shared action consumers.
