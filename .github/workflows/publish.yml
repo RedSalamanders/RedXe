@@ -21,9 +21,9 @@ concurrency:
 jobs:
   publish:
     if: github.ref == 'refs/heads/main'
-    uses: RedSalamanders/.github/.github/workflows/publish.yml@9a832a12a0a93c0309b7ce4819b874fe8d43062b
+    uses: RedSalamanders/.github/.github/workflows/publish.yml@a9ad3c57523c1738611cc1408fb24f958928d0e7
     with:
-      engine_ref: 9a832a12a0a93c0309b7ce4819b874fe8d43062b
+      engine_ref: a9ad3c57523c1738611cc1408fb24f958928d0e7
       qualification_run: ${{ inputs.qualification_run }}
       operation: ${{ inputs.operation }}
     secrets:

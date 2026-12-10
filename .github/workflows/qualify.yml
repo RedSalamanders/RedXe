@@ -34,9 +34,9 @@ concurrency:
 jobs:
   qualify:
     if: github.ref == 'refs/heads/main' || (inputs.mode == 'manual' && startsWith(github.ref, 'refs/heads/maintenance/'))
-    uses: RedSalamanders/.github/.github/workflows/native.yml@9a832a12a0a93c0309b7ce4819b874fe8d43062b
+    uses: RedSalamanders/.github/.github/workflows/native.yml@a9ad3c57523c1738611cc1408fb24f958928d0e7
     with:
-      engine_ref: 9a832a12a0a93c0309b7ce4819b874fe8d43062b
+      engine_ref: a9ad3c57523c1738611cc1408fb24f958928d0e7
       commit: ${{ inputs.commit }}
       mode: ${{ inputs.mode }}
       retry: ${{ inputs.retry }}

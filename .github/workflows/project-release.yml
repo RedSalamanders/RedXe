@@ -27,14 +27,14 @@ concurrency:
 jobs:
   release:
     if: github.ref == 'refs/heads/main'
-    uses: RedSalamanders/.github/.github/workflows/project-release.yml@9a832a12a0a93c0309b7ce4819b874fe8d43062b
+    uses: RedSalamanders/.github/.github/workflows/project-release.yml@a9ad3c57523c1738611cc1408fb24f958928d0e7
     permissions:
       actions: write
       checks: read
       contents: write
       pull-requests: read
     with:
-      engine_ref: 9a832a12a0a93c0309b7ce4819b874fe8d43062b
+      engine_ref: a9ad3c57523c1738611cc1408fb24f958928d0e7
       source_branch: ${{ inputs.source_branch }}
       version: ${{ inputs.version }}
       version_pr: ${{ inputs.version_pr }}
