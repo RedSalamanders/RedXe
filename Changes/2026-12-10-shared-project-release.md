@@ -1,1 +1,0 @@
-- Add the shared release picker and action for RedXe. The version PR precedes qualification, and the operator can publish the qualified ZIPs with or without a WinGet submission.
