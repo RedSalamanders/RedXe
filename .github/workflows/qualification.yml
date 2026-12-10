@@ -25,9 +25,9 @@ concurrency:
 jobs:
   qualification:
     if: github.ref == 'refs/heads/main'
-    uses: RedSalamanders/.github/.github/workflows/qualification.yml@7d93e47e3e151dc6bdcdd2dd287f4bb9aa5c2745
+    uses: RedSalamanders/.github/.github/workflows/qualification.yml@9a832a12a0a93c0309b7ce4819b874fe8d43062b
     with:
-      engine_ref: 7d93e47e3e151dc6bdcdd2dd287f4bb9aa5c2745
+      engine_ref: 9a832a12a0a93c0309b7ce4819b874fe8d43062b
       configuration: ${{ inputs.configuration }}
       scope: ${{ inputs.scope }}
       platform: ${{ inputs.platform }}
