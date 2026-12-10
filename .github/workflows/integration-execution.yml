@@ -24,9 +24,9 @@ concurrency:
   cancel-in-progress: false
 jobs:
   shadow:
-    uses: RedSalamanders/.github/.github/workflows/integration-execution.yml@9a832a12a0a93c0309b7ce4819b874fe8d43062b
+    uses: RedSalamanders/.github/.github/workflows/integration-execution.yml@a9ad3c57523c1738611cc1408fb24f958928d0e7
     with:
-      engine_ref: 9a832a12a0a93c0309b7ce4819b874fe8d43062b
+      engine_ref: a9ad3c57523c1738611cc1408fb24f958928d0e7
       pull_request: ${{ inputs.pull_request }}
       identity: ${{ inputs.identity }}
       nonce: ${{ inputs.nonce }}

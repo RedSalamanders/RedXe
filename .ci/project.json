@@ -5,7 +5,7 @@
   "repository": "RedSalamanders/RedXe",
   "engine": {
     "repository": "RedSalamanders/.github",
-    "ref": "9a832a12a0a93c0309b7ce4819b874fe8d43062b"
+    "ref": "a9ad3c57523c1738611cc1408fb24f958928d0e7"
   },
   "kind": "application",
   "adapter": "Tools/Invoke-ProjectCi.ps1",
