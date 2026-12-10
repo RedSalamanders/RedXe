@@ -1,0 +1,1 @@
+- Open the active RedXe settings from the titled window menu or use **Edit settings** under **Tasks** on the Windows taskbar.

@@ -7,8 +7,8 @@ Owner: `Application` process, display-selection, HWND, and DPI behavior
 ## Scope
 
 This specification owns RedXe startup display selection, Debug and Release window modes, the screen-edge dock window
-kind, the XENEON EDGE design canvas, per-monitor DPI behavior, fallback prompts, the notification-area icon, and the
-hidden smoke-test window. Direct3D device and swap-chain
+kind, the XENEON EDGE design canvas, per-monitor DPI behavior, fallback prompts, settings commands in the window
+menu and taskbar, the notification-area icon, and the hidden smoke-test window. Direct3D device and swap-chain
 ownership remains in `Renderer` (`AGENTS.md` and `Specs/Core/Core_PerformanceAndResources.md`).
 
 Dashboard pages, adaptive placement, runtime orientation reflow, and horizontal touch navigation are owned by
@@ -22,7 +22,7 @@ The terms **MUST**, **MUST NOT**, **SHOULD**, and **MAY** are normative.
 ## Native chrome resources
 
 The main and dock captions, settings and action notices, command-line errors, shell tooltip, static tray menu,
-and startup and previous-crash prompts use embedded UTF-8 resources. `RedXe/RedXe.rc` compiles the menu and
+settings menu and taskbar labels, and startup and previous-crash prompts use embedded UTF-8 resources. `RedXe/RedXe.rc` compiles the menu and
 includes `RedXe/ChromeStrings.rc2`. The English base strings have stable IDs in `RedXe/resource.h`. The tray menu keeps its two command IDs and the default Edit settings action. Standard
 Win32 controls receive their accessible names from their resource-backed labels.
 
@@ -67,6 +67,7 @@ signatures in any added satellite.
 | Debug without active XENEON | Create the same titled window using normal shell-selected placement. Do not prompt and do not force fullscreen. A default settings file installed at this start because it was missing carries the first-run dock ("First start without a XENEON"), so the Dock row applies instead. |
 | Release with active XENEON | Create a `WS_POPUP` borderless window using the detected XENEON monitor's exact `rcMonitor` bounds. |
 | Release without active XENEON | Show the missing-display Yes/No warning. Yes creates the standard titled fallback window; No exits successfully without creating the main window. A default settings file installed at this start because it was missing carries the first-run dock ("First start without a XENEON"), so the Dock row applies instead. |
+| Edit settings (`--edit-settings <path>`) | Use the switch alone. Open the specified file through its Windows association and exit before initializing a dashboard, services, or a settings watcher. The shell reports editor errors. Exit 0 when it accepts the request, 1 when opening fails, or 2 for invalid arguments. |
 | Self-test | Skip the startup display discovery and prompts, create the titled window hidden, validate its DPI-adjusted client dimensions, verify the WARP device and render one frame, switch the window's kind live into a non-reserving bar and back and roll back a failing combined reload while it stays hidden (each switch runs discovery, as a live one does), and exit 0 when every check passed. A failure exits 6 and names the check and any HRESULT on the debugger output and stderr. It opens no log directory, so the host's Warning and Error records go to stderr as JSONL lines (`Plugins_API.md`). A failed Debug runtime check ends the run with its report on stderr and exit code 3. Any other `abort()` exits 4. Both use the unattended failure handling in [`Build_Process.md`](../Build/Build_Process.md). |
 | Capture (`--capture <png> [--page <id>] [--widget <ordinal>] [--after <ms>]`, also `--screenshot`) | Run exactly as the configuration above prescribes (same discovery, placement, services, and frame loop), jump to the named page through the host `PageGoTo` action once the renderer is live and no settle runs, wait the delay (default 3000 ms, 1–120000) with the frame loop idle-waiting as usual, capture the main window through `Common/WindowCapture.cpp` on a capture worker (Windows.Graphics.Capture of an owned, visible window; a widget ordinal crops to that tile's `PixelBoundsAt` in client space, mapped through the DWM extended frame bounds), then close. The UI thread continues handling input and timers while capture waits for its first frame. Exit 0 only with the PNG written; 8 when the capture failed, when its worker could not start, and when the run ended before the PNG was written (the window closed during the delay or the capture, or a startup, graphics, or rendering failure ended the run first), with one `screenshot-failed` Warning record once the log is open (a failure before the settings load reaches only the debugger output). The run is unattended (`RedXeIsUnattendedRun`, as `--self-test` is) and MUST NOT wait on a modal box: the Release missing-display prompt is not shown and the titled fallback window is created as for its Yes; the settings fallback notice is one Warning record (`settings-fallback-notice`) instead of its box; the previous-crash notice is left for the next interactive start; a command-line error goes to the console or redirected output (exit 2); and a failure exit, whatever its code, is one Error record (`failure-exit`, naming the code) and a debugger line instead of the exit-code message box (`RedXeShowsExitCodeBox`). A failed Debug runtime check ends the run with exit code 3, and any other `abort()` with exit code 4 (`Common/FailureReports.h`). A worker still capturing when the window closes is joined and its result decides the exit code. Only this command-line mode closes after the capture; the `redxe.screenshot` action shares the pipeline and keeps RedXe running (`Plugins_Actions.md`). It MUST NOT activate, move, or resize the window, move the cursor, or send input. |
 | Crash probe (`--crash-probe <directory>`, `--crash-test`, `--crash-test-stack-overflow`, `--crash-test-worker`) | Raise a deliberate main-thread, stack-overflow or worker fault before application or plugin initialization in an existing isolated build directory. The `--crash-test` modes use `--crash-test-directory=<dir>`. [Crash contract](../Core/Core_CrashHandling.md#deterministic-crash-harness) |
@@ -469,6 +470,19 @@ layout `NoticeControlsForClient` in `RedXe/NoticeWindow.h`).
   gets a negative position or size; what does not fit is clipped at the right and bottom edges.
 - The settings-error dialog disables the RedXe window, focuses OK, and holds an autohide bar revealed; the action
   notice is a modeless tool window that leaves the dashboard enabled.
+
+## Settings access from the window and taskbar
+
+- The titled window's native system menu MUST offer **Edit settings** from the title-bar icon or **Alt+Space**.
+  It posts the notification icon's edit command, which opens the exact file the window watches, including an
+  explicitly selected portable profile. Returning from the dock to a titled window MUST offer the command once.
+- A visible interactive launch queues publication of one **Edit settings** task in RedXe's Windows taskbar Jump List.
+  It uses the process's existing shell identity and targets the exact settings path selected at startup. The
+  application-wide task runs `--edit-settings <path>` and leaves the running dashboard in place.
+  Shell registration runs off the dashboard thread. Self-test and unattended capture MUST skip publication.
+- The hidden self-test MUST verify the system menu entry, deferred edit command, and in-memory task link. The
+  link check MUST round-trip a Unicode profile path with spaces. These checks MUST leave the live Jump List
+  and editor untouched.
 
 ## Notification-area icon
 

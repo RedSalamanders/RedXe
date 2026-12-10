@@ -17,6 +17,7 @@
 #include "PageNavigation.h"
 #include "PlugInterfaces/Widget.h"
 #include "Settings.h"
+#include "SettingsShell.h"
 #include "TextInputValidation.h"
 #include "WidgetRaise.h"
 #include "WidgetTextClient.h"
@@ -91,6 +92,25 @@ constexpr DWORD kPopupWindowStyle      = WS_POPUP | WS_CLIPCHILDREN;
 // Tool window: no taskbar button and no Alt+Tab entry, like the taskbar itself. Topmost so an autohide strip can
 // always be reached; ABN_FULLSCREENAPP lowers it beneath a full-screen application.
 constexpr DWORD kDockExtendedStyle = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP;
+
+constexpr UINT kEditSettingsMenuCommand = 0x1000;
+static_assert(kEditSettingsMenuCommand < 0xF000 && (kEditSettingsMenuCommand & 0x000F) == 0);
+
+void AddSettingsToSystemMenu(HWND window, HINSTANCE instance) noexcept
+{
+    const HMENU menu = GetSystemMenu(window, FALSE);
+    if (! menu || GetMenuState(menu, kEditSettingsMenuCommand, MF_BYCOMMAND) != static_cast<UINT>(-1))
+    {
+        return;
+    }
+    const auto text = RedXeResources::LoadEmbeddedStringResourceView(instance, IDS_MENU_EDIT_SETTINGS);
+    std::array<wchar_t, 128> label{};
+    if (! text.empty() && text.size() < label.size())
+    {
+        std::copy(text.begin(), text.end(), label.begin());
+        (void)InsertMenuW(menu, SC_CLOSE, MF_BYCOMMAND | MF_STRING, kEditSettingsMenuCommand, label.data());
+    }
+}
 
 // Session end (UI_Windowing.md "Window and rendering lifecycle"): one deadline, taken when WM_ENDSESSION
 // arrives, bounds the whole teardown inside Windows' 5 s hung-application timeout. Each blocking stage waits only for
@@ -1014,6 +1034,10 @@ int Application::Run(int showCommand, std::wstring_view settingsPath) noexcept
     _trayIconAllowed = true;
     ApplyTrayIconSettings();
     ApplyXeneonIsolationSettings();
+    if (! _unattended && _windowVisible)
+    {
+        RedXeSettingsShell::QueueTaskbarSettings(_settingsStore.SettingsPath());
+    }
 
     result = _settingsWatcher.Start(_window.get(), _settingsStore.SettingsDirectory());
     if (FAILED(result))
@@ -1321,6 +1345,22 @@ int Application::RunSelfTest(std::wstring_view settingsPath) noexcept
     {
         return FailSelfTest(L"CreateMainWindow failed.", result);
     }
+    // Check the real system menu and deferred dispatch without showing the menu or launching an editor.
+    const HMENU systemMenu = GetSystemMenu(_window.get(), FALSE);
+    if (! systemMenu || GetMenuState(systemMenu, kEditSettingsMenuCommand, MF_BYCOMMAND) == static_cast<UINT>(-1) ||
+        GetMenuState(systemMenu, SC_CLOSE, MF_BYCOMMAND) == static_cast<UINT>(-1))
+    {
+        return FailSelfTest(L"The titled window system menu does not offer Edit settings and Close.");
+    }
+    const int systemMenuCount = GetMenuItemCount(systemMenu);
+    (void)SendMessageW(_window.get(), WM_SYSCOMMAND, kEditSettingsMenuCommand | 1U, 0);
+    MSG settingsCommand{};
+    if (! PeekMessageW(&settingsCommand, _window.get(), TrayIcon::kCommandMessage, TrayIcon::kCommandMessage, PM_REMOVE) ||
+        settingsCommand.wParam != static_cast<WPARAM>(TrayCommand::EditSettings))
+    {
+        return FailSelfTest(L"The system menu did not post the notification icon's Edit settings command.");
+    }
+
     // TaskbarCreated is registered with the class and admitted in WM_CREATE, so a dock hears it from before its first
     // placement (CreateDockWindow), whose refused ABM_NEW it renews.
     if (_taskbarCreatedMessage == 0 || ! _taskbarCreatedAdmitted)
@@ -1420,6 +1460,11 @@ int Application::RunSelfTest(std::wstring_view settingsPath) noexcept
         return FailSelfTest(L"OleInitialize failed.", result);
     }
     _oleInitialized = true;
+    result          = RedXeSettingsShell::ValidateTaskbarSettingsLink();
+    if (FAILED(result))
+    {
+        return FailSelfTest(L"The taskbar settings task did not preserve the editor command and profile path.", result);
+    }
     _dropTarget.reset(new (std::nothrow) ApplicationDropTarget(this));
     if (! _dropTarget)
     {
@@ -1661,6 +1706,12 @@ int Application::RunSelfTest(std::wstring_view settingsPath) noexcept
         {
             return FailSelfTest(L"A live reload did not switch the hidden bar back to the standard window.", result);
         }
+        const HMENU restoredMenu = GetSystemMenu(_window.get(), FALSE);
+        if (! restoredMenu || GetMenuItemCount(restoredMenu) != systemMenuCount ||
+            GetMenuState(restoredMenu, kEditSettingsMenuCommand, MF_BYCOMMAND) == static_cast<UINT>(-1))
+        {
+            return FailSelfTest(L"Returning to the titled window lost or duplicated its Edit settings command.");
+        }
         const AppSettings* const applied = _settings.get();
         std::unique_ptr<AppSettings> unbuildable{new (std::nothrow) AppSettings{*_settings}};
         if (unbuildable)
@@ -1862,6 +1913,7 @@ HRESULT Application::CreateMainWindow(bool visible, const RECT* targetBounds, bo
         {
             return HRESULT_FROM_WIN32(GetLastError());
         }
+        AddSettingsToSystemMenu(window, _instance);
     }
 
     const HRESULT visibilityResult = RegisterWindowVisibilityNotifications(window);
@@ -2477,6 +2529,10 @@ HRESULT Application::RestyleWindowKind(const DockSettings& next, bool isolateXen
         return HRESULT_FROM_WIN32(GetLastError());
     }
 
+    if (! toDock && ! fullscreen)
+    {
+        AddSettingsToSystemMenu(window, _instance);
+    }
     _dockActive     = toDock;
     _xeneonIsolated = isolated;
     return toDock ? PlaceDock(false) : PlaceStandardWindow(fullscreen, placement.fallbackMonitor);
@@ -6512,6 +6568,13 @@ LRESULT Application::HandleMessage(HWND window, UINT message, WPARAM wParam, LPA
                 // Another bar or the taskbar changed the work area an overlay dock hugs. A reserving bar or autohide strip
                 // hears about it through ABN_POSCHANGED instead; its own reservation changes the work area too.
                 (void)PlaceDock(true);
+            }
+            break;
+        case WM_SYSCOMMAND:
+            if ((wParam & 0xFFF0U) == kEditSettingsMenuCommand && (GetWindowLongPtrW(window, GWL_STYLE) & WS_SYSMENU) != 0)
+            {
+                (void)PostMessageW(window, TrayIcon::kCommandMessage, static_cast<WPARAM>(TrayCommand::EditSettings), 0);
+                return 0;
             }
             break;
         case TrayIcon::kCommandMessage: OnTrayCommand(static_cast<TrayCommand>(wParam)); return 0;

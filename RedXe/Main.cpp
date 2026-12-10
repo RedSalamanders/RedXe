@@ -7,6 +7,7 @@
 #include "DockOptions.h"
 #include "MonitorDiagnostics.h"
 #include "PluginHost.h"
+#include "SettingsShell.h"
 #include "resource.h"
 
 #include <array>
@@ -157,6 +158,16 @@ try
             EmitCommandLineText(
                 RedXeResources::FormatStringResource(nullptr, IDS_COMMAND_UNKNOWN_ARGUMENT, std::wstring_view(unknown)) + L"\n", true, unattended);
             return 2;
+        }
+        if (RedXeHasSwitch(arguments.get(), argumentCount, RedXeSwitch::EditSettings))
+        {
+            std::wstring_view path;
+            if (argumentCount != 3 || ! GetValueArgument(arguments.get(), argumentCount, RedXeSwitchName(RedXeSwitch::EditSettings), path) || path.empty())
+            {
+                ReportCommandLineError(IDS_USAGE_EDIT_SETTINGS, unattended);
+                return 2;
+            }
+            return SUCCEEDED(RedXeSettingsShell::OpenEditor(path.data())) ? 0 : 1;
         }
         // --redmonitor and --redmonitor-probe end the run alone on the line, before settings, plugins or windows exist
         // (Core_RedMonitorIntegration.md). The probe is RedMonitor's unattended cross-application test: never a box.
