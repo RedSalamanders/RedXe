@@ -197,6 +197,10 @@ and the optional symbols ZIP.
 
 winget targets RedXeLauncher.exe.
 
+RedXe uses the shared `project-release.yml` caller for versioned releases from main or a protected maintenance line.
+The pinned engine reads its release version base from `Common/Version.h`. The [packaging contract](Build_Packaging.md#project-release)
+documents the operator choices and RedXe's package and installed-launcher requirements.
+
 The winget adapter declares a bounded installed RedXe alias --self-test --warp smoke in addition to the shared --help
 check for every alias. Native registry identity, exact target/version and actual manifest-based cleanup must pass on
 both architectures before submission. Source-correlated winget list is not the oracle for an unpublished version.
