@@ -1,9 +1,9 @@
 # RedXe packaging, release, and winget contract
 
 Status: current normative repository contract
-Last reviewed: 2026-10-29
+Last reviewed: 2026-12-10
 Owner: `package.ps1`, `winget-manifest.ps1`, `Build/Versioning.psm1`, `Build/Package.psm1`, `Build/Winget.psm1`,
-`Installer/`, `RedXeLauncher/`, `.github/workflows/qualify.yml`, `.github/workflows/publish.yml`
+`Installer/`, `RedXeLauncher/`, `.github/workflows/qualify.yml`, `.github/workflows/project-release.yml`, `.github/workflows/publish.yml`
 
 ## Scope
 
@@ -21,8 +21,8 @@ winget publication. Build output selection and the running-target preflight rema
 
 ## Version
 
-- `Common/Version.h` is the single source of `REDXE_VERSION_MAJOR` and `REDXE_VERSION_MINOR`. Each MUST stay a
-  one-line `#define` with a single integer literal so `Build/Versioning.psm1` can read it.
+- `Common/Version.h` is the single source of `REDXE_VERSION_MAJOR` and `REDXE_VERSION_MINOR` for local builds
+  and CI. Each MUST stay a one-line `#define` with a single integer literal. The release PR updates these values.
 - The third component is the build number. Its default is the commit count of `HEAD` (`git rev-list --count HEAD`,
   `Get-RedXeDefaultBuildNumber`), the same formula locally and in the release workflow, so one commit is one version
   and the number only grows on `main`, which forbids force pushes. `build.ps1`, `test.ps1`, and `package.ps1` resolve
@@ -202,13 +202,27 @@ the sidecar form shared with the portable ZIP. It MUST leave no registry key, sh
   `THIRD-PARTY-NOTICES.md` lists the carve-outs: the CC BY-NC-SA 3.0 Shadertoy ports and the OFL Weather Icons font.
   The package ships both notices. Update the files and `.ci/project.json` together when the license changes.
 
-## Manual qualified-artifact promotion
+## Project release
 
-The current workflow is .github/workflows/publish.yml and the pinned organization engine, governed by [Build_UnifiedCI.md](Build_UnifiedCI.md). The removed release/winget workflow files are historical, not current entrypoints.
+Open the shared [project release picker](https://github.com/RedSalamanders/.github/blob/main/Specs/ProjectRelease.md)
+from the RedXe checkout.
 
-An original successful main qualify.yml batch freezes source and version, executes test-enabled Release regressions on both native architectures, passes the global AND gate, and then builds production-only Release and both portable/symbol ZIPs. Publication never rebuilds, re-stamps or substitutes a failed/partial batch. Full Debug/ASan and other independent acceptance remain manual obligations.
+```powershell
+pwsh -NoProfile -STA -File ./.ci-engine/Tools/Start-ProjectRelease.ps1
+```
 
-The explicit main publication action defaults to Prepare. Release promotes only the retained ZIP bytes for the qualified version/source, verifies their hashes and anonymous URLs, and leaves existing conflicting tags/assets untouched. An identical retry revalidates/reuses its existing exact assets. A newer failed native input cannot borrow an older successful receipt; missing or expired proof requires a fresh explicit native batch.
+Select `main` or a protected maintenance line. The selected branch determines the suggested minor version. Choose
+**Next major** or edit the version to override it, then choose **Release** or **Release + WinGet**. The generated
+`.github/workflows/project-release.yml` requires the version PR to merge before it obtains native qualification.
+
+An original successful `qualify.yml` batch on the selected source branch freezes source and version, executes
+test-enabled Release regressions on both native architectures, passes the global AND gate, and then builds
+production-only Release and both portable/symbol ZIPs. Publication promotes the exact qualified ZIPs.
+Full Debug/ASan and other independent acceptance remain manual obligations.
+
+The [advanced publication action](Build_UnifiedCI.md#publication) remains available for preparing and promoting a
+retained main batch or retrying WinGet. An identical retry revalidates and reuses its exact assets. Conflicting
+tags or assets, superseded or failed inputs, and missing evidence refuse publication.
 
 Winget publication uses the two portable ZIPs, the configured RedXeLauncher.exe alias target, immutable installer URLs/hashes, matching native install/alias/cleanup proof and the dedicated publication credential. Symbols ZIPs never become installer payloads. The product clean-extraction WARP/launcher diagnostics remain required before ZIP qualification; post-install launcher diagnostics retain the existing product-specific requirements. Actual release/submission remains an operator action.
 
@@ -222,7 +236,8 @@ Changes to this contract require:
 .\winget-manifest.ps1 -Version 1.0.1 -Arm64ZipPath <an ARM64 package or a copy for local validation>
 ```
 
-For workflow changes, retain exact two-architecture batch receipts, a successful Prepare and the required refusal controls. Public release and native winget install/submission qualification are separate manual operator actions; no local fixture or Prepare pass establishes those live outcomes.
+For workflow changes, retain exact two-architecture batch receipts, a successful Prepare and the required refusal
+controls. Record any public release and native WinGet install or submission proof against the exact released version.
 
 RedMonitor is installed independently. Application packages include its client MIT notice (`RedMonitor-LICENSE.txt`, the MIT section of the pinned licence file, as described above) and no viewer executable, runtime, satellite or theme payload. Normal builds verify only the pinned local header/license; see [RedMonitor integration](../Core/Core_RedMonitorIntegration.md).
 
