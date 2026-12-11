@@ -2065,9 +2065,9 @@ constexpr std::string_view kRepresentative = R"json(
         for (const RedXeCommandLineSwitch& entry : kRedXeCommandLineSwitches)
         {
             const bool endsOnItsOwn = entry.id == RedXeSwitch::Help || entry.id == RedXeSwitch::RedMonitor || entry.id == RedXeSwitch::RedMonitorProbe ||
-                                      entry.id == RedXeSwitch::Screenshot || entry.id == RedXeSwitch::SelfTest || entry.id == RedXeSwitch::CrashProbe ||
-                                      entry.id == RedXeSwitch::CrashTest || entry.id == RedXeSwitch::CrashTestStackOverflow ||
-                                      entry.id == RedXeSwitch::CrashTestWorker;
+                                      entry.id == RedXeSwitch::EditSettings || entry.id == RedXeSwitch::Screenshot || entry.id == RedXeSwitch::SelfTest ||
+                                      entry.id == RedXeSwitch::CrashProbe || entry.id == RedXeSwitch::CrashTest ||
+                                      entry.id == RedXeSwitch::CrashTestStackOverflow || entry.id == RedXeSwitch::CrashTestWorker;
             if (entry.launcherWaitForExit != endsOnItsOwn)
             {
                 std::wprintf(L"The launcher wait policy of %s does not match whether it ends on its own.\n", entry.name);

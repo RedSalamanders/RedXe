@@ -747,7 +747,7 @@ $helpTitle = ($helpText -split '\r?\n', 2)[0]
 if (-not $helpTitle.Contains([string] [char] 0x2014)) {
     throw "RedXe.exe --help did not reach its log as the UTF-8 it writes: its title line lost U+2014: $helpLog"
 }
-foreach ($switch in @('--help', '--redmonitor', '--settings', '--warp', '--dock', '--dock-mode', '--dock-thickness',
+foreach ($switch in @('--help', '--redmonitor', '--settings', '--edit-settings', '--warp', '--dock', '--dock-mode', '--dock-thickness',
         '--dock-reserve', '--dock-peek', '--capture', '--screenshot', '--page', '--widget', '--after', '--probe', '--self-test',
         '--crash-probe', '--crash-test', '--crash-test-stack-overflow', '--crash-test-worker', '--crash-test-directory', '--redmonitor-probe', 'Exit codes:')) {
     if ($helpText -notmatch [regex]::Escape($switch)) {
@@ -762,6 +762,7 @@ if ($unknownExit -ne 2 -or -not ([IO.File]::ReadAllText($unknownLog)).Contains('
 }
 # An unattended run (--self-test, --screenshot) never waits on a message box: a switch with a missing or invalid value
 # exits 2 with its usage on the redirected output before any window exists. Bounded, so a box fails here, never hangs.
+# The one-shot editor command rejects a missing path and other switches before the shell sees a request.
 # The --dock usage names every monitor selector the dock accepts.
 Write-Host 'Running unattended command-line error check...' -ForegroundColor Cyan
 $unattendedCase = 0
@@ -772,6 +773,9 @@ foreach ($case in @(
         @{ Arguments = @('--self-test', '--probe=3601'); Usage = 'Use --probe or --probe=<seconds>, once, with 1 through 3600 whole seconds.' },
         @{ Arguments = @('--self-test', '--probe', '--probe=5'); Usage = 'Use --probe or --probe=<seconds>, once, with 1 through 3600 whole seconds.' },
         @{ Arguments = @('--self-test', '--warp', '--settings'); Usage = 'Use --settings followed by exactly one settings file path.' },
+        @{ Arguments = @('--edit-settings'); Usage = '--edit-settings' },
+        @{ Arguments = @('--edit-settings', ''); Usage = '--edit-settings' },
+        @{ Arguments = @('--edit-settings', $unattendedPng, '--self-test'); Usage = '--edit-settings' },
         @{ Arguments = @('--screenshot', $unattendedPng, '--after', '0'); Usage = '--after takes a delay of 1 through 120000 milliseconds.' },
         @{ Arguments = @('--screenshot', $unattendedPng, '--after', '+1'); Usage = '--after' },
         @{ Arguments = @('--screenshot', $unattendedPng, '--widget', ' 0'); Usage = '--widget' },

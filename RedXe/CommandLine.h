@@ -6,6 +6,43 @@
 #include <string>
 #include <string_view>
 
+// CommandLineToArgvW-compatible quoting for arguments sent to RedXe.exe.
+[[nodiscard]] inline std::wstring RedXeQuoteArgument(std::wstring_view argument)
+{
+    if (argument.empty())
+    {
+        return L"\"\"";
+    }
+    if (argument.find_first_of(L" \t\n\v\"") == std::wstring_view::npos)
+    {
+        return std::wstring(argument);
+    }
+
+    std::wstring quoted(1, L'"');
+    size_t backslashes = 0;
+    for (const wchar_t character : argument)
+    {
+        if (character == L'\\')
+        {
+            ++backslashes;
+            continue;
+        }
+        if (character == L'"')
+        {
+            quoted.append(backslashes * 2 + 1, L'\\');
+            quoted.push_back(character);
+            backslashes = 0;
+            continue;
+        }
+        quoted.append(backslashes, L'\\');
+        backslashes = 0;
+        quoted.push_back(character);
+    }
+    quoted.append(backslashes * 2, L'\\');
+    quoted.push_back(L'"');
+    return quoted;
+}
+
 // The RedXe command line, declared once. `--help` prints this catalog and Main.cpp parses every switch through its
 // names, so a switch cannot exist without an entry here. Changing a switch changes this table, the "Command line"
 // section of docs/usage.md, and the owning mode row of Specs/UI/UI_Windowing.md in the same change
@@ -16,6 +53,7 @@ enum class RedXeSwitch : uint8_t
     Help = 0,
     RedMonitor,
     Settings,
+    EditSettings,
     Warp,
     Dock,
     DockMode,
@@ -87,6 +125,14 @@ inline constexpr std::array<RedXeCommandLineSwitch, static_cast<size_t>(RedXeSwi
                            L"Use one portable settings file instead of the one under %LocalAppData%\\RedXe\\Settings; "
                            L"its Logs folder sits beside it.",
                            L"General"},
+    RedXeCommandLineSwitch{RedXeSwitch::EditSettings,
+                           L"--edit-settings",
+                           nullptr,
+                           RedXeSwitchValue::Separate,
+                           L"<path>",
+                           L"Open that settings file in its associated editor and exit. Use it alone.",
+                           L"General",
+                           true},
     RedXeCommandLineSwitch{RedXeSwitch::Warp,
                            L"--warp",
                            nullptr,

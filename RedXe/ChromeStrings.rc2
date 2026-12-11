@@ -37,6 +37,8 @@ BEGIN
     IDS_SETTINGS_MANAGED_FALLBACK "RedXe is running with its default configuration. Your settings file is still at {0}."
     IDS_USAGE_PROBE "Use --probe or --probe=<seconds>, once, with 1 through 3600 whole seconds."
     IDS_USAGE_SETTINGS "Use --settings followed by exactly one settings file path."
+    IDS_MENU_EDIT_SETTINGS "Edit settings"
+    IDS_USAGE_EDIT_SETTINGS "Use --edit-settings with one settings file path and no other options."
     IDS_USAGE_CAPTURE "Use --capture <file.png> [--page <id>] [--widget <ordinal>] [--after <milliseconds>]."
     IDS_USAGE_CAPTURE_DELAY "--after takes a delay of 1 through 120000 milliseconds."
     IDS_USAGE_CAPTURE_WIDGET "--widget takes the 0-based ordinal of a widget on the captured page."

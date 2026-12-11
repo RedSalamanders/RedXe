@@ -95,7 +95,7 @@ or state change is pending. Normal operating-system scheduling noise is outside 
   through bounded slots. Input injection batches at most 32 `INPUT`s per call and never sleeps; validation maps only
   the publisher modules a document binds, at the same moment as their settings contracts; between executions a
   dedicated action DLL owns no thread, timer, window, or hook.
-- Launches (`system.launch`, `system.open`, `system.run`, `system.taskManager`, and the tray's Edit settings) MUST
+- Launches (`system.launch`, `system.open`, `system.run`, `system.taskManager`, and **Edit settings** from the tray or window menu) MUST
   NOT call `ShellExecuteExW`, `CreateProcessW`, or a file probe on the UI thread, where a target on an offline share
   froze every frame for about 42 s. They run on one host-owned launch worker (`RedXe/LaunchWorker.*`): a thread
   created only by the first launch, in a single-threaded COM apartment, with 8 fixed slots of about 3 KiB and two

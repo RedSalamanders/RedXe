@@ -71,6 +71,11 @@ On the very first start without a XENEON (no settings file yet), RedXe skips the
 
 If RedXe stopped after a crash, the next normal launch may offer to open the local crash folder. Dumps stay on this PC; nothing is uploaded. When RedXe runs as a [bar](#dock), that question comes before the bar appears.
 
+## Editing settings from the window and taskbar
+
+- In window mode, click the RedXe icon in the title bar or press **Alt+Space**, then choose **Edit settings**. This opens the file the window is watching in its associated editor.
+- Right-click RedXe on the taskbar and choose **Edit settings** under **Tasks**. The task opens the settings file registered for that taskbar icon and leaves the dashboard running.
+
 ## Notification-area icon
 
 The Release build puts the RedXe icon in the notification area of the taskbar (the system tray). Windows may first put it among the hidden icons behind the **^** arrow; drag it onto the taskbar, or turn it on under **Settings > Personalization > Taskbar**, to keep it in view. The Debug build shows it only when you ask for it.
@@ -177,6 +182,7 @@ The bar collapses to a thin line until you rest the pointer on it. Its `thicknes
 | --- | --- |
 | `--redmonitor` | Start the separately installed Release RedMonitor viewer and exit: 0 when it runs (or already ran), 1 with a message naming the folders searched or the reason the launch failed. Use this switch alone. See [Diagnostics](Diagnostics.md). |
 | `--settings <path>` | Use one portable settings file instead of the one under `%LocalAppData%\RedXe\Settings`; its `Logs` folder sits beside it. |
+| `--edit-settings <path>` | Open the specified settings file in its associated editor and exit. Use this switch by itself. |
 | `--warp` | Render on the Microsoft Basic Render Driver (WARP) instead of the GPU. |
 | `--dock <edge>[@<monitor>]` | Run as a bar on that screen edge; see [Dock](#dock) for `--dock-mode`, `--dock-thickness`, `--dock-reserve`, and `--dock-peek`. |
 | `--capture <png>` (also `--screenshot <png>`) | Start normally, wait, save the window as PNG, and exit. See [Screenshots](#screenshots) for `--page`, `--widget`, and `--after`. |

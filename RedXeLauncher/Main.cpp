@@ -106,43 +106,6 @@ template <class... Args> int ReportError(bool unattended, UINT id, Args&&... arg
     return separator == std::wstring_view::npos ? std::wstring{} : std::wstring(path.substr(0, separator));
 }
 
-// CommandLineToArgvW-compatible quoting so RedXe.exe parses exactly the arguments this process received.
-[[nodiscard]] std::wstring QuoteArgument(std::wstring_view argument)
-{
-    if (argument.empty())
-    {
-        return L"\"\"";
-    }
-    if (argument.find_first_of(L" \t\n\v\"") == std::wstring_view::npos)
-    {
-        return std::wstring(argument);
-    }
-
-    std::wstring quoted(1, L'"');
-    size_t backslashes = 0;
-    for (const wchar_t character : argument)
-    {
-        if (character == L'\\')
-        {
-            ++backslashes;
-            continue;
-        }
-        if (character == L'"')
-        {
-            quoted.append(backslashes * 2 + 1, L'\\');
-            quoted.push_back(character);
-            backslashes = 0;
-            continue;
-        }
-        quoted.append(backslashes, L'\\');
-        backslashes = 0;
-        quoted.push_back(character);
-    }
-    quoted.append(backslashes * 2, L'\\');
-    quoted.push_back(L'"');
-    return quoted;
-}
-
 [[nodiscard]] HANDLE StandardHandle(DWORD standardHandle) noexcept
 {
     const HANDLE handle = GetStdHandle(standardHandle);
@@ -181,11 +144,11 @@ int Launch()
         return ReportError(wait, IDS_LAUNCHER_TARGET_MISSING, targetPath);
     }
 
-    std::wstring commandLine = QuoteArgument(targetPath);
+    std::wstring commandLine = RedXeQuoteArgument(targetPath);
     for (int index = 1; index < argumentCount; ++index)
     {
         commandLine.push_back(L' ');
-        commandLine.append(QuoteArgument(arguments.get()[index] ? std::wstring_view(arguments.get()[index]) : std::wstring_view{}));
+        commandLine.append(RedXeQuoteArgument(arguments.get()[index] ? std::wstring_view(arguments.get()[index]) : std::wstring_view{}));
     }
     std::vector<wchar_t> mutableCommandLine(commandLine.begin(), commandLine.end());
     mutableCommandLine.push_back(L'\0');

@@ -7,6 +7,8 @@ LANGUAGE LANG_FRENCH, SUBLANG_FRENCH
 STRINGTABLE
 BEGIN
     IDS_ACCESSIBILITY_DASHBOARD "Tableau de bord RedXe"
+    IDS_MENU_EDIT_SETTINGS "Modifier les paramètres"
+    IDS_USAGE_EDIT_SETTINGS "Utilisez --edit-settings avec un seul chemin de fichier de paramètres et sans autre option."
     IDS_COMMAND_UNKNOWN_ARGUMENT "Argument inconnu « {0} ». Exécutez RedXe.exe --help pour afficher les options."
     IDS_LAUNCHER_TARGET_MISSING "{0} est introuvable à côté du lanceur. Réinstallez le paquet RedXe."
 END
