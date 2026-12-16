@@ -36,11 +36,12 @@ RedXe uses the following third-party libraries. Their license terms are reproduc
 
 The MIT License in [LICENSE.txt](LICENSE.txt) applies with that copyright notice. The DxUi revision RedXe pins compiles
 in WIL (below); toml++ 3.4.0, Mark Gillard, MIT; a math symbol table derived from KaTeX 0.16.11, Khan Academy and
-contributors, MIT; rapidyaml 0.16.0, Joao Paulo Magalhaes, MIT, with its bundled debugbreak (Scott Tsai, BSD 2-Clause)
-and fast_float (MIT) notices; tables generated from Unicode 17.0.0, copyright Unicode, Inc., Unicode License V3; and an
+contributors, MIT; libfyaml 0.9.4, MIT, with its bundled xxHash, BSD 2-Clause; tables generated from Unicode 17.0.0,
+copyright Unicode, Inc., Unicode License V3; and an
 HTML named-character table from the WHATWG snapshot of 18 October 2026, copyright WHATWG (Apple, Google, Mozilla,
 Microsoft), BSD 3-Clause for code and CC BY 4.0. Source packages carry the complete texts from that revision in
-`DxUi-licenses/`, including `unicode.txt` and `whatwg.txt`. SDK packages carry the verified bundle as `DxUi-licenses\`.
+`DxUi-licenses/`, including `libfyaml-LICENSE.txt`, `libfyaml-xxHash-LICENSE.txt`, `Unicode-LICENSE.txt` and
+`WHATWG-LICENSE.txt`. SDK packages carry the verified bundle in the same directory.
 
 -------------------------------------------------------------------------------
 

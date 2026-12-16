@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <exception>
 #include <memory>
 #include <new>
 #include <objbase.h>
@@ -502,6 +503,9 @@ PluginHost::~PluginHost()
     }
     _constructionWork.Join();
     Shutdown();
+    // Destroying the owner while a checked detach is BUSY would release the image under outstanding DLL callbacks.
+    if (FAILED(RetireDxUiModules()))
+        std::terminate();
 }
 
 PluginHost& PluginHost::Instance() noexcept
@@ -530,6 +534,51 @@ PluginHost& PluginHost::Instance() noexcept
 void PluginHost::ShutdownProcessRuntime() noexcept
 {
     Instance().Shutdown();
+}
+
+void PluginHost::SetDxUiHostServices(RedXeDxUiHostServices services) noexcept
+{
+    _dxUiHostServices = services;
+}
+
+void PluginHost::ResumeRetainedShutdown() noexcept
+{
+    if (! _shutdown || (RunningDeviceWorkerCount() == 0 && ! ConstructionWorkerRunning()))
+        return;
+
+    // A worker stays joinable after returning. Reap only ready workers here so provider-only retries and
+    // workers still blocked in native calls do not restart the ordinary shutdown waits.
+    StopServices(0);
+    StopConstruction(0);
+    if (RunningDeviceWorkerCount() == 0 && ! ConstructionWorkerRunning())
+        Shutdown();
+}
+
+HRESULT PluginHost::RetireDxUiModules() noexcept
+{
+    HRESULT result = S_OK;
+    // A worker still borrowing a module cannot be raced by retirement. The process owner retains its reporter
+    // along with the runtime if ordinary shutdown exhausted its wait budget.
+    const bool running = RunningDeviceWorkerCount() || ConstructionWorkerRunning();
+    for (auto& slot : _modules)
+    {
+        if (! slot.detachDxUi)
+            continue;
+        if (running)
+            return HRESULT_FROM_WIN32(ERROR_BUSY);
+        if (slot.create)
+            return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+        const HRESULT detached = slot.detachDxUi();
+        if (FAILED(detached))
+        {
+            if (SUCCEEDED(result) || result == HRESULT_FROM_WIN32(ERROR_BUSY))
+                result = detached;
+            continue;
+        }
+        slot.detachDxUi = nullptr;
+        slot.module.reset();
+    }
+    return result;
 }
 
 void PluginHost::Shutdown() noexcept
@@ -594,6 +643,7 @@ void PluginHost::Shutdown() noexcept
         _hasPendingSettings.store(false, std::memory_order_release);
     }
     ShutdownModules();
+    (void)RetireDxUiModules();
     StopLogService();
     _shutdown = true;
 }
@@ -1269,8 +1319,20 @@ HRESULT PluginHost::LoadModule(const RedXeBundledPluginSpec& spec, ModuleSlot& s
         return result;
     }
 
+    const auto attachDxUi = ResolveFunction<RedXeAttachDxUiFn>(module.get(), kRedXeAttachDxUiExport);
+    const auto detachDxUi = ResolveFunction<RedXeDetachDxUiFn>(module.get(), kRedXeDetachDxUiExport);
+    if ((attachDxUi == nullptr) != (detachDxUi == nullptr) || (! attachDxUi && RedXeAsciiEqualsIgnoreCase(spec.pluginId, "builtin.av-control")))
+        return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    if (attachDxUi)
+    {
+        if (! _dxUiHostServices.services)
+            return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+        RETURN_IF_FAILED(attachDxUi(&_dxUiHostServices));
+    }
+
     slot.create              = create;
     slot.enumerate           = enumerate;
+    slot.detachDxUi          = detachDxUi;
     slot.getSettingsContract = ResolveFunction<RedXeGetPluginSettingsContractFn>(module.get(), kRedXeGetPluginSettingsContractExport);
     slot.getActionContract   = ResolveFunction<RedXeGetActionContractFn>(module.get(), kRedXeGetActionContractExport);
     slot.shutdown            = ResolveFunction<RedXePluginShutdownFn>(module.get(), kRedXePluginShutdownExport);
@@ -3941,7 +4003,7 @@ void PluginHost::ShutdownModules() noexcept
         slot.enumerate           = nullptr;
         slot.create              = nullptr;
         slot.capabilities        = RedXePluginCapabilityNone;
-        if (slot.module)
+        if (slot.module && ! slot.detachDxUi)
         {
             (void)slot.module.release();
         }

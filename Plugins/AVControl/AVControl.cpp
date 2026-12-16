@@ -4,6 +4,7 @@
 #include "AVControlSettings.h"
 #include "AccessibilityValidation.h"
 #include "Coordinator.h"
+#include <DxUi/Failure.h>
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -26,6 +27,7 @@ constexpr RedXeWidgetTypeDescriptor WidgetType{
     sizeof(RedXeWidgetTypeDescriptor), TypeId, L"AV Control", L"Live output, microphone and camera controls", 640, 360, 160, 180, RedXeWidgetFlagNone};
 wil::com_ptr_nothrow<Coordinator> coordinator;
 std::weak_ptr<DxUi::GraphicsDevice> graphics;
+DxUi::Failure::ModuleRegistration dxUiModule;
 #if defined(ENABLE_TESTS)
 bool syntheticBackend           = false;
 bool failNextProviderAllocation = false;
@@ -45,20 +47,6 @@ void ReleaseUnusedCoordinator() noexcept
         coordinator.reset();
         graphics.reset();
     }
-}
-
-HRESULT KeepAccessibilityCodeMapped() noexcept
-{
-    // A UIA client can retain provider code after widget/runtime teardown. One process-lifetime image pin keeps
-    // disconnected COM objects callable; control trees, device resources and the coordinator still tear down.
-    static bool pinned = false;
-    if (pinned)
-        return S_OK;
-    HMODULE image = nullptr;
-    RETURN_IF_WIN32_BOOL_FALSE(GetModuleHandleExW(
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&KeepAccessibilityCodeMapped), &image));
-    pinned = true;
-    return S_OK;
 }
 
 HRESULT GetCoordinator(IRedXeHost* host, wil::com_ptr_nothrow<Coordinator>& result) noexcept
@@ -130,6 +118,8 @@ class Widget final : public RedXeComObject<Widget,
                                            IRedXeWidget,
                                            IRedXeGpuWidget,
                                            IRedXePreparedGpuWidget,
+                                           IRedXeScheduledWidget,
+                                           IRedXeUserSettingsWidget,
                                            IRedXeInteractiveWidget,
                                            IRedXeRaisedWidget,
                                            IRedXeKeyboardWidget,
@@ -321,6 +311,27 @@ public:
         RETURN_IF_FAILED(overlay);
         return tile == S_OK || overlay == S_OK ? S_OK : S_FALSE;
     }
+    HRESULT STDMETHODCALLTYPE GetNextFrameDelayMilliseconds(uint32_t* delay) noexcept override
+    {
+        if (! delay)
+            return E_POINTER;
+        *delay = 0;
+        if (! _visible || ! _pool)
+            return S_FALSE;
+        const uint64_t now    = GetTickCount64();
+        const uint32_t tile   = _tile.NextFrameDelayMilliseconds(now);
+        const uint32_t raised = _overlay.NextFrameDelayMilliseconds(now);
+        *delay                = tile && raised ? std::min(tile, raised) : std::max(tile, raised);
+        return *delay ? S_OK : S_FALSE;
+    }
+    void STDMETHODCALLTYPE RefreshUserSettings() noexcept override
+    {
+        if (_pool)
+        {
+            _tile.RefreshUserSettings();
+            _overlay.RefreshUserSettings();
+        }
+    }
     HRESULT STDMETHODCALLTYPE Render(const RedXeGpuFrameContext* context) noexcept override
     {
         if (! context || ! context->widget)
@@ -335,8 +346,9 @@ public:
     {
         if (! event)
             return E_POINTER;
-        if (event->sizeBytes != sizeof(*event) || event->viewId > 1 || event->phase > RedXePointerPhaseHorizontalWheel || ! std::isfinite(event->x) ||
-            ! std::isfinite(event->y) || ! std::isfinite(event->wheelDelta))
+        if (event->sizeBytes != sizeof(*event) || event->viewId > 1 || event->phase > RedXePointerPhaseHorizontalWheel || event->kind > RedXePointerKindPen ||
+            (event->kind != RedXePointerKindMouse && event->pointerId == 0) || ! std::isfinite(event->x) || ! std::isfinite(event->y) ||
+            ! std::isfinite(event->wheelDelta))
             return E_INVALIDARG;
         if (! _visible || ! _pool)
             return S_FALSE;
@@ -346,8 +358,16 @@ public:
         _action = S_OK;
         constexpr std::array actions{
             DxUi::PointerAction::Down, DxUi::PointerAction::Move, DxUi::PointerAction::Up, DxUi::PointerAction::Cancel, DxUi::PointerAction::Wheel};
+        constexpr std::array devices{DxUi::PointerDevice::Mouse, DxUi::PointerDevice::Touch, DxUi::PointerDevice::Pen};
+        DxUi::PointerEvent pointer{actions[event->phase], event->x, event->y, event->modifiers, event->wheelDelta};
+#if defined(DXUI_HAS_POINTER_DETAILS)
+        pointer.pointer.device = devices[event->kind];
+        pointer.pointer.id     = event->kind == RedXePointerKindMouse ? 0 : event->pointerId;
+#else
+        pointer.device = devices[event->kind];
+#endif
         auto& view         = event->viewId ? _overlay : _tile;
-        const bool handled = view.Pointer({actions[event->phase], event->x, event->y, event->modifiers, event->wheelDelta});
+        const bool handled = view.Pointer(pointer);
         if (_action != S_OK && event->phase == RedXePointerPhaseUp)
             return std::exchange(_action, S_OK);
         return handled ? event->phase == RedXePointerPhaseDown ? RedXePointerCapture : S_OK : S_FALSE;
@@ -478,12 +498,6 @@ public:
         const HRESULT connected = view.ConnectAccessibility(*placement, site, provider.put());
         if (connected != S_OK)
             return connected;
-        const HRESULT pinned = KeepAccessibilityCodeMapped();
-        if (FAILED(pinned))
-        {
-            view.DisconnectAccessibility();
-            return pinned;
-        }
         *result = provider.detach();
         return S_OK;
     }
@@ -677,6 +691,8 @@ HRESULT CreateProvider(REFIID iid, const RedXeFactoryOptions* options, IRedXeHos
 {
     if (iid != __uuidof(IRedXeWidgetProvider))
         return E_NOINTERFACE;
+    if (! DxUi::Failure::IsConfigured())
+        return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
     Configuration configuration;
     RETURN_IF_FAILED(ReadConfiguration(options, configuration));
     wil::com_ptr_nothrow<Coordinator> runtime;
@@ -708,6 +724,26 @@ extern "C" HRESULT __stdcall RedXeEnumeratePlugins(const RedXePluginMetadata** m
 extern "C" HRESULT __stdcall RedXeGetPluginSettingsContract(const char* plugin, const RedXePluginSettingsContract** contract) noexcept
 {
     return RedXeGetStaticPluginSettingsContract(AVControl::PluginId, plugin, &AVControl::SettingsContract, contract);
+}
+extern "C" __declspec(dllexport) HRESULT __stdcall RedXeAttachDxUi(const RedXeDxUiHostServices* services) noexcept
+{
+    static_assert(DxUi::Failure::ProtocolVersion == 2);
+    if (! services)
+        return E_POINTER;
+    if (services->sizeBytes != sizeof(*services) || services->protocolVersion != DxUi::Failure::ProtocolVersion || ! services->services)
+        return E_INVALIDARG;
+    return AVControl::dxUiModule.Attach(*static_cast<const DxUi::Failure::HostServices*>(services->services));
+}
+extern "C" __declspec(dllexport) HRESULT __stdcall RedXeDetachDxUi() noexcept
+{
+    if (AVControl::providerCount || AVControl::probeWidgets || AVControl::coordinator)
+        return HRESULT_FROM_WIN32(ERROR_BUSY);
+    if (DxUi::Failure::IsConfigured())
+    {
+        DxUi::ShutdownNativeTextInputForCurrentThread();
+        (void)DxUi::ReleaseRetainedNativeDeviceStack();
+    }
+    return AVControl::dxUiModule.Detach();
 }
 extern "C" void __stdcall RedXePluginShutdown() noexcept
 {

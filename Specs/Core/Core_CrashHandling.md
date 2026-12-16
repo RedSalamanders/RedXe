@@ -18,8 +18,10 @@ points MUST converge on the same best-effort artifact writer:
 - the top-level `wWinMain` structured-exception boundary;
 - `std::terminate`;
 - the CRT purecall handler;
-- the CRT invalid-parameter handler; and
-- SIGABRT.
+- the CRT invalid-parameter handler;
+- SIGABRT; and
+- the EXE-owned DxUi protocol 2 reporter, which passes the recorded exception and thread context directly to the
+  artifact writer before DxUi ends the process with a fail-fast exception.
 
 The top-level structured-exception scope MUST contain no C++ object whose destruction depends on stack unwinding.
 Normal C++ application lifetime remains inside a separate function below that boundary. Fatal handlers MUST NOT let

@@ -2,6 +2,8 @@
 <Project>
   <PropertyGroup>
     <RequiredMsvcToolsVersion>14.52</RequiredMsvcToolsVersion>
+    <!-- Full LTCG prevents reuse of stale inlined offsets after private layout changes. -->
+    <NativeBuildReleaseOptimization>true</NativeBuildReleaseOptimization>
     <SolutionDir Condition="'$(SolutionDir)'==''">$(MSBuildThisFileDirectory)</SolutionDir>
     <!-- The native OS compiler host for every platform: ARM64 SystemData exceeds the 32-bit host's heap under MSVC 14.52. -->
     <PreferredToolArchitecture Condition="'$(PreferredToolArchitecture)'=='' and ('$(PROCESSOR_ARCHITECTURE)'=='ARM64' or '$(PROCESSOR_ARCHITEW6432)'=='ARM64')">arm64</PreferredToolArchitecture>
@@ -19,6 +21,7 @@
     <RedXeVcpkgTriplet Condition="'$(RedXeVcpkgTriplet)'==''">x64-windows</RedXeVcpkgTriplet>
     <RedXeVcpkgPlatformScope Condition="'$(Configuration)'=='ASan Debug'">$(RedXeVcpkgPlatformScope)-asan</RedXeVcpkgPlatformScope>
     <RedXeVcpkgTriplet Condition="'$(Configuration)'=='ASan Debug'">$(RedXeVcpkgTriplet)-asan</RedXeVcpkgTriplet>
+    <NativeBuildVcpkgTriplet>$(RedXeVcpkgTriplet)</NativeBuildVcpkgTriplet>
     <RedXeVcpkgRestoreCommand>.\vcpkg-install.ps1 -Platform $(Platform)</RedXeVcpkgRestoreCommand>
     <RedXeVcpkgRestoreCommand Condition="'$(Configuration)'=='ASan Debug'">$(RedXeVcpkgRestoreCommand) -Asan</RedXeVcpkgRestoreCommand>
     <VcpkgManifestRoot>$(MSBuildThisFileDirectory)</VcpkgManifestRoot>

@@ -64,15 +64,14 @@ Sites and queued actions are generation-bound: hiding, page replacement, modal v
 retire the old site and all pending requests. A screen reader holding a retired provider must receive
 UIA_E_ELEMENTNOTAVAILABLE, never a replacement control at the same path.
 
-Provider code must remain mapped while an external UIA reference survives. AV pins its already-loaded image on the
-first successful provider publication and disconnects providers before releasing controls, graphics or runtime.
-The pin lasts until process exit; it does not retain the coordinator, control tree, device or helper. Ordinary
-module shutdown still runs after owned widget/provider/work references drain. This deliberate mapping retention
-prevents calls through unloaded COM vtables after host teardown.
+Provider code must remain mapped while an external UIA reference survives. AV disconnects providers before
+releasing controls, graphics or runtime. After owned widget, provider and work references drain, checked module
+detach returns `HRESULT_FROM_WIN32(ERROR_BUSY)` while any external DxUi provider still holds registration. Keep
+that image mapped and the EXE's reporter live until detach succeeds.
 
 Validation must cover controlling COM identity, independent view lifetimes, negative-origin/DPI geometry,
 prepared/dirty updates, coalesced focus and navigation, unavailable siblings, same-path replacements, foreign-thread
-rejection, clean-update reuse, confirmed model mutations, and a retained provider after shutdown/loader release.
+rejection, clean-update reuse, confirmed model mutations, and a retained provider after shutdown followed by successful detach, unload and reload.
 Component tests are not proof of real screen-reader, IME or touch acceptance; those remain AV release gates.
 
 The mandatory requirements in `Specs/Core/Core_PerformanceAndResources.md` apply to every plugin and host path.
@@ -178,7 +177,9 @@ that a plugin author reading only `Common/PlugInterfaces/` can implement a corre
 - `RedXeCreate` and `RedXeEnumeratePlugins` are required. Every settings-visible plugin MUST also export
   `RedXeGetPluginSettingsContract`; every plugin id that advertises `RedXePluginCapabilityActions` MUST also export
   `RedXeGetActionContract` and answer for that id ([`Plugins_Actions.md`](Plugins_Actions.md)). `RedXePluginShutdown`
-  is optional because most modules need no global shutdown.
+  is optional because most modules need no global shutdown. A DLL independently linking DxUi MUST export both
+  `RedXeAttachDxUi` and `RedXeDetachDxUi`. The host calls the checked detach on its UI thread before unloading the
+  module. See the [DxUi integration contract](../Core/Core_DxUiIntegration.md#module-ownership).
 - A plugin MAY additionally export a bounded test-support surface. It is present in Release because the required
   Release validation drives it, so it is part of the shipped export set rather than a debug-only convenience. Each
   such export MUST be declared in that plugin's `<Plugin>.Tests.Contract.h` (an active native test source, so it is
@@ -214,7 +215,8 @@ that a plugin author reading only `Common/PlugInterfaces/` can implement a corre
   callbacks run only on the host acquisition worker; `IRedXeNetworkWidget::RunNetworkWork` runs only on the host
   network worker; `IRedXeDeviceWorker::RunDeviceWork` runs only on that service's host-owned device lane.
 - Rendering interfaces and generic widgets are released before providers, optional shutdown, and process teardown.
-- Modules remain mapped until process teardown. Exceptions must not cross ABI or Win32 boundaries.
+- Modules remain mapped across page changes and settings reload. Modules with a checked DxUi lifecycle may unload
+  after process runtime teardown and successful detach. Exceptions must not cross ABI or Win32 boundaries.
 
 ## Factory contract
 
@@ -623,6 +625,10 @@ GPU vtables.
 - Continuous animation supersedes a scheduled wait and adds no additional wake-up. Hidden, minimized, suspended,
   display-off, occluded, inactive-page, and shutdown states retain no scheduled deadline.
 - A malformed or failed scheduling result is isolated and never creates a retry loop.
+
+`IRedXeUserSettingsWidget` optionally receives `WM_SETTINGCHANGE` through the application's UI thread. The host
+calls the interface on current and staged widgets. A widget refreshes retained system settings and may request a
+frame through `IRedXeHost::RequestFrame`. The message and its borrowed Win32 parameters stay in the host.
 
 ## GPU widget contract
 

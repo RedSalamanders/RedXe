@@ -69,6 +69,28 @@ try {
     $modules = Get-RedXeBundledPluginModules -RepoRoot $repo
     if ($modules -notcontains 'MatrixRain.dll' -or $modules -notcontains 'zoom.action.dll') { throw 'Bundled plugin catalog was not read.' }
     $required = Get-RedXePackageRequiredEntries -RepoRoot $repo
+    foreach ($license in 'libfyaml-LICENSE.txt', 'libfyaml-xxHash-LICENSE.txt', 'Unicode-LICENSE.txt', 'WHATWG-LICENSE.txt') {
+        if ("DxUi-licenses/$license" -cnotin $required) { throw "DxUi notice missing from required entries: $license" }
+    }
+    $noticeDirectory = Join-Path $fixture 'dxui-notices'
+    [void][IO.Directory]::CreateDirectory($noticeDirectory)
+    $licenseName = 'libfyaml-xxHash-LICENSE.txt'
+    $licensePath = Join-Path $noticeDirectory $licenseName
+    $noticePath = Join-Path $noticeDirectory 'THIRD-PARTY-NOTICES.md'
+    [IO.File]::WriteAllText($licensePath, 'xxHash test license bytes')
+    [IO.File]::WriteAllText($noticePath, "[xxHash license]($licenseName)")
+    $expectedNoticeHashes = @{ $licenseName = (Get-FileHash -LiteralPath $licensePath).Hash }
+    $packageModule = Get-Module Package
+    & $packageModule { Assert-RedXeDxUiNotices $args[0] $args[1] } $noticeDirectory $expectedNoticeHashes
+    [IO.File]::WriteAllText($noticePath, '[xxHash license](ThirdParty/libfyaml/0.9.4/LICENSE-xxHash.txt)')
+    Reject 'a broken relative DxUi license link' {
+        & $packageModule { Assert-RedXeDxUiNotices $args[0] $args[1] } $noticeDirectory $expectedNoticeHashes
+    } -Naming @('unresolved license link', 'LICENSE-xxHash.txt')
+    [IO.File]::WriteAllText($noticePath, "[xxHash license]($licenseName)")
+    Add-Content -LiteralPath $licensePath 'changed'
+    Reject 'changed DxUi license bytes' {
+        & $packageModule { Assert-RedXeDxUiNotices $args[0] $args[1] } $noticeDirectory $expectedNoticeHashes
+    } -Naming @('notice bytes differ', $licenseName)
     foreach ($entry in @('RedXe.exe', 'RedXeLauncher.exe', 'Install-RedXe.ps1', 'Settings/RedXe.settings.json', 'Settings/SettingsStore.schema.json', 'Plugins/MatrixRain.dll', 'msvcp140.dll', 'Plugins/vcruntime140.dll')) {
         if ($required -cnotcontains $entry) { throw "Required entry list lacks $entry" }
     }

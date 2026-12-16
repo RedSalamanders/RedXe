@@ -198,8 +198,12 @@ level, and the slider, without repeating device titles. Tapping the leading icon
 or unmute command as the matching device card. The toggle
 pattern reports confirmed mute/off state; activation sends a command without flipping that state optimistically.
 A confirmed endpoint change invalidates any stale drag. Changed content is prepared before composition;
-steady composition reuses its surface. Reduced motion is used for these immediate live actions, so the view creates
-no animation-only deadlines. Tile and raised variants share the module's supplied-device graphics pool.
+steady composition reuses its surface. Reduced motion keeps these immediate live actions free of animation work.
+Tile and raised variants share the module's supplied-device graphics pool. The view adapter forwards requested
+caret or hover deadlines to the host's one-shot wait. The reduced-motion theme keeps the profile caret steady.
+Dismissal, hiding and device loss retire view deadlines. Both views refresh Windows user settings on the host's
+UI-thread notification. Synthetic validation also enables blinking on a fixture view to exercise a focused
+deadline, live caret-setting changes, and device recreation.
 
 Appearance is supplied by the generic host preparation record. Light/dark follows the Windows application theme;
 high contrast uses the supplied system background, foreground, selection, button and disabled colors with opaque

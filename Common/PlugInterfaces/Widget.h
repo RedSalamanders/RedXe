@@ -238,7 +238,8 @@ static_assert(sizeof(RedXeDropEvent) == 24);
 static_assert(offsetof(RedXeDropEvent, items) == 16);
 
 inline constexpr uint32_t kRedXeMaximumScheduledFrameDelayMilliseconds = 86'400'000U;
-inline constexpr uint32_t kRedXeMaximumDropItems                       = 8;
+
+inline constexpr uint32_t kRedXeMaximumDropItems = 8;
 
 // A bounded unit of local device work. The host owns the single lazy worker and retains this COM object through
 // completion. Run executes on its MTA worker; Complete executes on the UI thread outside Render and input dispatch.
@@ -419,6 +420,14 @@ interface __declspec(uuid("1B6B4F9E-5421-4B4E-BC2D-190EE6CE86CB")) __declspec(no
     // The host calls this after a successful static frame, on the UI thread. The implementation MUST NOT allocate,
     // perform I/O, wait, synchronize, touch the device, or re-enter the host.
     virtual HRESULT STDMETHODCALLTYPE GetNextFrameDelayMilliseconds(uint32_t* delayMilliseconds) noexcept = 0;
+};
+
+// Optional sibling interface for widgets that cache Windows user settings. The UI thread calls it for each
+// current or staged widget when the host window receives WM_SETTINGCHANGE, including hidden views.
+// A widget may request a coalesced frame through IRedXeHost::RequestFrame.
+interface __declspec(uuid("68A7E639-9256-495D-9AC0-A10AD6B8C87C")) __declspec(novtable) IRedXeUserSettingsWidget : IUnknown
+{
+    virtual void STDMETHODCALLTYPE RefreshUserSettings() noexcept = 0;
 };
 
 // Native child-window rendering mechanism. The host owns one WS_CHILD container per selected window widget and

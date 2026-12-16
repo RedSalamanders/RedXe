@@ -31,7 +31,10 @@
 #include "WidgetRaise.h"
 #include "WindowCapture.h"
 #include "XeneonIsolation.h"
+#include <DxUi/DxUi.h>
+#include <DxUi/Failure.h>
 #include <cstddef>
+#include <cstdio>
 
 #include <shellapi.h>
 #include <shellscalingapi.h>
@@ -9698,8 +9701,32 @@ int wmain(int argumentCount, wchar_t** arguments)
         std::wcerr << L"OleInitialize failed.\n";
         return 1;
     }
-    PluginHost::Instance().SetNetworkAccessEnabled(false);
-    PluginHost::Instance().SetControlAccessEnabled(false);
+    const auto uninitialize = wil::scope_exit([]() noexcept { OleUninitialize(); });
+    auto& host              = PluginHost::Instance();
+    host.SetNetworkAccessEnabled(false);
+    host.SetControlAccessEnabled(false);
+
+    PluginHost::ModuleView unregistered{};
+    const HRESULT refusal                  = host.GetPluginModule("builtin.av-control", RedXePluginCapabilityWidgetProvider, &unregistered);
+    constexpr HRESULT registrationRequired = HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+    if (refusal != registrationRequired)
+        std::fprintf(stderr, "AVControl's unregistered module returned 0x%08lx.\n", static_cast<unsigned long>(refusal));
+    Check(refusal == registrationRequired && ! unregistered.create, L"AV Control requires DxUi host services before exposing its factory", success);
+
+    DxUi::Failure::ProcessHooks dxUi;
+    const HRESULT installed = dxUi.Install([](void*, const DxUi::Failure::Record& record) noexcept
+    {
+        std::fprintf(
+            stderr, "FAIL DxUi: HRESULT 0x%08lx at %s:%u (%s)\n", static_cast<unsigned long>(record.result), record.file, record.line, record.function);
+        return S_FALSE;
+    });
+    if (FAILED(installed))
+    {
+        std::fprintf(stderr, "Could not install the host test's DxUi reporter (0x%08lx).\n", static_cast<unsigned long>(installed));
+        return 1;
+    }
+    static_assert(DxUi::Failure::ProtocolVersion == 2);
+    host.SetDxUiHostServices({sizeof(RedXeDxUiHostServices), DxUi::Failure::ProtocolVersion, dxUi.Services()});
     TestFrameScheduler(success);
     TestContinuousFramePacing(success);
     TestSoakGrowthBudgets(success);
@@ -9786,7 +9813,19 @@ int wmain(int argumentCount, wchar_t** arguments)
     TestNativeWindowNeighborSwipe(success);
     TestHostDefaultsMatchPublishedDefaults(success);
     TestSlice1StateMachines(success);
+
+    PluginHost::ShutdownProcessRuntime();
+    DxUi::ShutdownNativeTextInputForCurrentThread();
+    const HRESULT retired     = host.RetireDxUiModules();
+    const HRESULT uninstalled = SUCCEEDED(retired) ? dxUi.Uninstall() : retired;
+    if (FAILED(uninstalled))
+    {
+        // Preserve the STA, reporter and module image through termination if a fixture retains a provider.
+        std::fprintf(stderr, "Host test DxUi teardown failed (0x%08lx).\n", static_cast<unsigned long>(uninstalled));
+        (void)TerminateProcess(GetCurrentProcess(), 1);
+        __fastfail(FAST_FAIL_FATAL_APP_EXIT);
+    }
+    host.SetDxUiHostServices({});
     std::wcout << (success ? L"HostPluginTests passed.\n" : L"HostPluginTests failed.\n");
-    OleUninitialize();
     return success ? 0 : 1;
 }

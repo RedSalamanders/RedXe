@@ -24,6 +24,21 @@ enum RedXePluginCapabilities : uint32_t
     RedXePluginCapabilityActions = 1U << 3U,
 };
 
+// Optional module lifecycle exports for DLLs that independently link DxUi. The EXE owns the immutable
+// protocol table. It remains borrowed until the module's detach succeeds. Only POD crosses the C ABI.
+struct RedXeDxUiHostServices final
+{
+    uint32_t sizeBytes;
+    uint32_t protocolVersion;
+    const void* services;
+};
+static_assert(sizeof(RedXeDxUiHostServices) == 16);
+static_assert(offsetof(RedXeDxUiHostServices, services) == 8);
+using RedXeAttachDxUiFn                        = HRESULT(__stdcall*)(const RedXeDxUiHostServices*) noexcept;
+using RedXeDetachDxUiFn                        = HRESULT(__stdcall*)() noexcept;
+inline constexpr char kRedXeAttachDxUiExport[] = "RedXeAttachDxUi";
+inline constexpr char kRedXeDetachDxUiExport[] = "RedXeDetachDxUi";
+
 // Current factory input; sizeBytes must equal sizeof(RedXeFactoryOptions).
 //
 // backgroundColor is the dashboard background the host resolved for the widget instances this provider builds:

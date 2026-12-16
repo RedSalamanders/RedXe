@@ -7,7 +7,9 @@ Import-Module (Join-Path $PSScriptRoot 'DxUiRestore.psm1') -Force -ErrorAction S
 function Get-RedXeDxUiModuleDefinitions {
     param([switch]$ProductionOnly)
     $modules=@(@{name='RedXe';path='RedXe.exe'},@{name='AVControl';path='Plugins/AVControl.dll'})
-    if(-not $ProductionOnly){$modules+=@{name='AVControlTests';path='AVControlTests.exe'}}
+    if (-not $ProductionOnly) {
+        $modules += @{name='AVControlTests';path='AVControlTests.exe'}, @{name='HostPluginTests';path='HostPluginTests.exe'}
+    }
     return $modules
 }
 

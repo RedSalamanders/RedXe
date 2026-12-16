@@ -10,16 +10,25 @@
 #include "SettingsShell.h"
 #include "resource.h"
 
+#include <DxUi/DxUi.h>
+#include <DxUi/Failure.h>
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cwchar>
+#include <intrin.h>
 #include <memory>
 #include <new>
+#include <objbase.h>
+#include <optional>
 #include <shellapi.h>
 #include <string>
 #include <string_view>
 #include <wil/resource.h>
+#include <wil/result.h>
 #include <windows.h>
+
+#include <UIAutomationCoreApi.h>
 
 namespace
 {
@@ -108,6 +117,60 @@ void ReportCommandLineError(UINT textId, bool unattended) noexcept
     catch (...)
     {
         OutputDebugStringW(L"RedXe could not format a command-line diagnostic.\n");
+    }
+}
+
+HRESULT ReportDxUiFailure(void*, const DxUi::Failure::Record& record) noexcept
+{
+    // The minidump reader uses Windows' mutable pointer types to read the original exception and context.
+    EXCEPTION_POINTERS pointers{const_cast<EXCEPTION_RECORD*>(&record.exception), const_cast<CONTEXT*>(&record.context)};
+    return CrashHandler::WriteFailureDump(&pointers);
+}
+
+HRESULT RetireDxUi(DxUi::Failure::ProcessHooks& hooks) noexcept
+{
+    DxUi::ShutdownNativeTextInputForCurrentThread();
+    constexpr HRESULT busy            = HRESULT_FROM_WIN32(ERROR_BUSY);
+    constexpr DWORD drainMilliseconds = 5'000;
+    const ULONGLONG start             = GetTickCount64();
+    std::optional<WPARAM> quit;
+    const auto restoreQuit = wil::scope_exit([&]() noexcept
+    {
+        if (quit)
+            PostQuitMessage(static_cast<int>(quit.value()));
+    });
+    auto& host             = PluginHost::Instance();
+    for (;;)
+    {
+        host.ResumeRetainedShutdown();
+        const HRESULT modules = host.RetireDxUiModules();
+        const HRESULT retired = modules == S_OK ? hooks.Uninstall() : modules;
+        if (retired != busy)
+            return retired;
+        const auto elapsed = GetTickCount64() - start;
+        if (elapsed >= drainMilliseconds)
+            return busy;
+        RETURN_IF_FAILED(DxUi::Failure::InvokeNative(&UiaDisconnectAllProviders));
+        const ULONGLONG afterDisconnect = GetTickCount64() - start;
+        if (afterDisconnect >= drainMilliseconds)
+            continue; // Check whether the disconnection retired the final provider before returning BUSY.
+        const DWORD wait = static_cast<DWORD>(std::min<ULONGLONG>(50, drainMilliseconds - afterDisconnect));
+        if (MsgWaitForMultipleObjectsEx(0, nullptr, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_FAILED)
+            return HRESULT_FROM_WIN32(GetLastError());
+        // The application closed its entry points. Dispatch a bounded batch for COM/UIA release delivery.
+        for (unsigned count = 0; count < 64; ++count)
+        {
+            MSG pending{};
+            if (! PeekMessageW(&pending, nullptr, 0, 0, PM_REMOVE))
+                break;
+            if (pending.message == WM_QUIT)
+            {
+                if (! quit)
+                    quit = pending.wParam;
+                continue;
+            }
+            (void)DxUi::Failure::InvokeNative(&DispatchMessageW, &pending);
+        }
     }
 }
 
@@ -317,6 +380,35 @@ try
         MonitorDiagnostics::QueueOptionalDebugViewerLaunch();
     }
 
+    // Retire text services, plugin modules and UIA callbacks before balancing the process STA.
+    const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(apartment))
+    {
+        // An existing MTA cannot run RedXe's OLE and text services. Balance only a successful STA initialization.
+        OutputDebugStringW(L"RedXe: the UI thread could not enter its COM STA.\n");
+        return 1;
+    }
+    const auto uninitialize = wil::scope_exit([]() noexcept { CoUninitialize(); });
+    DxUi::Failure::ProcessHooks failureHooks;
+    if (FAILED(failureHooks.Install(&ReportDxUiFailure)))
+        return 1;
+    static_assert(DxUi::Failure::ProtocolVersion == 2);
+    PluginHost::Instance().SetDxUiHostServices({sizeof(RedXeDxUiHostServices), DxUi::Failure::ProtocolVersion, failureHooks.Services()});
+    auto retire = wil::scope_exit([&]() noexcept
+    {
+        PluginHost::ShutdownProcessRuntime();
+        const HRESULT result = RetireDxUi(failureHooks);
+        if (FAILED(result))
+        {
+            // Returning through CRT DLL teardown can destroy a busy module's registration before its providers
+            // release. Keep the STA, reporter and mapped image valid up to process termination on this path.
+            OutputDebugStringW(L"RedXe: DxUi providers or workers did not retire before process exit.\n");
+            (void)TerminateProcess(GetCurrentProcess(), 1);
+            __fastfail(FAST_FAIL_FATAL_APP_EXIT);
+        }
+        PluginHost::Instance().SetDxUiHostServices({});
+    });
+
     int exitCode = 1;
     {
         const std::unique_ptr<Application> application{new (std::nothrow) Application(instance, forceWarp)};
@@ -369,7 +461,7 @@ try
 
     // Every widget, provider, and subscription is released with the Application above. Release the process plugin
     // runtime here so its acquisition worker is joined and optional RedXePluginShutdown runs exactly once per module.
-    PluginHost::ShutdownProcessRuntime();
+    retire.reset();
 
     if (RedXeShowsExitCodeBox(exitCode, selfTest, screenshotSwitch))
     {
