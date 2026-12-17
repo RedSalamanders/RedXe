@@ -2,10 +2,12 @@
 #include "AccessibilitySite.h"
 #include "AccessibilityValidation.h"
 #include "DxUiTextTransport.h"
+#include <DxUi/Failure.h>
 #include <algorithm>
 #include <cmath>
 #include <cwchar>
 #include <string>
+#include <utility>
 
 namespace AVControl
 {
@@ -131,11 +133,17 @@ HRESULT LiveView::Attach(std::shared_ptr<DxUi::GraphicsDevice> graphics, ViewCal
         auto& self = *static_cast<LiveView*>(context);
         if (self._callbacks.requestFrame)
             self._callbacks.requestFrame(self._callbacks.context);
+    },
+                                     [](void* context) noexcept -> uint64_t
+    {
+        const auto& callbacks = static_cast<LiveView*>(context)->_callbacks;
+        return callbacks.nowTickMs(callbacks.context);
     }});
     if (FAILED(hr))
         return hr;
     try
     {
+        const DxUi::Failure::Scope buildControls;
         ApplyTheme();
         Build();
         _modelDirty = true;
@@ -448,8 +456,13 @@ HRESULT LiveView::Prepare(uint32_t width, uint32_t height, float dpi) noexcept
 {
     if (! std::isfinite(dpi) || dpi <= 0)
         return E_INVALIDARG;
-    if (! _visible || ! width || ! height)
+    if (! _visible)
         return S_FALSE;
+    if (! width || ! height)
+    {
+        _ready = false;
+        return _view.Prepare(width, height, dpi);
+    }
     try
     {
         if (_themeDirty)
@@ -470,6 +483,7 @@ HRESULT LiveView::Prepare(uint32_t width, uint32_t height, float dpi) noexcept
         {
             if (! _profileControls)
             {
+                const DxUi::Failure::Scope buildControls;
                 _profileControls =
                     std::make_unique<ProfileControls>(*static_cast<DxUi::Panel*>(_view.Controls().GetRoot()),
                                                       ProfileCallbacks{this,
@@ -518,6 +532,8 @@ HRESULT LiveView::Prepare(uint32_t width, uint32_t height, float dpi) noexcept
                 _modelDirty = false;
             }
         }
+        if (_view.GetAnimationRequest().kind != DxUi::EmbeddedAnimationRequest::Kind::None)
+            (void)_view.AdvanceAnimation(_callbacks.nowTickMs(_callbacks.context));
         const HRESULT hr = _view.Prepare(width, height, dpi);
         _ready           = SUCCEEDED(hr) && width && height;
         return hr;
@@ -533,9 +549,38 @@ HRESULT LiveView::Composite(ID3D11DeviceContext* context, const D3D11_VIEWPORT& 
 {
     return _ready ? _view.Composite(context, viewport) : S_FALSE;
 }
+uint32_t LiveView::NextFrameDelayMilliseconds(uint64_t now) const noexcept
+{
+    if (! _ready || ! _visible)
+        return 0;
+    const auto request = _view.GetAnimationRequest();
+    switch (request.kind)
+    {
+        case DxUi::EmbeddedAnimationRequest::Kind::Continuous: return 16;
+        case DxUi::EmbeddedAnimationRequest::Kind::Deadline:
+            return static_cast<uint32_t>(
+                std::clamp<uint64_t>(request.dueTickMs > now ? request.dueTickMs - now : 1, 1, kRedXeMaximumScheduledFrameDelayMilliseconds));
+        case DxUi::EmbeddedAnimationRequest::Kind::None: return 0;
+    }
+    return 0;
+}
+void LiveView::RefreshUserSettings() noexcept
+{
+    _view.Controls().RefreshUserSettings();
+}
 bool LiveView::Pointer(const DxUi::PointerEvent& event) noexcept
 {
-    return _ready && _view.DispatchPointer(event);
+    if (! _ready)
+        return false;
+    const bool handled = _view.DispatchPointer(event);
+    if (handled && event.action == DxUi::PointerAction::Down)
+    {
+        _cancelPointer        = event;
+        _cancelPointer.action = DxUi::PointerAction::Cancel;
+    }
+    else if (event.action == DxUi::PointerAction::Up || event.action == DxUi::PointerAction::Cancel)
+        _cancelPointer = {DxUi::PointerAction::Cancel};
+    return handled;
 }
 bool LiveView::Key(UINT key, bool down, UINT modifiers) noexcept
 {
@@ -715,7 +760,7 @@ void LiveView::CloseProfiles() noexcept
 }
 void LiveView::Cancel() noexcept
 {
-    _view.DispatchPointer({DxUi::PointerAction::Cancel});
+    _view.DispatchPointer(std::exchange(_cancelPointer, DxUi::PointerEvent{DxUi::PointerAction::Cancel}));
     for (auto& gesture : _gestures)
         gesture.Cancel();
 }

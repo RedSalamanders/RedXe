@@ -36,6 +36,38 @@ struct PluginHostConstructionTestAccess final
             count += module.module ? 1U : 0U;
         return count;
     }
+
+    static bool InstallRetirementProbe(PluginHost& host) noexcept
+    {
+        for (auto& module : host._modules)
+        {
+            if (! module.module)
+                continue;
+            module.shutdown   = &ShutdownProbe;
+            module.detachDxUi = &DetachProbe;
+            providerRetained  = true;
+            shutdowns         = 0;
+            detachAttempts    = 0;
+            return true;
+        }
+        return false;
+    }
+
+    static inline bool providerRetained   = false;
+    static inline unsigned shutdowns      = 0;
+    static inline unsigned detachAttempts = 0;
+
+private:
+    static void __stdcall ShutdownProbe() noexcept
+    {
+        ++shutdowns;
+    }
+
+    static HRESULT __stdcall DetachProbe() noexcept
+    {
+        ++detachAttempts;
+        return providerRetained ? HRESULT_FROM_WIN32(ERROR_BUSY) : S_OK;
+    }
 };
 
 namespace
@@ -385,6 +417,10 @@ void TestConstructionWork(bool& success) noexcept
         check(SUCCEEDED(host.GetPluginModule("builtin.rotating-triangle", RedXePluginCapabilityWidgetProvider, &module)) &&
                   PluginHostConstructionTestAccess::Modules(host) == 1 && ! host.ConstructionWorkerRunning(),
               L"production host maps a module without starting the construction worker");
+        using Retirement       = PluginHostConstructionTestAccess;
+        constexpr HRESULT busy = HRESULT_FROM_WIN32(ERROR_BUSY);
+        check(Retirement::InstallRetirementProbe(host), L"fixture installs a checked detach on the mapped module");
+        const auto releaseProvider = wil::scope_exit([]() noexcept { Retirement::providerRetained = false; });
         check(host.QueueConstructionWork(nullptr) == E_POINTER && host.QueueConstructionWork(hosted.get()) == S_OK &&
                   WaitForSingleObject(hosted->entered.get(), 5'000) == WAIT_OBJECT_0,
               L"production service dispatches native construction to its STA");
@@ -396,12 +432,25 @@ void TestConstructionWork(bool& success) noexcept
               L"shutdown retains mapped plugin code for a late Run and refuses new work without waiting again");
         host.AcknowledgeUiInvalidate();
         check(hosted->completions == 0, L"host shutdown suppresses pending UI delivery");
+        host.ResumeRetainedShutdown();
+        check(host.RetireDxUiModules() == busy && Retirement::shutdowns == 0 && Retirement::detachAttempts == 0,
+              L"busy retry retains module code while the construction worker is still blocked");
+
         hosted->gate.SetEvent();
         check(WaitForSingleObject(PluginHostConstructionTestAccess::Thread(host), 5'000) == WAIT_OBJECT_0,
-              L"late native call exits after its retained storage is released");
-        host.Shutdown();
-        check(! host.ConstructionWorkerRunning() && PluginHostConstructionTestAccess::Modules(host) == 0 && hosted->completions == 0,
-              L"a subsequent shutdown joins the exited lane before unloading plugin code");
+              L"late native call exits after the fixture opens its gate");
+        check(host.RetireDxUiModules() == busy && Retirement::shutdowns == 0 && Retirement::detachAttempts == 0,
+              L"an exited but unjoined construction worker still retains the module");
+        host.ResumeRetainedShutdown();
+        check(! host.ConstructionWorkerRunning() && Retirement::shutdowns == 1 && Retirement::detachAttempts == 1 && Retirement::Modules(host) == 1 &&
+                  hosted->completions == 0,
+              L"busy retry reaps the exited worker and completes module shutdown before checked detach");
+        host.ResumeRetainedShutdown();
+        check(host.RetireDxUiModules() == busy && Retirement::shutdowns == 1 && Retirement::detachAttempts == 2 && Retirement::Modules(host) == 1,
+              L"provider-only retry keeps the module mounted without repeating shutdown");
+        Retirement::providerRetained = false;
+        check(host.RetireDxUiModules() == S_OK && Retirement::shutdowns == 1 && Retirement::detachAttempts == 3 && Retirement::Modules(host) == 0,
+              L"checked detach releases the module handle once its final provider returns");
 
         PluginHost completingHost;
         completingHost.SetConstructionAccessEnabled(true);

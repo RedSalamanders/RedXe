@@ -51,6 +51,13 @@ public:
     // subscription first. Modules stay mapped, and optional RedXePluginShutdown runs exactly once per module here.
     static void ShutdownProcessRuntime() noexcept;
 
+    void SetDxUiHostServices(RedXeDxUiHostServices services) noexcept;
+    // Poll workers retained by Shutdown before retrying DxUi detach on the UI thread.
+    void ResumeRetainedShutdown() noexcept;
+    // Retry lifecycle detach after the EXE has disconnected outstanding UIA providers. A failed detach keeps
+    // both the registration and image live. No new module entry is allowed from this point.
+    [[nodiscard]] HRESULT RetireDxUiModules() noexcept;
+
     // Idempotent teardown of this runtime's worker, providers, sources, and module bindings.
     void Shutdown() noexcept;
     // UI-thread validation evidence must not outlive terminal module shutdown.
@@ -318,6 +325,7 @@ private:
         RedXeGetPluginSettingsContractFn getSettingsContract = nullptr;
         RedXeGetActionContractFn getActionContract           = nullptr;
         RedXePluginShutdownFn shutdown                       = nullptr;
+        RedXeDetachDxUiFn detachDxUi                         = nullptr;
         uint32_t capabilities                                = RedXePluginCapabilityNone;
     };
 #pragma warning(pop)
@@ -529,6 +537,7 @@ private:
     [[nodiscard]] bool PrepareServiceSlot(size_t index, const AppSettings& settings, HRESULT& first) noexcept;
 
     std::atomic<ULONG> _references{1};
+    RedXeDxUiHostServices _dxUiHostServices{};
     std::array<ModuleSlot, kRedXeBundledPlugins.size()> _modules;
     std::array<ProviderRuntime, kRedXeBundledPlugins.size()> _providers;
     size_t _providerCount = 0;

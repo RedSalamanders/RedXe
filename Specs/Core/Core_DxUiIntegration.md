@@ -1,7 +1,7 @@
 # DxUi integration
 
 Status: current normative consumer contract
-Last reviewed: 2026-11-02
+Last reviewed: 2026-12-15
 
 This contract owns how RedXe consumes the standalone DxUi library: the exact source pin, restore/build isolation,
 which process modules link `DxUi.lib`, and the COM/POD boundary that keeps DxUi C++ objects inside those modules.
@@ -12,16 +12,14 @@ and matched text/UIA performance remain in [`Plugins_AVControl.md`](../Plugins/P
 ## Pin and restore
 
 `Dependencies/DxUi.lock.json` identifies `https://github.com/RedSalamanders/DxUi`, one 40-character commit, API
-revision 4, and lock target `["DxUi"]`. The API revision is DxUi's compatibility number. The pinned source names its own
+revision 6, and lock target `["DxUi"]`. The API revision is DxUi's compatibility number. The pinned source names its own
 in `capabilities.json`, `Tools/validate_consumer.ps1` rejects a lock that names another, and `Build/DxUiRestore.psm1`
 accepts only the revision this product is adapted to. Moving to a new revision is therefore one reviewed change: the
 lock, that number and the adapters the revision needs. `Update-DxUi.ps1` changes only the commit unless asked to start
-that change (see [Manual update loop](#manual-update-loop)). Revision 4 retains the APIs consumed by RedXe's host and
-AV adapters; its new intrinsic layout, forms, and prepared Tree APIs remain opt-in library features, as do its
-rich-text, file-drop, structured-clipboard, native-visibility and key-dispatch-receipt APIs, none of which RedXe uses.
-RedXe does not
-use the library's Python tools or private window messages (see Host bridges), and CI runs the library's PowerShell
-`validate-build-matrix.ps1`.
+that change (see [Manual update loop](#manual-update-loop)). Build the complete module closure from this pin after
+changing revision or public object layout. The selected API 6 commit passed DxUi's native Release qualification on
+x64 and ARM64. RedXe's build, runtime, device and performance qualification remain product-owned. CI runs the
+library's PowerShell `validate-build-matrix.ps1`.
 
 `build.ps1` runs `vcpkg-install.ps1` and then `restore-dxui.ps1` for the selected platform, and both restore the pin
 through `Build/DxUiRestore.psm1`. Restore clones that exact commit under `.build/dependencies/DxUi/source/<first-16-commit-hex>`, from
@@ -176,15 +174,9 @@ default 14.51, and every fresh ARM64 restore failed.
   upstream: DxUi's `vcpkg-install.ps1` taking `-MSBuildPath` and resolving its installation as
   `Get-RedXeVisualStudioInstallation` does (or `Get-DxUiVisualStudioInstallation` honoring `MSBUILD_EXE_PATH`), which
   `restore-dxui.ps1` then passes, adopted with a pin update.
-- The pinned DxUi's `vcpkg-install.ps1` clones vcpkg with `--filter=blob:none` unless the output root's `vcpkg-tool`
-  already is a clean checkout of the repository and commit its `vcpkg-tool.json` names, which it then reuses. vcpkg
-  cannot read such a partial clone: it extracts each versioned port with `git read-tree` and `git checkout-index` in
-  an environment that holds only `GIT_INDEX_FILE`, where Git resolves no host, so a blob left on the server fails the
-  restore ("Could not resolve host: github.com"). `restore-dxui.ps1` therefore calls `Initialize-VcpkgToolCheckout`
-  (`Build/VcpkgToolCheckout.psm1`) with that `vcpkg-tool.json` and `<output root>/vcpkg-tool` right before it runs the
-  installer: a complete clone at the pinned vcpkg commit, or an earlier partial clone completed in place. The module is
-  the same file in every DxUi consumer; DxUi's own installer makes complete clones from DxUi pull request 267 on, and
-  the call becomes unnecessary once the pin holds that installer.
+- Restore uses a complete vcpkg checkout. `Initialize-VcpkgToolCheckout` prepares the pin from `vcpkg-tool.json`
+  and completes an older partial clone before the producer's installer runs. The API 6 installer also uses a
+  complete checkout and serializes each platform install inside its output root.
 
 The pinned library releases the cached surface
 of a hidden or zero-extent `EmbeddedHost`, marks a view dirty only through control invalidation, and bounds its
@@ -196,7 +188,7 @@ rely on `SetVisible(false)` alone to drop a hidden tile's or an unraised overlay
 reallocates exactly one surface. The resource consequences for RedXe are owned by
 [`Core_PerformanceAndResources.md`](Core_PerformanceAndResources.md).
 
-`RedXe`, `AVControl`, and `AVControlTests` import `Build/RedXe.DxUi.props` / `.targets`, which reference
+`RedXe`, `AVControl`, `AVControlTests`, and `HostPluginTests` import `Build/RedXe.DxUi.props` / `.targets`, which reference
 `src/DxUi.vcxproj` once. Project references keep Configuration/Platform; they do not enumerate library `.cpp` files.
 Debug and ASan Debug use `/MDd`, Release `/MD`, matching DxUi. ASan Debug requires actual instrumentation and
 the architecture-matching sanitizer runtime. RedXe retains the default STL annotations. There is no `DxUi.dll` to stage.
@@ -216,7 +208,8 @@ the restored pin itself, and the check's place before the hash.
 Restore writes separate resolved properties and evaluated identity files for each platform. The canonical imports
 preserve the chosen configuration and platform, and fail before compilation if the consumer's actual toolchain
 differs from the restored identity. Builds produce `DxUi.provenance.json` beside the application: exact source/API,
-public-header tree, archive hash, build identity and linked-module hashes for RedXe, AVControl and AVControlTests.
+public-header tree, archive hash, build identity and linked-module hashes for RedXe and AVControl. Test-enabled builds
+also attest AVControlTests and HostPluginTests.
 The producer locates the archive through the resolved output root and verifies each actual linker command names
 it. It MUST refuse an output root other than the one the restored identity's fingerprint names, because the record would
 otherwise pair that identity with an archive another restore built. The comparison is of the complete paths, both
@@ -251,8 +244,7 @@ the lock records the commit and its revision, the build refuses that lock until 
 Pull requests run one x64 Release leg for each update; feature-branch pushes do not start a duplicate matrix.
 Pushes to main and explicit workflow dispatch retain the full six-configuration validation entrypoints.
 After the product tests, every leg runs the pinned library's `validate-build-matrix.ps1 -Root <checkout>`, which fails
-when a native project or the solution does not map all six configurations. It is a PowerShell script at API revision 4;
-the Python validator it replaced is gone.
+when a native project or the solution does not map all six configurations.
 CI validates repository skill metadata with the repository-owned PowerShell validator before
 building. Clean runners require no developer-specific Codex installation or home-directory scripts.
 
@@ -260,11 +252,8 @@ Rollback reverts the complete product adoption change, including adapter/build c
 previous source revision. Retain the previously qualified product package; a pin-only edit cannot restore an older
 library that predates required integration helpers. Earlier adoption and rollback evidence is in the completed
 [2026-09-09](../Plans/Done/DxUiAdoption_2026-09-09.md) and
-[2026-10-01](../Plans/Done/DxUiFollowUps_2026-10-01.md) records. For this revision 4 adoption, the previous
-qualified consumer pin is `271bd54be24eadf3f03ba5221d1be7be069860f2` at revision 3. Before the move to DxUi main on
-2 November 2026 the pin was `616104f3b2b693a824a3a76b18b851055accf777`, the tip of DxUi's `ej/wall-compat-redxe-20261028`
-branch at the same revision. It has no native build policy of its own, so a rollback compiles the archive under the
-injected copy.
+[2026-10-01](../Plans/Done/DxUiFollowUps_2026-10-01.md) records. The API 4 lock immediately preceding this migration was
+`f2e328a0a26a18ca66bf4b2aea77bf010c9515e1`.
 The user deferred further ARM64 and ASan qualification on 2026-09-13; the cross-product
 follow-up is `Specs/Plans/WIP/DxUi_DeferredPlatformQualification_2026-09-13.md` in
 RedSalamander. That deferral is not a runtime pass or a change to the supported matrix.
@@ -272,9 +261,27 @@ RedSalamander. That deferral is not a runtime pass or a change to the supported 
 ## Module ownership
 
 `AVControl.dll` owns retained control trees and the shared supplied-device `GraphicsDevice` pool for its instances.
-The RedXe host links the same archive for application-side `TextInputServices` and the accessibility root. DxUi C++,
-STL, exceptions, and callbacks never cross the plugin ABI. Plugins that do not import DxUi must not depend on its
-headers.
+The RedXe host links the same archive for application-side `TextInputServices`. The EXE installs DxUi protocol 2
+`ProcessHooks` on its COM STA before creating the application. Its reporter requests a crash dump using the captured
+exception and thread context. Construct controls and text services within a registered module's failure scope.
+
+The host passes the borrowed immutable service table through the versioned POD `RedXeDxUiHostServices` record. AV
+registers its own linked DxUi module through `RedXeAttachDxUi`, outside `DllMain` and before any factory can create
+a provider. Control trees, DxUi ownership and exceptions stay within their respective modules. Plugins that do not
+link DxUi require no registration. HostPluginTests installs its own protocol 2 reporter on the test STA and passes the
+same service table before loading AVControl. The fixture verifies that AVControl refuses to expose its factory without
+that table and retires the module and reporter before leaving the STA. AVControlTests keeps a single STA alive
+across its accessibility, native view and DLL fixtures. A disconnected provider may still have property deliveries
+registered on that apartment. The test EXE drains module detach and hook removal before balancing COM, including
+on assertion failure. The later camera fixtures enter their own MTA after this drain.
+
+Destroy application windows, text services, widget and provider owners, and stop host-owned work before module
+retirement. `RedXePluginShutdown` runs once before the checked `RedXeDetachDxUi`. A retained UI Automation peer
+keeps registration and the DLL image alive until release. The EXE alone disconnects process-wide UIA providers
+and retries detach and uninstall within a five-second cooperative drain budget while COM and the reporter are live.
+During a busy retry it polls retained construction and service workers with zero wait. When the last worker has
+returned, the host joins it and finishes ordinary shutdown before retrying detach. A drain failure keeps COM,
+the reporter, and any retained module alive through process termination.
 
 ## Host bridges
 
@@ -287,7 +294,16 @@ An embedded view's `requestPreparation` callback runs synchronously inside DxUi'
 library permits that callback to retire or replace retained controls, but its `TextField` still writes its own members
 after the callback returns (PRIOR-03 in DxUi's 2 November 2026 production review), so a RedXe callback MUST NOT change
 the retained tree. AV Control's callback only coalesces a frame request through `IRedXeHost::RequestFrame`, which never
-prepares or renders synchronously.
+prepares or renders synchronously. Each embedded view receives the same `GetTickCount64`-based clock used to advance
+its requested work during preparation. The optional scheduled-widget interface reports the earliest visible tile or
+raised-view deadline, including text caret events. The application uses its existing one-shot frame wait. The
+optional user-settings interface routes each main-window `WM_SETTINGCHANGE` to both embedded views in each live or
+staged widget. Device recreation reads current settings when attaching replacements.
+
+RedXe preserves a selected touch or pen contact's kind and ID through release or cancellation. AV normalizes mouse
+identity to zero and forwards the actual device kind. The qualified API 6 pin supports kind only. API 6 builds whose
+headers expose `DXUI_HAS_POINTER_DETAILS` also receive the native contact ID. Dashboard swipe capture and horizontal
+wheel fallback stay in the application.
 
 `EmbeddedHost::Prepare` may change the borrowed immediate context's pixel-shader resource slot 0 and output-merger
 targets. It returns `S_FALSE` while cooperative content preparation is still pending, and `E_ABORT` when a callback

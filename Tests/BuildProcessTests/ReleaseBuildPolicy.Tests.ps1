@@ -260,13 +260,13 @@ foreach($script in @('restore-dxui.ps1','vcpkg-install.ps1')){
     }
 }
 $wrongFamily=($required -replace '\d+$',{[int]$_.Value-1})+'.37000'
-$familyResult=@(& $msbuild $first '/nologo' '/v:minimal' '/t:ValidateMsvcToolsVersion' '/p:Configuration=Release' '/p:Platform=x64' "/p:VCToolsVersion=$wrongFamily" 2>&1)
+$familyResult=@(& $msbuild $first '/nologo' '/v:minimal' '/t:ValidateNativeBuildMsvcToolsVersion' '/p:Configuration=Release' '/p:Platform=x64' "/p:VCToolsVersion=$wrongFamily" 2>&1)
 if($LASTEXITCODE-eq 0-or ($familyResult -join "`n")-notmatch "requires MSVC build tools $([regex]::Escape($required))\.x; selected $([regex]::Escape($wrongFamily))"){
-    throw "ValidateMsvcToolsVersion accepted MSVC $wrongFamily`: $($familyResult -join ' ')"
+    throw "ValidateNativeBuildMsvcToolsVersion accepted MSVC $wrongFamily`: $($familyResult -join ' ')"
 }
 $global:LASTEXITCODE=0
-$familyResult=@(& $msbuild $first '/nologo' '/v:minimal' '/t:ValidateMsvcToolsVersion' '/p:Configuration=Release' '/p:Platform=x64' "/p:VCToolsVersion=$required.37025" 2>&1)
-if($LASTEXITCODE-ne 0){throw "ValidateMsvcToolsVersion refused the required family $required`: $($familyResult -join ' ')"}
+$familyResult=@(& $msbuild $first '/nologo' '/v:minimal' '/t:ValidateNativeBuildMsvcToolsVersion' '/p:Configuration=Release' '/p:Platform=x64' "/p:VCToolsVersion=$required.37025" 2>&1)
+if($LASTEXITCODE-ne 0){throw "ValidateNativeBuildMsvcToolsVersion refused the required family $required`: $($familyResult -join ' ')"}
 Write-Host "PASS required MSVC $required family: malformed policy and MSVC $wrongFamily refused, $required.x accepted by the MSBuild guard."
 
 # Independently broken real metadata must not pass because LTO settings are valid.

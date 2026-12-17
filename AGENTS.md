@@ -139,7 +139,8 @@ Keep the boundary explicit:
 - `PluginHost` is process scoped. One instance owns every mapped module, every data source, the single acquisition
   worker, the optional network worker, the started services with their device-lane threads, the host action ring,
   the lazy launch worker, and the JSONL log writer for the whole application, including the dashboard page staged
-  during a swipe. Optional `RedXePluginShutdown` runs once per module at process teardown.
+  during a swipe. Optional `RedXePluginShutdown` runs once per module at process teardown. DxUi-linked modules
+  register with the EXE and stay mapped until checked detach succeeds.
 - A service (`Service.h`) runs without a placed widget: `Application` starts it after the first page is live, feeds it
   host state, drains its host actions on the UI thread, and stops it before the process runtime shuts down. A
   service's device I/O runs only on its host-owned lane, never on a plugin-created thread.

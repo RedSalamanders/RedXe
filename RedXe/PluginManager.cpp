@@ -1328,6 +1328,17 @@ size_t PluginManager::WidgetCount() const noexcept
     return _widgetCount;
 }
 
+void PluginManager::RefreshUserSettings() const noexcept
+{
+    for (size_t index = 0; index < _widgetCount; ++index)
+    {
+        const auto& widget = _widgets[index].widget;
+        wil::com_ptr_nothrow<IRedXeUserSettingsWidget> settings;
+        if (widget && SUCCEEDED(widget.query_to(settings.put())))
+            settings->RefreshUserSettings();
+    }
+}
+
 IRedXeWidget* PluginManager::WidgetAt(size_t index) const noexcept
 {
     return index < _widgetCount ? _widgets[index].widget.get() : nullptr;

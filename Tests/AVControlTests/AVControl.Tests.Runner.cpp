@@ -1,7 +1,10 @@
+#include "AVControl.Tests.DxUiLifetime.h"
 #include "AVControlLayout.h"
 #include "AVControlModel.h"
 #include "Common/FailureReports.h"
 
+#include <DxUi/DxUi.h>
+#include <DxUi/Failure.h>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -282,7 +285,7 @@ void AudioRevisionTests()
 uint32_t RunCoordinatorTests();
 uint32_t RunInventorySelectionTests();
 uint32_t RunAudioBackendTests();
-uint32_t RunModuleTests();
+uint32_t RunModuleTests(const DxUi::Failure::HostServices& services);
 uint32_t RunCameraMediaTests();
 uint32_t RunCameraChannelTests();
 uint32_t RunCameraBridgeTests();
@@ -301,11 +304,6 @@ int wmain(int argc, wchar_t** argv)
     RedXeFailureReports::RouteAwayFromDialogs();
     try
     {
-        if (argc == 3 && std::wstring_view(argv[1]) == L"--measure-native-views")
-        {
-            MeasureNativeViews(argv[2]);
-            return 0;
-        }
         if (argc == 3 && std::wstring_view(argv[1]) == L"--camera-bridge-fixture")
             return RunCameraBridgeChild(argv[2]);
         if (argc == 4 && std::wstring_view(argv[1]) == L"--camera-watchdog-fixture")
@@ -322,32 +320,60 @@ int wmain(int argc, wchar_t** argv)
             BeginStage("watchdog fixture");
             Sleep(INFINITE);
         }
-        if (argc != 1)
-            return 2;
-        runStartedAt = GetTickCount64();
-        runFinished.create(wil::EventOptions::ManualReset);
-        const wil::unique_handle watchdog(CreateThread(nullptr, 0, Watchdog, nullptr, 0, nullptr));
-        if (! watchdog)
-            throw std::runtime_error("the stage watchdog thread could not be created");
-        BeginStage("settings");
-        SettingsTests();
-        BeginStage("gesture and matching");
-        GestureAndMatchingTests();
-        BeginStage("layout");
-        LayoutTests();
-        BeginStage("audio revisions");
-        AudioRevisionTests();
-        Stage("text transport", RunTextTransportTests);
-        Stage("widget text client", RunWidgetTextClientTests);
-        Stage("accessibility host", RunAccessibilityHostTests);
-        Stage("inventory selection", RunInventorySelectionTests);
-        Stage("audio backend", RunAudioBackendTests);
-        Stage("control work queue", RunControlWorkQueueTests);
-        Stage("native views", RunNativeViewTests);
-        Stage("broker", RunBrokerTests);
-        Stage("profile transactions", RunProfileTransactionTests);
-        Stage("coordinator", RunCoordinatorTests);
-        Stage("module", RunModuleTests);
+        // A disconnected view may still have property deliveries using a GIT cookie registered on this STA.
+        // Leave the STA only after every DxUi fixture and the EXE's process hooks have retired. The camera
+        // fixtures below need the main thread back in an uninitialized state for their MTA.
+        wil::unique_handle watchdog;
+        {
+            const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            if (FAILED(apartment))
+                throw std::runtime_error("AV fixtures could not initialize the UI apartment");
+            const auto uninitialize = wil::scope_exit([]() noexcept { CoUninitialize(); });
+            DxUi::Failure::ProcessHooks dxUi;
+            if (FAILED(dxUi.Install([](void*, const DxUi::Failure::Record& record) noexcept
+            {
+                std::fprintf(
+                    stderr, "FAIL DxUi: HRESULT 0x%08lx at %s:%u (%s)\n", static_cast<unsigned long>(record.result), record.file, record.line, record.function);
+                return S_FALSE;
+            })))
+                throw std::runtime_error("AV fixtures could not install the process DxUi reporter");
+            const auto retire = wil::scope_exit([&]() noexcept
+            {
+                DxUi::ShutdownNativeTextInputForCurrentThread();
+                (void)AVControlTests::RetireDxUi([&]() noexcept { return dxUi.Uninstall(); });
+            });
+            if (argc == 3 && std::wstring_view(argv[1]) == L"--measure-native-views")
+            {
+                MeasureNativeViews(argv[2]);
+                return 0;
+            }
+            if (argc != 1)
+                return 2;
+            runStartedAt = GetTickCount64();
+            runFinished.create(wil::EventOptions::ManualReset);
+            watchdog.reset(CreateThread(nullptr, 0, Watchdog, nullptr, 0, nullptr));
+            if (! watchdog)
+                throw std::runtime_error("the stage watchdog thread could not be created");
+            BeginStage("settings");
+            SettingsTests();
+            BeginStage("gesture and matching");
+            GestureAndMatchingTests();
+            BeginStage("layout");
+            LayoutTests();
+            BeginStage("audio revisions");
+            AudioRevisionTests();
+            Stage("text transport", RunTextTransportTests);
+            Stage("widget text client", RunWidgetTextClientTests);
+            Stage("accessibility host", RunAccessibilityHostTests);
+            Stage("inventory selection", RunInventorySelectionTests);
+            Stage("audio backend", RunAudioBackendTests);
+            Stage("control work queue", RunControlWorkQueueTests);
+            Stage("native views", RunNativeViewTests);
+            Stage("broker", RunBrokerTests);
+            Stage("profile transactions", RunProfileTransactionTests);
+            Stage("coordinator", RunCoordinatorTests);
+            Stage("module", [&] { return RunModuleTests(*dxUi.Services()); });
+        }
         Stage("camera media", RunCameraMediaTests);
         Stage("camera channel", RunCameraChannelTests);
         Stage("camera bridge", RunCameraBridgeTests);

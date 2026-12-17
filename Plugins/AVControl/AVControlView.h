@@ -31,6 +31,7 @@ struct ViewCallbacks final
     void (*command)(void*, const ViewCommand&) noexcept           = nullptr;
     void (*requestFrame)(void*) noexcept                          = nullptr;
     HRESULT (*saveProfiles)(void*, const Configuration&) noexcept = nullptr;
+    uint64_t (*nowTickMs)(void*) noexcept                         = [](void*) noexcept -> uint64_t { return GetTickCount64(); };
 };
 
 // Retained public DxUI controls. One instance per tile/raised view; the caller owns the confirmed shared model.
@@ -49,6 +50,8 @@ public:
     // Host-resolved dashboard background (0xRRGGBB) that becomes the theme window surface outside high contrast.
     void SetBackground(uint32_t rgb) noexcept;
     HRESULT Prepare(uint32_t width, uint32_t height, float dpi) noexcept;
+    [[nodiscard]] uint32_t NextFrameDelayMilliseconds(uint64_t now) const noexcept;
+    void RefreshUserSettings() noexcept;
     HRESULT Composite(ID3D11DeviceContext* context, const D3D11_VIEWPORT& viewport) noexcept;
     bool Pointer(const DxUi::PointerEvent& event) noexcept;
     bool Key(UINT key, bool down, UINT modifiers = 0) noexcept;
@@ -94,6 +97,7 @@ public:
 
 private:
     DxUi::EmbeddedHost _view;
+    DxUi::PointerEvent _cancelPointer{DxUi::PointerAction::Cancel};
     ViewCallbacks _callbacks;
     ConfirmedState _state;
     std::array<wchar_t, 128> _profileName{};

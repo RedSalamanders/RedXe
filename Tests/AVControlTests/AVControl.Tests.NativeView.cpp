@@ -146,6 +146,7 @@ struct Commands final
 {
     uint32_t count = 0, frames = 0;
     uint32_t savedCount = 0;
+    uint64_t now        = 10'000;
     bool rejectSave     = false;
     AVControl::Configuration saved;
     AVControl::ViewCommand last;
@@ -568,7 +569,9 @@ uint32_t RunNativeViewTests()
     view.Detach();
 
     // Exercise the actual native controls and callbacks, including typed text and save-only profile semantics.
-    Hr(view.Attach(pool, commands.Callbacks()), "profile view reattaches after device lifetime");
+    auto profileCallbacks      = commands.Callbacks();
+    profileCallbacks.nowTickMs = [](void* context) noexcept { return static_cast<Commands*>(context)->now; };
+    Hr(view.Attach(pool, profileCallbacks), "profile view reattaches after device lifetime");
     view.SetVisible(true);
     auto inventory                       = std::make_unique<Inventory>();
     inventory->state                     = state;
@@ -650,7 +653,26 @@ uint32_t RunNativeViewTests()
     }
     auto* name = dynamic_cast<DxUi::TextField*>(FindAccessible(view.Controls().GetRoot(), L"av.profile.name"));
     Check(name != nullptr, "profile editor exposes public text field");
+    view.Controls().DebugSetCaretBlinkSettingsForTest(DxUi::ControlHost::CaretBlinkSettingsForTest{530, 0});
+    view.RefreshUserSettings();
     view.Controls().SetFocusControl(name);
+    prepare();
+    Check(view.NextFrameDelayMilliseconds(commands.now) == 0, "AV reduced-motion policy keeps a focused editor steady");
+    auto caretFixtureTheme          = DxUi::MakeDefaultThemePalette(true);
+    caretFixtureTheme.reducedMotion = false;
+    view.Controls().SetTheme(caretFixtureTheme);
+    view.Controls().SetFocusControl(nullptr);
+    view.Controls().SetFocusControl(name);
+    prepare();
+    Check(view.NextFrameDelayMilliseconds(commands.now) == 530, "focused profile editor schedules the configured caret deadline");
+    commands.now += 530;
+    prepare();
+    Check(! view.Controls().DebugIsCaretClockVisibleForTest(), "profile preparation advances the caret at its requested deadline");
+    view.Controls().DebugSetCaretBlinkSettingsForTest(DxUi::ControlHost::CaretBlinkSettingsForTest{INFINITE, 0});
+    view.RefreshUserSettings();
+    prepare();
+    Check(view.NextFrameDelayMilliseconds(commands.now) == 0 && view.Controls().DebugIsCaretClockVisibleForTest(),
+          "live settings refresh switches the focused profile to a steady caret");
     Check(view.Key('A', true, MK_CONTROL), "profile name supports select-all keyboard command");
     for (wchar_t character : std::wstring_view(L"Travel"))
         Check(view.Character(character), "profile text input accepted");
@@ -698,7 +720,8 @@ uint32_t RunNativeViewTests()
     previewName(L"Uncommitted device-loss preview");
     // A device-loss rebuild destroys every control/resource but must keep the unsaved name and bindings.
     view.Detach();
-    Hr(view.Attach(pool, commands.Callbacks()), "profile draft reattaches after device loss");
+    Check(view.NextFrameDelayMilliseconds(commands.now) == 0, "detached view retires its requested work");
+    Hr(view.Attach(pool, profileCallbacks), "profile draft reattaches after device loss");
     view.SetVisible(true);
     prepare();
     name = dynamic_cast<DxUi::TextField*>(FindAccessible(view.Controls().GetRoot(), L"av.profile.name"));

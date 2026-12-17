@@ -27,6 +27,20 @@ $script:PackageVcRuntimeRequired = @('msvcp140.dll', 'msvcp140_atomic_wait.dll',
 # the Visual C++ runtime above, they are shipped but have no PDB there and are not part of the symbols ZIP.
 # The pinned Release libcurl links z.dll. A pin that changes the imported name must update the required entry too.
 $script:PackageVcpkgRuntimeBinaries = @('libcurl.dll', 'z.dll', 'yyjson.dll')
+# Keep the package paths the same for source and verified SDK builds. Source license bytes are copied verbatim.
+$script:DxUiSourceNoticeFiles = [ordered]@{
+    'LICENSE.txt'                = 'LICENSE.txt'
+    'WIL-LICENSE.txt'            = 'docs/licenses/WIL.txt'
+    'katex-LICENSE.txt'          = 'docs/licenses/katex.txt'
+    'tomlplusplus-LICENSE.txt'   = 'docs/licenses/tomlplusplus.txt'
+    'libfyaml-LICENSE.txt'       = 'ThirdParty/libfyaml/0.9.4/LICENSE'
+    'libfyaml-xxHash-LICENSE.txt'= 'ThirdParty/libfyaml/0.9.4/LICENSE-xxHash.txt'
+    'Unicode-LICENSE.txt'        = 'docs/licenses/Unicode.txt'
+    'WHATWG-LICENSE.txt'         = 'docs/licenses/WHATWG.txt'
+}
+$script:DxUiNoticeName = 'THIRD-PARTY-NOTICES.md'
+$script:MarkdownLinkPattern = '(\[[^\]]+\]\()([^\s)]+)(\))'
+$script:ExternalNoticeLinkPattern = '^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|#)'
 # The linker commits a PDB and its image within milliseconds of each other, in either order (this repository's Debug
 # output shows the PDB between 0.5 ms before and 6 ms after its image). A PDB older than its binary by more than this
 # was not written by the link that produced the binary.
@@ -129,6 +143,7 @@ function Get-RedXePackageRequiredEntries {
     $entries = [Collections.Generic.List[string]]::new()
     foreach ($name in $script:PackageRootBinaries + $script:PackageInstallerFiles + @('README.txt', 'LICENSE.txt', 'THIRD-PARTY-NOTICES.md', 'RedMonitor-LICENSE.txt')) { $entries.Add($name) }
     foreach ($name in $script:PackageSettingsFiles) { $entries.Add("Settings/$name") }
+    foreach ($name in @($script:DxUiSourceNoticeFiles.Keys) + $script:DxUiNoticeName) { $entries.Add("DxUi-licenses/$name") }
     foreach ($name in (Get-RedXeBundledPluginModules -RepoRoot $RepoRoot) + $script:PackagePluginHelpers) { $entries.Add("Plugins/$name") }
     foreach ($name in $script:PackageVcRuntimeRequired) { $entries.Add($name); $entries.Add("Plugins/$name") }
     return @($entries | Sort-Object -Unique)
@@ -183,6 +198,71 @@ function Copy-RedXePackageFile {
     $parent = Split-Path -Parent $Destination
     if (-not (Test-Path -LiteralPath $parent)) { [void](New-Item -ItemType Directory -Path $parent -Force) }
     Copy-Item -LiteralPath $Source -Destination $Destination -Force
+}
+
+function Stage-RedXeDxUiNotices([string] $RepoRoot, [string] $NoticeDirectory, $DxUiSdkInput) {
+    $hashes = [ordered]@{}
+    if ($null -ne $DxUiSdkInput) {
+        if ($DxUiSdkInput.Closed) { throw 'SDK notice staging requires the active verified reader.' }
+        $source = Join-Path $DxUiSdkInput.SdkRoot 'licenses'
+        Copy-Item -LiteralPath $source -Destination $NoticeDirectory -Recurse
+        foreach ($file in Get-ChildItem -LiteralPath $source -File) {
+            $hashes[$file.Name] = (Get-FileHash -LiteralPath $file.FullName).Hash
+        }
+        return $hashes
+    }
+
+    Import-Module (Join-Path $RepoRoot 'Build/DxUiPaths.psm1') -Scope Local -ErrorAction Stop
+    $pin = (Read-RedXeDxUiLock -LockFile (Join-Path $RepoRoot 'Dependencies/DxUi.lock.json')).commit
+    $source = Get-DxUiSourcePath -DependencyRoot (Join-Path $RepoRoot '.build/dependencies/DxUi') -Commit $pin
+    $sourceCommit = & git -C $source rev-parse HEAD
+    if ($LASTEXITCODE -ne 0 -or $sourceCommit -cne $pin) {
+        throw "The DxUi notice checkout does not match the production pin $pin."
+    }
+    $noticeInputs = @($script:DxUiSourceNoticeFiles.Values) + $script:DxUiNoticeName
+    $noticeChanges = & git -C $source status --porcelain --untracked-files=no -- @noticeInputs
+    if ($LASTEXITCODE -ne 0 -or $noticeChanges) {
+        throw "The pinned DxUi notices contain local changes under $source."
+    }
+    $licenseLinks = @{}
+    foreach ($name in $script:DxUiSourceNoticeFiles.Keys) {
+        $relative = $script:DxUiSourceNoticeFiles[$name]
+        $file = Join-Path $source $relative
+        $hashes[$name] = (Get-FileHash -LiteralPath $file).Hash
+        Copy-RedXePackageFile $file (Join-Path $NoticeDirectory $name)
+        $licenseLinks[$relative] = $name
+    }
+    $notice = [IO.File]::ReadAllText((Join-Path $source $script:DxUiNoticeName))
+    $notice = [regex]::Replace($notice, $script:MarkdownLinkPattern, [Text.RegularExpressions.MatchEvaluator]{
+        param($match)
+        $target = $match.Groups[2].Value
+        if ($target -match $script:ExternalNoticeLinkPattern) { return $match.Value }
+        $replacement = if ($licenseLinks.ContainsKey($target)) { $licenseLinks[$target] }
+                       else { "https://github.com/RedSalamanders/DxUi/blob/$pin/$target" }
+        return $match.Groups[1].Value + $replacement + $match.Groups[3].Value
+    })
+    $projected = Join-Path $NoticeDirectory $script:DxUiNoticeName
+    [IO.File]::WriteAllText($projected, $notice, [Text.UTF8Encoding]::new($false))
+    $hashes[$script:DxUiNoticeName] = (Get-FileHash -LiteralPath $projected).Hash
+    return $hashes
+}
+
+function Assert-RedXeDxUiNotices([string] $NoticeDirectory, [Collections.IDictionary] $ExpectedHashes) {
+    $notice = [IO.File]::ReadAllText((Join-Path $NoticeDirectory $script:DxUiNoticeName))
+    foreach ($match in [regex]::Matches($notice, $script:MarkdownLinkPattern)) {
+        $target = $match.Groups[2].Value
+        if ($target -match $script:ExternalNoticeLinkPattern) { continue }
+        if ($target -cnotin @($script:DxUiSourceNoticeFiles.Keys) -or
+            -not (Test-Path -LiteralPath (Join-Path $NoticeDirectory $target) -PathType Leaf)) {
+            throw "Packaged DxUi notice has an unresolved license link: $target"
+        }
+    }
+    if ($null -ne $ExpectedHashes) {
+        foreach ($name in $ExpectedHashes.Keys) {
+            $actual = (Get-FileHash -LiteralPath (Join-Path $NoticeDirectory $name)).Hash
+            if ($actual -cne $ExpectedHashes[$name]) { throw "Packaged DxUi notice bytes differ for $name." }
+        }
+    }
 }
 
 function New-RedXePackageReadme {
@@ -309,37 +389,7 @@ function New-RedXePortablePackage {
         foreach ($name in $script:PackageInstallerFiles) { Copy-RedXePackageFile (Join-Path $RepoRoot "Installer\$name") (Join-Path $staging $name) }
         Copy-RedXePackageFile (Join-Path $RepoRoot 'LICENSE.txt') (Join-Path $staging 'LICENSE.txt')
         Copy-RedXePackageFile (Join-Path $RepoRoot 'THIRD-PARTY-NOTICES.md') (Join-Path $staging 'THIRD-PARTY-NOTICES.md')
-        $noticeDirectory = Join-Path $staging 'DxUi-licenses'
-        if ($null -ne $DxUiSdkInput) {
-            if ($DxUiSdkInput.Closed) { throw 'SDK notice staging requires the active verified reader.' }
-            Copy-Item -LiteralPath (Join-Path $DxUiSdkInput.SdkRoot 'licenses') -Destination $noticeDirectory -Recurse
-        } else {
-            Import-Module (Join-Path $RepoRoot 'Build/DxUiPaths.psm1') -Scope Local -ErrorAction Stop
-            $pin = (Get-Content -LiteralPath (Join-Path $RepoRoot 'Dependencies/DxUi.lock.json') -Raw | ConvertFrom-Json).commit
-            $dxuiSource = Get-DxUiSourcePath -DependencyRoot (Join-Path $RepoRoot '.build/dependencies/DxUi') -Commit $pin
-            $notices = [ordered]@{
-                'LICENSE.txt'                = 'LICENSE.txt'
-                'THIRD-PARTY-NOTICES.md'      = 'THIRD-PARTY-NOTICES.md'
-                'katex.txt'                  = 'docs/licenses/katex.txt'
-                'rapidyaml.txt'              = 'docs/licenses/rapidyaml.txt'
-                'rapidyaml-bundled.txt'      = 'docs/licenses/rapidyaml-bundled.txt'
-                'tomlplusplus.txt'           = 'docs/licenses/tomlplusplus.txt'
-                'unicode.txt'                = 'ThirdParty/Unicode/17.0.0/LICENSE.txt'
-                'whatwg.txt'                 = 'ThirdParty/Markdown/whatwg-2026-10-18/LICENSE.txt'
-            }
-            $sourceCommit = & git -C $dxuiSource rev-parse HEAD
-            if ($LASTEXITCODE -ne 0 -or $sourceCommit -cne $pin) {
-                throw "The DxUi notice checkout does not match the production pin $pin."
-            }
-            $noticeChanges = & git -C $dxuiSource status --porcelain --untracked-files=no -- @($notices.Values)
-            if ($LASTEXITCODE -ne 0 -or $noticeChanges) {
-                throw "The pinned DxUi notices contain local changes under $dxuiSource."
-            }
-            [void][IO.Directory]::CreateDirectory($noticeDirectory)
-            foreach ($name in $notices.Keys) {
-                Copy-RedXePackageFile (Join-Path $dxuiSource $notices[$name]) (Join-Path $noticeDirectory $name)
-            }
-        }
+        $dxUiNoticeHashes = Stage-RedXeDxUiNotices $RepoRoot (Join-Path $staging 'DxUi-licenses') $DxUiSdkInput
         # The vendored file is the whole RedSalamander licence with notices for components RedXe does not ship; the
         # package carries only the client's MIT section, and packaging fails unless that section is found exactly once.
         [IO.File]::WriteAllText((Join-Path $staging 'RedMonitor-LICENSE.txt'),
@@ -354,7 +404,8 @@ function New-RedXePortablePackage {
         [IO.Compression.ZipFile]::CreateFromDirectory($staging, $stagedZip, [IO.Compression.CompressionLevel]::Optimal, $false)
         try {
             $smokeHash = (Get-FileHash -LiteralPath $stagedZip -Algorithm SHA256).Hash.ToLowerInvariant()
-            $smoke = Test-RedXePortablePackage -RepoRoot $RepoRoot -ZipPath $stagedZip -Platform $Platform -Version $version -SkipExecution:$SkipExecution
+            $smoke = Test-RedXePortablePackage -RepoRoot $RepoRoot -ZipPath $stagedZip -Platform $Platform -Version $version -SkipExecution:$SkipExecution `
+                -ExpectedDxUiNoticeHashes $dxUiNoticeHashes
             Move-Item -LiteralPath $stagedZip -Destination $zipPath -Force
         } finally {
             if (Test-Path -LiteralPath $stagedZip) { Remove-Item -LiteralPath $stagedZip -Force }
@@ -397,7 +448,8 @@ function Test-RedXePortablePackage {
         [Parameter(Mandatory)][string] $ZipPath,
         [Parameter(Mandatory)][ValidateSet('x64', 'ARM64')][string] $Platform,
         [string] $Version,
-        [switch] $SkipExecution
+        [switch] $SkipExecution,
+        [Collections.IDictionary] $ExpectedDxUiNoticeHashes
     )
     if (-not (Test-Path -LiteralPath $ZipPath -PathType Leaf)) { throw "Package not found: $ZipPath" }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -422,6 +474,7 @@ function Test-RedXePortablePackage {
         }
         # The RedMonitor notice is the client's MIT section alone, never the vendored file's third-party notices.
         Assert-RedXeRedMonitorLicenseNotice -Path (Join-Path $extraction 'RedMonitor-LICENSE.txt')
+        Assert-RedXeDxUiNotices (Join-Path $extraction 'DxUi-licenses') $ExpectedDxUiNoticeHashes
         $hostArchitecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
         $canExecute = ($Platform -eq 'x64' -and $hostArchitecture -in @('X64', 'Arm64')) -or ($Platform -eq 'ARM64' -and $hostArchitecture -eq 'Arm64')
         if ($SkipExecution -or -not $canExecute) {

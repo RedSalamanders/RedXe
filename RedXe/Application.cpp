@@ -5,6 +5,7 @@
 #include "HostActionCatalog.h"
 #include "HostActions.h"
 #include "PointerCancellation.h"
+#include <DxUi/Failure.h>
 #include <UIAutomation.h>
 
 #include "CrashHandler.h"
@@ -4939,6 +4940,12 @@ HRESULT Application::ForwardInteractivePointer(
         return S_FALSE;
     }
 
+    if (phase == RedXePointerPhaseCancel && _interactivePointer.HasWidget())
+    {
+        pointerId = _interactivePointer.pointerId;
+        kind      = _interactivePointer.kind;
+    }
+
     const auto send = [&](size_t index, float localX, float localY) noexcept -> HRESULT
     {
         IRedXeInteractiveWidget* widget = _dashboardHost->InteractiveWidgetAt(index);
@@ -5411,6 +5418,7 @@ void Application::RefreshTextServices(bool layoutPrepared) noexcept
     {
         if (! _textServices)
         {
+            const DxUi::Failure::Scope constructTextServices;
             auto service = std::make_unique<DxUi::TextInputServices>();
             if (FAILED(service->Attach(_window.get())))
                 return;
@@ -6563,6 +6571,10 @@ LRESULT Application::HandleMessage(HWND window, UINT message, WPARAM wParam, LPA
             CheckDeviceAdapter();
             break;
         case WM_SETTINGCHANGE:
+            if (_pluginManager)
+                _pluginManager->RefreshUserSettings();
+            if (_transitionPluginManager)
+                _transitionPluginManager->RefreshUserSettings();
             if (_dockActive && wParam == SPI_SETWORKAREA && ! DockReservesWorkArea())
             {
                 // Another bar or the taskbar changed the work area an overlay dock hugs. A reserving bar or autohide strip

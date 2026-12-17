@@ -1,10 +1,13 @@
 #include "AVControl.Tests.AccessibilityTestHelpers.h"
 #include "AVControl.Tests.Contract.h"
+#include "AVControl.Tests.DxUiLifetime.h"
 #include "AVControlDiagnostics.h"
 #include "AVControlLayout.h"
+#include "AVControlSettings.h"
 #include "Common/PlugInterfaces/FactoryImpl.h"
 #include "Common/PlugInterfaces/Widget.h"
 #include "RedXe/AccessibilityHost.h"
+#include <DxUi/Failure.h>
 #include <filesystem>
 #include <stdexcept>
 #include <thread>
@@ -133,7 +136,7 @@ public:
 #pragma warning(pop)
 
 } // namespace
-uint32_t RunModuleTests()
+uint32_t RunModuleTests(const DxUi::Failure::HostServices& services)
 {
     checks                  = 0;
     const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -169,7 +172,28 @@ uint32_t RunModuleTests()
 // Owner: RedXe maintainers; review: 2027-01-31.
 #pragma warning(suppress : 4191)
     auto snapshot = reinterpret_cast<decltype(&RedXeAVControlTestSnapshot)>(GetProcAddress(module.get(), "RedXeAVControlTestSnapshot"));
-    Check(create && enumerate && contract && shutdown && synthetic && snapshot, "AV module exposes required factory and explicit synthetic fixture exports");
+// Named exports are bound to their declared plugin ABI; GetProcAddress erases that type.
+// Owner: RedXe maintainers; review: 2027-01-31.
+#pragma warning(suppress : 4191)
+    auto attachDxUi = reinterpret_cast<RedXeAttachDxUiFn>(GetProcAddress(module.get(), kRedXeAttachDxUiExport));
+#pragma warning(suppress : 4191)
+    auto detachDxUi = reinterpret_cast<RedXeDetachDxUiFn>(GetProcAddress(module.get(), kRedXeDetachDxUiExport));
+    Check(create && enumerate && contract && shutdown && synthetic && snapshot && attachDxUi && detachDxUi,
+          "AV module exposes factory, DxUi registration and synthetic fixture exports");
+    const RedXeDxUiHostServices accepted{sizeof(RedXeDxUiHostServices), DxUi::Failure::ProtocolVersion, &services};
+    const RedXeDxUiHostServices staleProtocol{sizeof(RedXeDxUiHostServices), 1, &services};
+    const RedXeDxUiHostServices staleSize{0, DxUi::Failure::ProtocolVersion, &services};
+    Check(attachDxUi(nullptr) == E_POINTER && attachDxUi(&staleProtocol) == E_INVALIDARG && attachDxUi(&staleSize) == E_INVALIDARG,
+          "AV DLL refuses absent and incompatible failure host records");
+    {
+        wil::com_ptr_nothrow<IRedXeWidgetProvider> refused;
+        Check(create(__uuidof(IRedXeWidgetProvider), nullptr, nullptr, AVControl::PluginId, refused.put_void()) == HRESULT_FROM_WIN32(ERROR_INVALID_STATE) &&
+                  ! refused,
+              "AV factory refuses construction before module registration");
+    }
+    Check(attachDxUi(&accepted) == S_OK, "AV DLL registers against the test EXE table");
+    auto detachOnExit = wil::scope_exit([&]() noexcept { (void)AVControlTests::RetireDxUi(detachDxUi); });
+    Check(attachDxUi(&accepted) == S_FALSE, "AV DLL registration is idempotent");
     Check(synthetic(TRUE) == S_OK, "DLL fixture explicitly selects synthetic devices before provider construction");
 // Named export is bound to its declared Windows/plugin ABI; GetProcAddress erases that type.
 // Owner: RedXe maintainers; review: 2027-01-31.
@@ -189,6 +213,8 @@ uint32_t RunModuleTests()
     wil::com_ptr_nothrow<IRedXeInteractiveWidget> input;
     wil::com_ptr_nothrow<IRedXeRaisedWidget> raised;
     wil::com_ptr_nothrow<IRedXeKeyboardWidget> keyboard;
+    wil::com_ptr_nothrow<IRedXeScheduledWidget> scheduled;
+    wil::com_ptr_nothrow<IRedXeUserSettingsWidget> userSettings;
     wil::com_ptr_nothrow<IRedXeTextInputWidget> textInput;
     wil::com_ptr_nothrow<IRawElementProviderSimple> retainedProvider;
     const auto releaseModuleObjects = [&]
@@ -203,6 +229,8 @@ uint32_t RunModuleTests()
         if (secondGpu)
             secondGpu->OnDeviceLost();
         textInput.reset();
+        scheduled.reset();
+        userSettings.reset();
         keyboard.reset();
         raised.reset();
         input.reset();
@@ -313,7 +341,8 @@ uint32_t RunModuleTests()
     Check(wrongThread == RPC_E_WRONG_THREAD, "AV diagnostics reject off-UI-thread view access");
     Check(widget.query_to(gpu.put()) == S_OK && widget.query_to(prepare.put()) == S_OK && widget.query_to(input.put()) == S_OK &&
               widget.query_to(raised.put()) == S_OK && widget.query_to(keyboard.put()) == S_OK && widget.query_to(textInput.put()) == S_OK &&
-              second.query_to(secondGpu.put()) == S_OK && second.query_to(secondPrepare.put()) == S_OK,
+              second.query_to(secondGpu.put()) == S_OK && second.query_to(secondPrepare.put()) == S_OK && widget.query_to(scheduled.put()) == S_OK &&
+              widget.query_to(userSettings.put()) == S_OK,
           "AV advertises its supported generic mechanisms");
     {
         wil::com_ptr_nothrow<IUnknown> identity, sibling;
@@ -346,6 +375,10 @@ uint32_t RunModuleTests()
     Check(probe(&repeated) == S_OK && repeated.preparations == statistics.preparations && repeated.composites == statistics.composites &&
               repeated.surfaceAllocations == statistics.surfaceAllocations,
           "AV diagnostic queries do not prepare, composite or allocate a surface");
+    uint32_t idleDelay = 99;
+    Check(scheduled->GetNextFrameDelayMilliseconds(&idleDelay) == S_FALSE && idleDelay == 0, "prepared reduced-motion tile requests no idle wake");
+    userSettings->RefreshUserSettings();
+    Check(scheduled->GetNextFrameDelayMilliseconds(&idleDelay) == S_FALSE && idleDelay == 0, "settings refresh leaves an idle tile event-blocked");
     host.Drain();
     Check(host.runs == 1, "two live AV instances share one backend observation");
     Check(SUCCEEDED(prepare->Prepare(&preparation)), "AV applies acknowledged model during preparation");
@@ -369,6 +402,41 @@ uint32_t RunModuleTests()
         event.phase = RedXePointerPhaseUp;
         return input->OnPointer(&event);
     };
+    const auto cancelSliders = [&](uint32_t view, uint32_t width, uint32_t height)
+    {
+        const auto slider = AVControl::LayoutLive(static_cast<float>(width), static_cast<float>(height)).sliders[0];
+        constexpr std::array kinds{RedXePointerKindMouse, RedXePointerKindTouch, RedXePointerKindPen};
+        uint32_t contact = 10;
+        for (const uint32_t kind : kinds)
+        {
+            RedXePointerEvent event{sizeof(RedXePointerEvent),
+                                    ++contact,
+                                    kind,
+                                    RedXePointerPhaseDown,
+                                    slider.x + slider.width * 0.65f,
+                                    slider.y + slider.height / 2,
+                                    view,
+                                    width,
+                                    height,
+                                    96};
+            Check(input->OnPointer(&event) == RedXePointerCapture, "AV slider captures mouse, touch and pen in both views");
+            event.phase = RedXePointerPhaseMove;
+            event.x -= 8.0f;
+            Check(input->OnPointer(&event) == S_OK, "AV slider processes movement from the captured contact");
+            event.phase = RedXePointerPhaseCancel;
+            Check(input->OnPointer(&event) == S_OK, "AV slider cancels the captured contact without committing");
+        }
+    };
+    cancelSliders(0, 640, 360);
+    Check(raised->SetRaised(TRUE) == S_OK, "host raises live view for contact cancellation fixture");
+    preparation.raisedWidthPixels  = 1280;
+    preparation.raisedHeightPixels = 720;
+    Check(SUCCEEDED(prepare->Prepare(&preparation)), "live overlay prepares before contact cancellation");
+    cancelSliders(1, 1280, 720);
+    Check(raised->SetRaised(FALSE) == S_OK, "host dismisses live overlay after contact cancellation");
+    preparation.raisedWidthPixels = preparation.raisedHeightPixels = 0;
+    Check(SUCCEEDED(prepare->Prepare(&preparation)), "tile remains prepared after cancellation and dismissal");
+    Check(! host.pending, "cancelled slider gestures queue no device work");
     Check(click(layout.toggles[0]) == S_OK, "DLL output mute handles committed touch");
     {
         // Vertical wheel samples reach DxUi (declined here: the tile has nothing scrollable under this point);
@@ -434,6 +502,7 @@ uint32_t RunModuleTests()
     Check(raised->SetRaised(FALSE) == S_OK, "keyboard chooser can dismiss");
     preparation.raisedWidthPixels = preparation.raisedHeightPixels = 0;
     (void)prepare->Prepare(&preparation);
+    Check(scheduled->GetNextFrameDelayMilliseconds(&idleDelay) == S_FALSE && idleDelay == 0, "dismissed chooser leaves no animation wake");
     const auto beforeIdle = host.frames.load();
     for (uint32_t i = 0; i < 100; ++i)
         draw(0);
@@ -585,9 +654,24 @@ uint32_t RunModuleTests()
     }
     shutdown();
     cleanup.release();
-    module.reset();
+    Check(detachDxUi() == HRESULT_FROM_WIN32(ERROR_BUSY), "retained UIA client keeps the DLL registration busy");
     VARIANT retired{};
     Check(retainedProvider && retainedProvider->GetPropertyValue(UIA_NamePropertyId, &retired) == UIA_E_ELEMENTNOTAVAILABLE && retired.vt == VT_EMPTY,
-          "DLL disconnected provider remains callable after plugin shutdown and loader-owner release");
+          "DLL disconnected provider remains callable until the client releases it");
+    retainedProvider.reset();
+    Check(AVControlTests::RetireDxUi(detachDxUi) == S_OK && detachDxUi() == S_FALSE, "released UIA client allows idempotent module detach");
+    detachOnExit.release();
+    module.reset();
+    Check(! GetModuleHandleW(L"AVControl.dll"), "registered DLL can unload after provider retirement");
+    module.reset(LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32));
+    Check(bool(module), "AV DLL reloads after registration teardown");
+// Named exports are bound to their declared plugin ABI; GetProcAddress erases that type.
+// Owner: RedXe maintainers; review: 2027-01-31.
+#pragma warning(suppress : 4191)
+    attachDxUi = reinterpret_cast<RedXeAttachDxUiFn>(GetProcAddress(module.get(), kRedXeAttachDxUiExport));
+#pragma warning(suppress : 4191)
+    detachDxUi = reinterpret_cast<RedXeDetachDxUiFn>(GetProcAddress(module.get(), kRedXeDetachDxUiExport));
+    Check(attachDxUi && detachDxUi && attachDxUi(&accepted) == S_OK && AVControlTests::RetireDxUi(detachDxUi) == S_OK,
+          "reloaded DLL accepts a fresh server registration");
     return checks;
 }

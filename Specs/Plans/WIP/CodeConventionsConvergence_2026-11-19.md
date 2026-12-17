@@ -61,8 +61,12 @@ Prepared: 2026-11-19, after the 155-line reformat (#108).
 
 ## API 6 receiving work
 
-- Select a qualified exact API 6 revision under D20. Apply the public consumer ABI and failure-host changes
-  (H-01 and H-02) and the shared logging and posted-payload interfaces (H-05 and H-14) where RedXe uses them.
+- The selected DxUi API 6 commit `f967fdff` passed producer native Release qualification on x64 and ARM64. The
+  RedXe adapters use protocol 2 and the required clock. Per-contact IDs are mapped when producer headers expose
+  them. The qualified pin carries device kind, with RedXe's existing single-contact dashboard arbitration.
+- Qualify the public consumer ABI and failure host (H-01 and H-02), focused and idle AV timing, live user settings,
+  shutdown with retained providers, and touch, pen and mouse in both AV views. Verify the shared logging and
+  posted-payload interfaces (H-05 and H-14) where RedXe uses them.
 - Adopt the producer's compatible restore and provenance tooling, pinned native build policy, neutral triplet
   property and MSVC family guard. Preserve the public RedXe commands and documented profile exceptions. Bind the
   archive, headers and policy to the same commit. [DxUi consumption contract](https://github.com/RedSalamanders/DxUi/blob/main/Specs/Build/Build_ToolchainAndConsumption.md) ·

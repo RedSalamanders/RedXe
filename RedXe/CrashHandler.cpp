@@ -286,11 +286,11 @@ void WriteMarkerFile(const wchar_t* dumpPath) noexcept
     }
 }
 
-void WriteDumpAndMarker(EXCEPTION_POINTERS* exceptionPointers) noexcept
+HRESULT WriteDumpAndMarker(EXCEPTION_POINTERS* exceptionPointers) noexcept
 {
     if (! g_pathsReady.load(std::memory_order_acquire))
     {
-        return;
+        return E_FAIL;
     }
     const DWORD thread = GetCurrentThreadId();
     DWORD owner{};
@@ -300,7 +300,7 @@ void WriteDumpAndMarker(EXCEPTION_POINTERS* exceptionPointers) noexcept
         {
             static_cast<void>(WaitForSingleObject(g_dumpFinished.get(), 10000));
         }
-        return;
+        return E_FAIL;
     }
     const auto completed = wil::scope_exit([]() noexcept
     {
@@ -309,28 +309,29 @@ void WriteDumpAndMarker(EXCEPTION_POINTERS* exceptionPointers) noexcept
     });
     if (! g_miniDumpWriteDump || ! BuildDumpPath(g_dumpPath))
     {
-        return;
+        return E_FAIL;
     }
 
     // Keep an exclusive writer open until the report and marker are finished, so retention cannot split the pair.
     wil::unique_hfile dump{CreateFileW(g_dumpPath, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)};
     if (! dump)
-        return;
+        return E_FAIL;
     if (! WriteMiniDumpFile(dump.get(), exceptionPointers))
     {
         dump.reset();
         (void)DeleteFileW(g_dumpPath);
-        return;
+        return E_FAIL;
     }
     if (ReplacePathExtension(g_dumpPath, L".txt"))
     {
         static_cast<void>(WriteCrashReportFile(g_dumpPath, exceptionPointers));
         if (! ReplacePathExtension(g_dumpPath, L".dmp"))
         {
-            return;
+            return E_FAIL;
         }
     }
     WriteMarkerFile(g_dumpPath);
+    return S_OK;
 }
 
 // The recursion is deliberate: this exists only behind --crash-test-stack-overflow.
@@ -354,13 +355,13 @@ __declspec(noinline) ULONG_PTR ConsumeStackUntilOverflow() noexcept
 
 LONG WINAPI UnhandledExceptionFilterThunk(EXCEPTION_POINTERS* exceptionPointers) noexcept
 {
-    WriteDumpAndMarker(exceptionPointers);
+    (void)WriteDumpAndMarker(exceptionPointers);
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
 [[noreturn]] void TerminateProcessAfterDump() noexcept
 {
-    WriteDumpAndMarker(nullptr);
+    (void)WriteDumpAndMarker(nullptr);
     TerminateProcess(GetCurrentProcess(), static_cast<UINT>(kCrashExitCode));
     __assume(false);
 }
@@ -553,9 +554,14 @@ bool TakePendingNotice(bool interactive, wchar_t (&dumpPath)[kCrashNoticePathCap
     return true;
 }
 
+HRESULT WriteFailureDump(EXCEPTION_POINTERS* exceptionPointers) noexcept
+{
+    return WriteDumpAndMarker(exceptionPointers);
+}
+
 int WriteDumpForException(EXCEPTION_POINTERS* exceptionPointers) noexcept
 {
-    WriteDumpAndMarker(exceptionPointers);
+    (void)WriteDumpAndMarker(exceptionPointers);
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
