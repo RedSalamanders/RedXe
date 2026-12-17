@@ -4,6 +4,12 @@ Entries are generated from [Changes](Changes/README.md). Existing release notes 
 
 ## Unreleased
 
+- Adopt the producer-qualified DxUi API 6 pin. AV Control now refreshes live Windows input settings in both views,
+  routes requested view work through the dashboard wait, and drains retained UI Automation providers before DLL
+  unload. Portable packages include the pinned libfyaml and xxHash license texts. Full RedXe platform and physical
+  input qualification remains open.
+  The AV Control tests keep the UI thread available until accessibility callbacks release the DLL and the test reporter.
+- Open the active RedXe settings from the titled window menu or use **Edit settings** under **Tasks** on the Windows taskbar.
 - Keep shared WinGet installer metadata at the manifest root and use the exact GitHub release date for native installation checks and submission.
 - Resume the release from its existing version PR after a shared engine pin update. Read the verified merge commit from GitHub's current pull request events.
 - Add the shared release picker and action for RedXe. The version PR precedes qualification, and the operator can publish the qualified ZIPs with or without a WinGet submission.
