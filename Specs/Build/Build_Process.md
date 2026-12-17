@@ -60,6 +60,11 @@ Studio folders. `build.ps1` passes its choice to both scripts as `-MSBuildPath`;
 one. The vcpkg overlay triplets and the DxUi identity files therefore do not depend on which entrypoint ran last
 ([`Core_DxUiIntegration.md`](../Core/Core_DxUiIntegration.md)).
 
+Run `./restore.ps1 -Platform <architecture> -Configuration <profile>` to prepare RedXe and pinned
+DxUi dependencies. The defaults are x64 and Debug. ASan Debug restores the instrumented RedXe triplet.
+When dependency preparation or compilation fails, `build.ps1` prints a copyable
+`./restore.ps1` command for the selected platform and configuration alongside the original error.
+
 `Build/VcpkgRestore.psm1` reads the product pins and uses the pinned engine to restore the complete sources.
 `vcpkg-tool.json` selects the executable checkout
 at `.build/vcpkg-tool`; the independent manifest `builtin-baseline` selects `.build/vcpkg-registry`, including its
