@@ -266,6 +266,10 @@ else {
 
 } catch {
     $sdkFailure=$_
+    if (-not $Clean) {
+        Write-Host "If dependencies need to be restored, run this command from the repository root."
+        Write-Host "  ./restore.ps1 -Platform $Platform -Configuration '$Configuration'"
+    }
     if($sdkProvenanceWritten){
         try{Remove-Item -LiteralPath (Join-Path $repoRoot ".build/$Platform/$Configuration/DxUi.provenance.json") -ErrorAction Stop}
         catch{Write-Warning ('Failed SDK provenance cleanup also failed: '+$_.Exception.Message)}
