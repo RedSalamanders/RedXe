@@ -18,6 +18,7 @@
   "Tests/AVControlTests/AVControl.Tests.CameraMedia.cpp",
   "Tests/AVControlTests/AVControl.Tests.ControlWorkQueue.cpp",
   "Tests/AVControlTests/AVControl.Tests.Coordinator.cpp",
+  "Tests/AVControlTests/AVControl.Tests.DxUiLifetime.h",
   "Tests/AVControlTests/AVControl.Tests.InventorySelection.cpp",
   "Tests/AVControlTests/AVControl.Tests.Module.cpp",
   "Tests/AVControlTests/AVControl.Tests.NativeView.cpp",

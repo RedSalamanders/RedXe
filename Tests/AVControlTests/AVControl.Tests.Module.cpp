@@ -8,6 +8,7 @@
 #include "Common/PlugInterfaces/Widget.h"
 #include "RedXe/AccessibilityHost.h"
 #include <DxUi/Failure.h>
+#include <cstdio>
 #include <filesystem>
 #include <stdexcept>
 #include <thread>
@@ -26,6 +27,7 @@ LRESULT CALLBACK AccessibilityFixtureProcedure(HWND window, UINT message, WPARAM
 uint32_t checks = 0;
 void Check(bool condition, const char* description)
 {
+    std::fprintf(stderr, "AVControl module: %s\n", description);
     ++checks;
     if (! condition)
         throw std::runtime_error(description);
