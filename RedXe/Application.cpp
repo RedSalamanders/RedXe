@@ -6704,6 +6704,10 @@ LRESULT Application::HandleMessage(HWND window, UINT message, WPARAM wParam, LPA
             }
             return TRUE;
         case WM_TIMECHANGE:
+            if (_pluginManager)
+                _pluginManager->RefreshUserSettings();
+            if (_transitionPluginManager)
+                _transitionPluginManager->RefreshUserSettings();
             ClearScheduledFrameDeadline();
             _frameInvalidated = true;
             return 0;

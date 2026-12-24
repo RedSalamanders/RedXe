@@ -660,15 +660,17 @@ cost except while the clock is raised next to a continuous widget, and `glowPerc
 The measured Desk Clock is also an accepted bounded low-cadence `IRedXeGpuWidget`. One static instance uses two
 draws and 40 submitted instances; its configured 250–800 ms split-flap burst uses two draws and 46 submitted
 instances. It maps one 400-byte provider-shared constant buffer only when cached visual state changes, uses one
-1024×1024 single-channel atlas, and owns no instance-offset buffers, timer, worker, HWND,
+1024×1024 or 2048×2048 single-channel atlas, and owns no instance-offset buffers, timer, worker, HWND,
 off-screen target, or shader compiler. It wakes at one second boundaries and requests presentation-paced frames only
 while the flap moves. This second measured clock remains within the immediate-context mechanism and does not justify a
 host primitive-batching IID; a materially larger family still requires aggregate measurement and review.
 
-The Desk Clock atlas is 1 MiB and shared once per provider/device. The system32 DirectWrite module and an isolated
-factory rasterize its bounded glyph set from an in-box Windows font only during transactional device-resource
-initialization; the module handle, factory, font faces, analysis objects, temporary CPU coverage, and system-font
-collection references do not survive initialization. The larger atlas preserves native contours at the target display
+The Desk Clock atlas stays under 1.5 MiB at the base tier and under 6 MiB at the larger tier, including mip levels.
+Attached widgets on the same provider and device share one atlas until the last widget detaches. The system32
+DirectWrite module and an isolated factory rasterize its bounded glyph set from an in-box Windows font only during transactional device-resource
+initialization or a tier change in a size notification. The module handle, factory, font faces, analysis objects,
+temporary CPU coverage, and system-font collection references are released before returning. The larger atlas
+preserves native contours at the target display
 while keeping inactive discovery and the steady path free of font work, frame uploads, additional draws, allocations,
 state changes, and wake-ups.
 
@@ -981,7 +983,7 @@ remain with the AV owner.
   shared immutable resources, and complete device-loss teardown.
 - Desk Clock validation additionally proves deterministic rollover phases, changed-tile-only animation with every
   unchanged tile visible and pixel-stable, 40/46 static/active instance bounds, two draws in either state, one 400-byte
-  upload only on visual change, zero steady render allocations, one shared 1 MiB DirectWrite-rasterized atlas, no
+  upload only on visual change, zero steady render allocations, one shared bounded DirectWrite-rasterized atlas, no
   persistent DirectWrite or runtime shader/image dependencies, a five-minute scheduled flip soak with stable resources
   and hidden zero work, and complete device-loss teardown.
   Compatible card, moving-face and glyph work MUST preserve the original primitive order in one instanced draw,

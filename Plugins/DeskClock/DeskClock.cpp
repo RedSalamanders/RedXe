@@ -198,7 +198,7 @@ static_assert(kGlyphAtlasMaximumBytes < 6U * 1024U * 1024U);
 inline constexpr float kDateBaselineX = 4.0f;
 
 std::atomic<uint32_t> gTargetSizeChangeCount{0};
-std::atomic<uint32_t> gLiveAtlasScale{1};
+std::atomic<uint32_t> gLiveLargeAtlasCount{0};
 std::atomic<uint32_t> gLiveProviderCount{0};
 std::atomic<uint32_t> gLiveWidgetCount{0};
 std::atomic<uint32_t> gLiveDeviceResourceSetCount{0};
@@ -806,14 +806,17 @@ public:
         Reset();
     }
 
-    [[nodiscard]] HRESULT Initialize(ID3D11Device* device) noexcept
+    [[nodiscard]] HRESULT Acquire(ID3D11Device* device) noexcept
     {
         if (! device)
         {
             return E_POINTER;
         }
-        if (_deviceIdentity == device && _constantBuffer)
+        if (_deviceIdentity)
         {
+            if (_deviceIdentity != device)
+                return E_UNEXPECTED;
+            ++_atlasUsers.front();
             return S_OK;
         }
 
@@ -930,7 +933,6 @@ public:
             return result;
         }
 
-        Reset();
         _deviceIdentity         = device;
         _backgroundVertexShader = std::move(backgroundVertexShader);
         _backgroundPixelShader  = std::move(backgroundPixelShader);
@@ -947,6 +949,7 @@ public:
         _atlasScale             = glyphAtlas.scale;
         _dateAdvances           = glyphAtlas.dateAdvances;
         _dateSpaceAdvance       = glyphAtlas.dateSpaceAdvance;
+        _atlasUsers.front()     = 1;
         gLiveDeviceResourceSetCount.fetch_add(1, std::memory_order_relaxed);
         return S_OK;
     }
@@ -965,6 +968,33 @@ public:
         return _dateSpaceAdvance;
     }
 
+    [[nodiscard]] uint32_t AtlasEdgePixels() const noexcept
+    {
+        return kGlyphAtlasSize * _atlasScale;
+    }
+
+    [[nodiscard]] HRESULT UpdateAtlasRequest(uint32_t previousScale, uint32_t requestedScale) noexcept
+    {
+        auto users = _atlasUsers;
+        --users[previousScale - 1];
+        ++users[requestedScale - 1];
+        const HRESULT result = EnsureAtlasScale(users.back() != 0 ? kGlyphAtlasMaxScale : 1U);
+        if (SUCCEEDED(result))
+            _atlasUsers = users;
+        return result;
+    }
+
+    void Release(uint32_t scale, const void* owner) noexcept
+    {
+        if (_lastOwner == owner)
+            _lastOwner = nullptr;
+        --_atlasUsers[scale - 1];
+        // A surviving widget can reselect the tier at its next size notification. Loss only releases resources.
+        if (_atlasUsers.front() == 0 && _atlasUsers.back() == 0)
+            Reset();
+    }
+
+private:
     // Rebuilds the glyph atlas at a different resolution tier. Only the atlas and its derived advances change;
     // shaders, buffers, and pipeline states are untouched, so a tier change costs one rasterization and one texture.
     [[nodiscard]] HRESULT EnsureAtlasScale(uint32_t scale) noexcept
@@ -1002,12 +1032,11 @@ public:
         _dateAdvances     = glyphAtlas.dateAdvances;
         _dateSpaceAdvance = glyphAtlas.dateSpaceAdvance;
         _atlasScale       = glyphAtlas.scale;
+        if (_atlasScale == kGlyphAtlasMaxScale)
+            gLiveLargeAtlasCount.fetch_add(1, std::memory_order_relaxed);
+        else
+            gLiveLargeAtlasCount.fetch_sub(1, std::memory_order_relaxed);
         return S_OK;
-    }
-
-    [[nodiscard]] uint32_t AtlasEdgePixels() const noexcept
-    {
-        return kGlyphAtlasSize * _atlasScale;
     }
 
     void Reset() noexcept
@@ -1015,6 +1044,8 @@ public:
         if (_deviceIdentity)
         {
             gLiveDeviceResourceSetCount.fetch_sub(1, std::memory_order_relaxed);
+            if (_atlasScale == kGlyphAtlasMaxScale)
+                gLiveLargeAtlasCount.fetch_sub(1, std::memory_order_relaxed);
         }
         _constantBuffer.reset();
         _alphaBlend.reset();
@@ -1036,6 +1067,7 @@ public:
         _lastVersion      = 0;
     }
 
+public:
     [[nodiscard]] HRESULT Render(
         ID3D11DeviceContext* context, const void* owner, uint64_t version, const DeskClockConstants& constants, bool transitionActive) noexcept
     {
@@ -1100,6 +1132,8 @@ private:
     wil::com_ptr_nothrow<ID3D11BlendState> _opaqueBlend;
     wil::com_ptr_nothrow<ID3D11BlendState> _alphaBlend;
     wil::com_ptr_nothrow<ID3D11Buffer> _constantBuffer;
+    static_assert(kGlyphAtlasMaxScale == 2);
+    std::array<uint32_t, kGlyphAtlasMaxScale> _atlasUsers{};
     uint32_t _atlasScale = 1;
     std::array<float, kDateGlyphCount> _dateAdvances{};
     float _dateSpaceAdvance = 0.0f;
@@ -1112,9 +1146,8 @@ private:
            (static_cast<uint64_t>(time.dayOfWeek) << 32U) | (static_cast<uint64_t>(time.month) << 35U) | (static_cast<uint64_t>(time.year) << 39U);
 }
 
-void ReadLocalClock(SYSTEMTIME& time) noexcept
+void ReadLocalClock(SYSTEMTIME& time, uint64_t packed) noexcept
 {
-    const uint64_t packed = gTestTime.load(std::memory_order_acquire);
     if ((packed & (1ULL << 63U)) == 0)
     {
         GetLocalTime(&time);
@@ -1203,7 +1236,8 @@ void ReadLocalClock(SYSTEMTIME& time) noexcept
 // Preserve aggregate and overload behavior. Owner: repository maintainers; review: 2027-01-31.
 #pragma warning(push)
 #pragma warning(disable : 4625 4626)
-class DeskClockWidget final : public RedXeComObject<DeskClockWidget, IRedXeWidget, IRedXeGpuWidget, IRedXeScheduledWidget, IRedXeRaisedWidget>
+class DeskClockWidget final
+    : public RedXeComObject<DeskClockWidget, IRedXeWidget, IRedXeGpuWidget, IRedXeScheduledWidget, IRedXeRaisedWidget, IRedXeUserSettingsWidget>
 {
 public:
     DeskClockWidget(wil::com_ptr_nothrow<IRedXeWidgetProvider>&& providerOwner,
@@ -1224,6 +1258,7 @@ public:
 
     ~DeskClockWidget()
     {
+        OnDeviceLost();
         gLiveWidgetCount.fetch_sub(1, std::memory_order_relaxed);
     }
 
@@ -1252,6 +1287,11 @@ public:
         return S_OK;
     }
 
+    void STDMETHODCALLTYPE RefreshUserSettings() noexcept override
+    {
+        _millisecondsUntilSample = 0.0;
+    }
+
     HRESULT STDMETHODCALLTYPE OnDeviceCreated(const RedXeGpuDeviceContext* context) noexcept override
     {
         if (! context)
@@ -1266,27 +1306,33 @@ public:
         {
             return E_POINTER;
         }
+        if (_deviceAttached)
+        {
+            return E_UNEXPECTED;
+        }
         if (context->featureLevel < D3D_FEATURE_LEVEL_11_0 || context->targetFormat == DXGI_FORMAT_UNKNOWN)
         {
             return DXGI_ERROR_UNSUPPORTED;
         }
-        const HRESULT result = _resources->Initialize(context->device);
+        const HRESULT result = _resources->Acquire(context->device);
         if (SUCCEEDED(result))
         {
-            _initialized = false;
-            ++_visualVersion;
+            _deviceAttached = true;
         }
         return result;
     }
 
     void STDMETHODCALLTYPE OnDeviceLost() noexcept override
     {
-        gLiveAtlasScale.store(1, std::memory_order_relaxed);
-        _resources->Reset();
-        _initialized              = false;
-        _transitionActive         = false;
-        _changedMask              = 0;
-        _scheduleUsesCachedSample = false;
+        if (! _deviceAttached)
+            return;
+        _resources->Release(_requestedAtlasScale, this);
+        _deviceAttached      = false;
+        _hasTimeSample       = false;
+        _transitionActive    = false;
+        _changedMask         = 0;
+        _requestedAtlasScale = 1;
+        _atlasEdgePixels     = 0;
     }
 
     HRESULT STDMETHODCALLTYPE OnTargetSizeChanged(const RedXeGpuTargetSizeContext* context) noexcept override
@@ -1296,17 +1342,18 @@ public:
             return E_INVALIDARG;
         }
         gTargetSizeChangeCount.fetch_add(1, std::memory_order_relaxed);
-        if (! _initialized)
+        if (! _deviceAttached)
         {
             // No device resources yet; the tier is chosen from the first size reported after OnDeviceCreated.
             return S_OK;
         }
         // Rasterizing here rather than in Render is the whole point of this callback: the glyph atlas is only
         // correct for the size it was rasterized at, and Render is the steady path.
-        const HRESULT result = _resources->EnsureAtlasScale(SelectGlyphAtlasScale(context->widthPixels, context->heightPixels));
+        const uint32_t scale = SelectGlyphAtlasScale(context->widthPixels, context->heightPixels);
+        const HRESULT result = _resources->UpdateAtlasRequest(_requestedAtlasScale, scale);
         if (SUCCEEDED(result))
         {
-            gLiveAtlasScale.store(_resources->AtlasEdgePixels() / kGlyphAtlasSize, std::memory_order_relaxed);
+            _requestedAtlasScale = scale;
         }
         return result;
     }
@@ -1339,19 +1386,23 @@ public:
         {
             return S_OK;
         }
+        if (! _deviceAttached)
+            return E_UNEXPECTED;
 
+        RefreshAtlasMetrics();
+        const uint64_t testTime        = gTestTime.load(std::memory_order_acquire);
         const double deltaMilliseconds = static_cast<double>(frame.deltaSeconds) * 1000.0;
-        if (! _initialized || deltaMilliseconds > 2'000.0)
+        if (! _hasTimeSample || deltaMilliseconds > 2'000.0)
         {
-            SampleAndSnap();
+            SampleAndSnap(testTime);
         }
         else
         {
             AdvanceTransition(deltaMilliseconds);
             _millisecondsUntilSample -= deltaMilliseconds;
-            if (_millisecondsUntilSample <= 0.0)
+            if (_millisecondsUntilSample <= 0.0 || testTime != _sampledTestTime)
             {
-                SampleAndTransition();
+                SampleAndTransition(testTime);
             }
         }
         UpdateLayout(frame);
@@ -1372,38 +1423,38 @@ public:
             return E_POINTER;
         }
         gScheduleQueryCount.fetch_add(1, std::memory_order_relaxed);
-        if (! _initialized || _transitionActive)
+        if (! _hasTimeSample || _transitionActive || gTestTime.load(std::memory_order_acquire) != _sampledTestTime)
         {
             *delayMilliseconds = 1;
             return S_OK;
-        }
-        if (_scheduleUsesCachedSample)
-        {
-            _scheduleUsesCachedSample = false;
-        }
-        else
-        {
-            SYSTEMTIME sample{};
-            ReadLocalClock(sample);
-            _millisecondsUntilSample = std::max(1.0, 1000.0 - static_cast<double>(sample.wMilliseconds));
-            BeginTransition(sample);
-            if (_transitionActive)
-            {
-                *delayMilliseconds = 1;
-                return S_OK;
-            }
         }
         if (! std::isfinite(_millisecondsUntilSample) || _millisecondsUntilSample <= 1.0)
         {
             *delayMilliseconds = 1;
             return S_OK;
         }
-        const double rounded = std::ceil(_millisecondsUntilSample);
-        *delayMilliseconds   = static_cast<uint32_t>(std::clamp(rounded, 1.0, static_cast<double>(kRedXeMaximumScheduledFrameDelayMilliseconds)));
+        // Float frame deltas can leave an integral deadline just above a whole millisecond.
+        const double remainingMilliseconds = std::round(_millisecondsUntilSample * 1'000.0) / 1'000.0;
+        const double rounded               = std::ceil(remainingMilliseconds);
+        *delayMilliseconds                 = static_cast<uint32_t>(std::clamp(rounded, 1.0, static_cast<double>(kRedXeMaximumScheduledFrameDelayMilliseconds)));
         return S_OK;
     }
 
 private:
+    void RefreshAtlasMetrics() noexcept
+    {
+        const uint32_t edge = _resources->AtlasEdgePixels();
+        if (_atlasEdgePixels == edge)
+            return;
+        _atlasEdgePixels = edge;
+        if (_hasTimeSample)
+        {
+            BuildDatePositions(_oldDate, _oldDatePositions);
+            BuildDatePositions(_targetDate, _targetDatePositions);
+        }
+        ++_visualVersion;
+    }
+
     void BuildDatePositions(const std::array<uint32_t, 12>& glyphs, std::array<float, 12>& positions) const noexcept
     {
         positions.fill(0.0f);
@@ -1421,10 +1472,10 @@ private:
         }
     }
 
-    void SampleAndSnap() noexcept
+    void SampleAndSnap(uint64_t testTime) noexcept
     {
         SYSTEMTIME sample{};
-        ReadLocalClock(sample);
+        ReadLocalClock(sample, testTime);
         _oldDigits    = DigitsForTime(sample);
         _targetDigits = _oldDigits;
         _oldDate      = GlyphsForDate(sample);
@@ -1436,17 +1487,17 @@ private:
         _transitionActive              = false;
         _transitionElapsedMilliseconds = 0.0;
         _millisecondsUntilSample       = std::max(1.0, 1000.0 - static_cast<double>(sample.wMilliseconds));
-        _initialized                   = true;
-        _scheduleUsesCachedSample      = true;
+        _hasTimeSample                 = true;
+        _sampledTestTime               = testTime;
         ++_visualVersion;
     }
 
-    void SampleAndTransition() noexcept
+    void SampleAndTransition(uint64_t testTime) noexcept
     {
         SYSTEMTIME sample{};
-        ReadLocalClock(sample);
-        _millisecondsUntilSample  = std::max(1.0, 1000.0 - static_cast<double>(sample.wMilliseconds));
-        _scheduleUsesCachedSample = true;
+        ReadLocalClock(sample, testTime);
+        _millisecondsUntilSample = std::max(1.0, 1000.0 - static_cast<double>(sample.wMilliseconds));
+        _sampledTestTime         = testTime;
         BeginTransition(sample);
     }
 
@@ -1495,7 +1546,6 @@ private:
             _changedMask                   = 0;
             _dateChanged                   = false;
             _transitionActive              = false;
-            _scheduleUsesCachedSample      = true;
         }
         ++_visualVersion;
     }
@@ -1530,7 +1580,7 @@ private:
         constants.targetSize[1] = static_cast<float>(frame.heightPixels);
         constants.targetSize[2] = static_cast<float>(frame.dpi);
         // Atlas coordinates are normalized, so the shader needs only the edge length of the live tier.
-        constants.targetSize[3] = static_cast<float>(_resources->AtlasEdgePixels());
+        constants.targetSize[3] = static_cast<float>(_atlasEdgePixels);
         constants.layout[0]     = _originX;
         constants.layout[1]     = _originY;
         constants.layout[2]     = _cardWidth;
@@ -1600,11 +1650,14 @@ private:
     std::array<uint32_t, 12> _targetDate{};
     std::array<float, 12> _oldDatePositions{};
     std::array<float, 12> _targetDatePositions{};
-    bool _initialized                     = false;
+    bool _deviceAttached                  = false;
+    bool _hasTimeSample                   = false;
     bool _transitionActive                = false;
     bool _dateChanged                     = false;
-    bool _scheduleUsesCachedSample        = false;
     uint32_t _changedMask                 = 0;
+    uint32_t _requestedAtlasScale         = 1;
+    uint32_t _atlasEdgePixels             = 0;
+    uint64_t _sampledTestTime             = 0;
     double _millisecondsUntilSample       = 1.0;
     double _transitionElapsedMilliseconds = 0.0;
     uint64_t _visualVersion               = 1;
@@ -1744,6 +1797,7 @@ extern "C" HRESULT __stdcall RedXeGetPluginSettingsContract(const char* pluginId
 
 extern "C" void __stdcall RedXePluginShutdown() noexcept
 {
+    gTestTime.store(0, std::memory_order_release);
 }
 
 extern "C" HRESULT __stdcall RedXeDeskClockSetTestTime(const DeskClockTestTime* time) noexcept
@@ -1780,7 +1834,7 @@ extern "C" HRESULT __stdcall RedXeDeskClockGetTestDiagnostics(DeskClockTestDiagn
     diagnostics->drawCalls              = gDrawCallCount.load(std::memory_order_relaxed);
     diagnostics->scheduleQueries        = gScheduleQueryCount.load(std::memory_order_relaxed);
     diagnostics->typographyBuilds       = gTypographyBuildCount.load(std::memory_order_relaxed);
-    const uint32_t liveScale            = gLiveAtlasScale.load(std::memory_order_relaxed);
+    const uint32_t liveScale            = gLiveLargeAtlasCount.load(std::memory_order_relaxed) != 0 ? kGlyphAtlasMaxScale : 1U;
     diagnostics->atlasBytes             = GlyphAtlasBytesForScale(liveScale == 0 ? 1U : liveScale);
     diagnostics->atlasScale             = liveScale;
     diagnostics->atlasEdgePixels        = kGlyphAtlasSize * liveScale;

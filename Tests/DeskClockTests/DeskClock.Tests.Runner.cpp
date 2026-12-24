@@ -989,6 +989,58 @@ struct PixelBounds final
     return S_OK;
 }
 
+[[nodiscard]] bool ValidateSharedAtlas(IRedXeWidgetProvider& provider,
+                                       RenderTarget& target,
+                                       const RedXeGpuDeviceContext& device,
+                                       DeskClockSetTestTimeFn setTime,
+                                       DeskClockGetTestDiagnosticsFn getDiagnostics) noexcept
+{
+    wil::com_ptr_nothrow<IRedXeWidget> smallWidget, largeWidget;
+    wil::com_ptr_nothrow<IRedXeGpuWidget> smallGpu, largeGpu;
+    if (provider.CreateWidget(kWidgetTypeId, "desk.atlas.small", smallWidget.put()) != S_OK ||
+        provider.CreateWidget(kWidgetTypeId, "desk.atlas.large", largeWidget.put()) != S_OK || smallWidget.query_to(smallGpu.put()) != S_OK ||
+        largeWidget.query_to(largeGpu.put()) != S_OK || smallGpu->OnDeviceCreated(&device) != S_OK || largeGpu->OnDeviceCreated(&device) != S_OK)
+    {
+        return false;
+    }
+
+    const DeskClockTestTime time{sizeof(DeskClockTestTime), 2026, 8, 1, 31, 22, 24, 19, 125};
+    const RedXeGpuTargetSizeContext smallSize{sizeof(RedXeGpuTargetSizeContext), target.width, target.height, 96};
+    const RedXeGpuTargetSizeContext largeSize{sizeof(RedXeGpuTargetSizeContext), 3840, 2160, 96};
+    std::vector<std::uint8_t> basePixels, upgradedPixels, coldPixels;
+    DeskClockTestDiagnostics diagnostics{sizeof(DeskClockTestDiagnostics)};
+    if (setTime(&time) != S_OK || smallGpu->OnTargetSizeChanged(&smallSize) != S_OK || RenderFrame(*smallGpu, target, 0.0f, 0.0f, &basePixels) != S_OK ||
+        largeGpu->OnTargetSizeChanged(&largeSize) != S_OK || smallGpu->OnTargetSizeChanged(&smallSize) != S_OK || getDiagnostics(&diagnostics) != S_OK ||
+        diagnostics.liveDeviceResourceSets != 1 || diagnostics.atlasScale != 2)
+    {
+        std::wprintf(L"Desk Clock failed to share the highest requested atlas before the first large frame.\n");
+        return false;
+    }
+
+    // The small viewport stays the same. Its cached pixels must agree with the same-size cold draw at the new tier.
+    const uint64_t uploads = diagnostics.constantUploads;
+    if (RenderFrame(*smallGpu, target, 0.0f, 0.0f, &upgradedPixels) != S_OK || getDiagnostics(&diagnostics) != S_OK ||
+        diagnostics.constantUploads != uploads + 1U || RenderFrame(*largeGpu, target, 0.0f, 0.0f, &coldPixels) != S_OK || upgradedPixels != coldPixels)
+    {
+        std::wprintf(L"Desk Clock failed to refresh cached constants and date metrics after a sibling changed the atlas.\n");
+        return false;
+    }
+
+    largeGpu.reset();
+    largeWidget.reset();
+    if (getDiagnostics(&diagnostics) != S_OK || diagnostics.liveDeviceResourceSets != 1 || RenderFrame(*smallGpu, target, 0.0f, 0.0f, &coldPixels) != S_OK ||
+        coldPixels != upgradedPixels || smallGpu->OnTargetSizeChanged(&smallSize) != S_OK || getDiagnostics(&diagnostics) != S_OK ||
+        diagnostics.atlasScale != 1 || RenderFrame(*smallGpu, target, 0.0f, 0.0f, &coldPixels) != S_OK || coldPixels != basePixels)
+    {
+        std::wprintf(L"Desk Clock lost a surviving sibling's resources or failed to reduce its atlas at the next size notification.\n");
+        return false;
+    }
+
+    smallGpu->OnDeviceLost();
+    smallGpu->OnDeviceLost();
+    return getDiagnostics(&diagnostics) == S_OK && diagnostics.liveDeviceResourceSets == 0;
+}
+
 [[nodiscard]] HRESULT ValidateRendering(RedXeCreateFn create, DeskClockSetTestTimeFn setTime, DeskClockGetTestDiagnosticsFn getDiagnostics) noexcept
 {
     std::string copiedConfiguration(kDefaultConfiguration);
@@ -1058,6 +1110,8 @@ struct PixelBounds final
         DXGI_FORMAT_R8G8B8A8_UNORM,
         target.featureLevel,
     };
+    if (! ValidateSharedAtlas(*provider, target, deviceContext, setTime, getDiagnostics))
+        return kTestFailure;
     result = gpu->OnDeviceCreated(&deviceContext);
     if (FAILED(result))
     {
@@ -1072,7 +1126,7 @@ struct PixelBounds final
     }
     RedXeGpuDeviceContext invalidDevice = deviceContext;
     invalidDevice.sizeBytes             = sizeof(uint32_t);
-    if (gpu->OnDeviceCreated(&invalidDevice) != E_INVALIDARG)
+    if (gpu->OnDeviceCreated(&invalidDevice) != E_INVALIDARG || gpu->OnDeviceCreated(&deviceContext) != E_UNEXPECTED)
     {
         return kTestFailure;
     }
@@ -1149,6 +1203,18 @@ struct PixelBounds final
         return kTestFailure;
     }
 
+    wil::com_ptr_nothrow<IRedXeUserSettingsWidget> settings;
+    if (widget.query_to(settings.put()) != S_OK || getDiagnostics(&before) != S_OK)
+        return kTestFailure;
+    settings->RefreshUserSettings();
+    if (getDiagnostics(&after) != S_OK || before.timeSamples != after.timeSamples || RenderFrame(*gpu, target, 0.0f, 0.0f, nullptr) != S_OK ||
+        getDiagnostics(&after) != S_OK || after.timeSamples != before.timeSamples + 1U)
+    {
+        std::wprintf(L"Desk Clock did not resample on the frame after a clock-settings notification.\n");
+        return kTestFailure;
+    }
+    settings.reset();
+
     DeskClockTestTime next = initial;
     next.second            = 20;
     next.milliseconds      = 0;
@@ -1157,9 +1223,10 @@ struct PixelBounds final
         return kTestFailure;
     }
     delay = 0;
-    if (scheduled->GetNextFrameDelayMilliseconds(&delay) != S_OK || delay != 1)
+    if (getDiagnostics(&before) != S_OK || scheduled->GetNextFrameDelayMilliseconds(&delay) != S_OK || delay != 1 ||
+        scheduled->GetNextFrameDelayMilliseconds(&delay) != S_OK || delay != 1 || getDiagnostics(&after) != S_OK || after.timeSamples != before.timeSamples)
     {
-        std::wprintf(L"Desk Clock changed-time schedule delay was %u ms.\n", delay);
+        std::wprintf(L"Desk Clock deadline queries did not preserve the pending clock sample. Delay was %u ms.\n", delay);
         return kTestFailure;
     }
     std::array<std::vector<std::uint8_t>, 5> transition;
@@ -1469,6 +1536,7 @@ struct PixelBounds final
     constexpr std::array<std::array<uint32_t, 3>, 4> geometryCases{{{300, 800, 144}, {320, 120, 192}, {1024, 256, 96}, {1800, 800, 144}}};
     for (const auto& geometry : geometryCases)
     {
+        gpu->OnDeviceLost();
         RenderTarget geometryTarget;
         result = CreateRenderTarget(geometry[0], geometry[1], geometryTarget);
         if (FAILED(result))
@@ -1489,18 +1557,8 @@ struct PixelBounds final
         }
         if (SUCCEEDED(result))
         {
-            result = RenderFrame(*gpu, geometryTarget, elapsed, 3.0f, &geometryPixels, geometry[2]);
-        }
-        // Exercise the existing initialized resize path. The current cold callback ignores a size notification
-        // before the first clock sample; that separate setup gap is tracked in the runtime WIP.
-        if (SUCCEEDED(result))
-        {
             const RedXeGpuTargetSizeContext size{sizeof(RedXeGpuTargetSizeContext), geometry[0], geometry[1], geometry[2]};
             result = gpu->OnTargetSizeChanged(&size);
-        }
-        if (SUCCEEDED(result))
-        {
-            result = RenderFrame(*gpu, geometryTarget, elapsed, 0.0f, &geometryPixels, geometry[2]);
         }
         DeskClockTestDiagnostics geometryDiagnostics{sizeof(DeskClockTestDiagnostics)};
         if (SUCCEEDED(result))
@@ -1513,6 +1571,10 @@ struct PixelBounds final
             std::wprintf(
                 L"Desk Clock resized atlas tier was %u, expected %u at %ux%u.\n", geometryDiagnostics.atlasScale, expectedTier, geometry[0], geometry[1]);
             result = kTestFailure;
+        }
+        if (SUCCEEDED(result))
+        {
+            result = RenderFrame(*gpu, geometryTarget, elapsed, 3.0f, &geometryPixels, geometry[2]);
         }
         if (SUCCEEDED(result))
         {
@@ -1535,6 +1597,7 @@ struct PixelBounds final
             return result;
         }
     }
+    gpu->OnDeviceLost();
     RenderTarget referenceTarget;
     result = CreateRenderTarget(450, 190, referenceTarget);
     if (FAILED(result))

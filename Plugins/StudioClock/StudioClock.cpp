@@ -391,7 +391,6 @@ static_assert(SettingsMatchCatalog());
 
 [[nodiscard]] SYSTEMTIME ReadClockTime() noexcept
 {
-    gTimeSampleCount.fetch_add(1, std::memory_order_relaxed);
     const uint64_t packed = gTestTimePacked.load(std::memory_order_acquire);
     if (packed != 0)
     {
@@ -640,7 +639,8 @@ private:
 // Preserve aggregate and overload behavior. Owner: repository maintainers; review: 2027-01-31.
 #pragma warning(push)
 #pragma warning(disable : 4625 4626)
-class StudioClockWidget final : public RedXeComObject<StudioClockWidget, IRedXeWidget, IRedXeGpuWidget, IRedXeScheduledWidget, IRedXeRaisedWidget>
+class StudioClockWidget final
+    : public RedXeComObject<StudioClockWidget, IRedXeWidget, IRedXeGpuWidget, IRedXeScheduledWidget, IRedXeRaisedWidget, IRedXeUserSettingsWidget>
 {
 public:
     StudioClockWidget(wil::com_ptr_nothrow<IRedXeWidgetProvider>&& providerOwner,
@@ -687,6 +687,11 @@ public:
     HRESULT STDMETHODCALLTYPE SetRaised(BOOL) noexcept override
     {
         return S_OK;
+    }
+
+    void STDMETHODCALLTYPE RefreshUserSettings() noexcept override
+    {
+        _nextSampleTick = 0;
     }
 
     HRESULT STDMETHODCALLTYPE OnDeviceCreated(const RedXeGpuDeviceContext* context) noexcept override
@@ -823,18 +828,8 @@ public:
         {
             return E_POINTER;
         }
-        *delayMilliseconds    = 0;
         const SYSTEMTIME time = ReadClockTime();
-        if (_hasTime && VisualTimeChanged(time))
-        {
-            _time              = time;
-            _hasTime           = true;
-            _constantsDirty    = true;
-            _nextSampleTick    = GetTickCount64();
-            *delayMilliseconds = 1;
-            return S_OK;
-        }
-        *delayMilliseconds = DelayToNextBoundary(time, ShowsSecondDetail());
+        *delayMilliseconds    = _hasTime && VisualTimeChanged(time) ? 1U : DelayToNextBoundary(time, ShowsSecondDetail());
         return S_OK;
     }
 
@@ -868,6 +863,7 @@ private:
         }
 
         const SYSTEMTIME sampled = ReadClockTime();
+        gTimeSampleCount.fetch_add(1, std::memory_order_relaxed);
         if (VisualTimeChanged(sampled))
         {
             _constantsDirty = true;

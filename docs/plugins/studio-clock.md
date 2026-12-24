@@ -10,6 +10,8 @@ Plugin id: `builtin.studio-clock`
 
 A local 24-hour `HH:MM` LED-style clock with an always-lit colon. Optional seconds, a 60-position second ring, and a numeric date sit around that core. Each lit LED glows softly in its own color, like a real LED display; `glowPercent` sets how much. Double-click or double-tap raises it to half the window.
 
+When the Windows clock changes, Studio Clock refreshes on its next frame.
+
 ## Parameters
 
 Omitted keys take these defaults. Colors are `#RRGGBB`. Unknown keys reject the document. The tile background is the dashboard `backgroundColor`; to change it for this widget only, put `backgroundColor` on the widget object (see [usage](../usage.md#background-color)).
