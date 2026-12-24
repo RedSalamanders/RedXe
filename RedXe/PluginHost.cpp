@@ -2,7 +2,9 @@
 #include "MonitorDiagnostics.h"
 
 #include "Actions/ActionTargets.h"
+#if defined(ENABLE_TESTS)
 #include "FailureReports.h"
+#endif
 #include "HostActionCatalog.h"
 #include "HostActions.h"
 #include "PlugInterfaces/FactoryImpl.h"
@@ -823,11 +825,13 @@ HRESULT PluginHost::Log(const RedXeLogRecord* record) noexcept
     {
         return E_FAIL;
     }
+#if defined(ENABLE_TESTS)
     if ((record->level == RedXeLogLevelError || record->level == RedXeLogLevelWarning) && _standardErrorLog.load(std::memory_order_acquire))
     {
         const auto guard = wil::AcquireSRWLockExclusive(&_standardErrorLock);
         RedXeFailureReports::WriteUtf8ToStandardError(line.data(), bytes);
     }
+#endif
     // Forward the already bounded synchronous copy, even when the file queue is full.
     // No borrowed plugin text, provider owner or ETW handle crosses the ABI.
     MonitorDiagnostics::WriteUtf8(static_cast<RedXeLogLevel>(record->level), {line.data(), bytes});
@@ -892,10 +896,12 @@ HRESULT PluginHost::QueryAvProbeStatistics(AVControl::ProbeStatistics& statistic
     return query ? query(&statistics) : E_NOINTERFACE;
 }
 
+#if defined(ENABLE_TESTS)
 void PluginHost::SetStandardErrorLog(bool enabled) noexcept
 {
     _standardErrorLog.store(enabled, std::memory_order_release);
 }
+#endif
 
 HRESULT PluginHost::SetLogDirectory(const wchar_t* directory) noexcept
 {

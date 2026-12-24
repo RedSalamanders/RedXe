@@ -129,7 +129,10 @@ if ($ProductionOnly) {
     if ($Configuration -ne 'Release' -or $Clean) { throw 'ProductionOnly requires Release and cannot clean unrelated targets.' }
     $productionTargets = @([regex]::Matches([IO.File]::ReadAllText($solutionPath),
         'Project\("\{[^}]+\}"\)\s*=\s*"(?<name>[^"]+)",\s*"(?<path>[^"]+\.vcxproj)"') |
-        Where-Object { $_.Groups['path'].Value -notmatch '^Tests[\\/]' } |
+        Where-Object {
+            $_.Groups['path'].Value -notmatch '^Tests[\\/]' -and
+            $_.Groups['path'].Value -notmatch '^Plugins[\\/]Logicon[\\/]Probe[\\/]'
+        } |
         ForEach-Object { $_.Groups['name'].Value })
     if (-not $productionTargets.Count) { throw 'No production solution targets were selected.' }
     $productionTargetArgument = (@($productionTargets | ForEach-Object { if ($Rebuild) { $_ + ':Rebuild' } else { $_ } }) -join ';')

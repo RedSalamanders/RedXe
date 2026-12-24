@@ -137,6 +137,7 @@ HRESULT OpenEditor(const wchar_t* settingsPath) noexcept
     return error == ERROR_SUCCESS ? E_FAIL : HRESULT_FROM_WIN32(error);
 }
 
+#if defined(ENABLE_TESTS)
 HRESULT ValidateTaskbarSettingsLink() noexcept
 try
 {
@@ -169,4 +170,5 @@ catch (const std::bad_alloc&)
 {
     return E_OUTOFMEMORY;
 }
+#endif
 } // namespace RedXeSettingsShell

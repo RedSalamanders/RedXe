@@ -172,6 +172,7 @@ extern "C" HRESULT __stdcall RedXeGetActionContract(const char* pluginId, const 
     return S_OK;
 }
 
+#if defined(ENABLE_TESTS)
 extern "C" HRESULT __stdcall RedXeLogiconGetMonitorTestDiagnostics(RedXeLogiconMonitorTestDiagnostics* diagnostics) noexcept
 {
     if (! diagnostics)
@@ -321,3 +322,4 @@ extern "C" HRESULT __stdcall RedXeLogiconSetBrightness(uint32_t percent) noexcep
     Logicon::LogiconService* service = Logicon::LogiconService::Current();
     return service ? service->SetBrightness(percent) : HRESULT_FROM_WIN32(ERROR_NOT_READY);
 }
+#endif

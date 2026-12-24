@@ -29,9 +29,9 @@ struct StudioClockTestDiagnostics final
 };
 
 // Test-support surface. Like every other bundled plugin's test contract this is declared through one export macro
-// rather than a raw __declspec in the implementation, so the shipped export set is visible from the contract header.
-// Plugins_API.md names this surface: it is present in Release because the required Release validation drives it.
-#if defined(REDXE_PLUGIN_EXPORTS)
+// rather than a raw __declspec in the implementation, so the exported test surface is visible from the contract header
+// and excluded from Production Release builds (ENABLE_TESTS only).
+#if defined(REDXE_PLUGIN_EXPORTS) && defined(ENABLE_TESTS)
 #define REDXE_STUDIO_CLOCK_TEST_API __declspec(dllexport)
 #else
 #define REDXE_STUDIO_CLOCK_TEST_API

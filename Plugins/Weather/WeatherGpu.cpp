@@ -43,6 +43,7 @@ static_assert(kLargeCellCapacity <= kWeatherGlyphCapacity);
 SRWLOCK g_gpuLock = SRWLOCK_INIT;
 WeatherGpuResources g_resources;
 uint32_t g_users = 0;
+#if defined(ENABLE_TESTS)
 std::atomic<uint32_t> g_liveResourceSets{0};
 std::atomic<uint32_t> g_mapCount{0};
 std::atomic<uint32_t> g_drawCount{0};
@@ -55,6 +56,7 @@ std::atomic<uint64_t> g_uploadBytes{0};
 std::atomic<uint32_t> g_fontSessionCount{0};
 std::atomic<uint32_t> g_livePreparationFonts{0};
 std::atomic<bool> g_failNextGlyphPreparationForTest{false};
+#endif
 
 [[nodiscard]] HRESULT CreateWeatherFontFace(IDWriteFactory& factory, wil::com_ptr_nothrow<IDWriteFontFace>& face) noexcept
 {
@@ -186,7 +188,9 @@ struct DirectWriteSession final
         return result;
     }
     (void)CreateWeatherIconFontFace(*session.factory, session.iconFace);
+#if defined(ENABLE_TESTS)
     g_fontSessionCount.fetch_add(1, std::memory_order_relaxed);
+#endif
     return S_OK;
 }
 
@@ -373,9 +377,11 @@ HRESULT WeatherGpuResources::Initialize(ID3D11Device* device) noexcept
         return result;
     }
 
+#if defined(ENABLE_TESTS)
     // Cold-only private test fault, after the CPU allocation and raster work, before committing GPU resources.
     if (g_failNextInitializationForTest.exchange(false, std::memory_order_relaxed))
         return E_OUTOFMEMORY;
+#endif
 
     wil::com_ptr_nothrow<ID3D11VertexShader> vertexShader;
     result = device->CreateVertexShader(g_WeatherVertexShader, sizeof(g_WeatherVertexShader), nullptr, vertexShader.put());
@@ -518,7 +524,9 @@ HRESULT WeatherGpuResources::Initialize(ID3D11Device* device) noexcept
     _depthState     = std::move(depthState);
     _blendState     = std::move(blendState);
     _dirtyGlyphs.reset();
+#if defined(ENABLE_TESTS)
     g_liveResourceSets.fetch_add(1, std::memory_order_relaxed);
+#endif
     return S_OK;
 }
 
@@ -533,7 +541,9 @@ void WeatherGpuResources::Reset() noexcept
 
 void WeatherGpuResources::ResetGpuResources() noexcept
 {
+#if defined(ENABLE_TESTS)
     const bool hadResources = _instanceBuffer != nullptr;
+#endif
     _vertexShader.reset();
     _pixelShader.reset();
     _inputLayout.reset();
@@ -546,10 +556,12 @@ void WeatherGpuResources::ResetGpuResources() noexcept
     _depthState.reset();
     _blendState.reset();
     _deviceIdentity = nullptr;
+#if defined(ENABLE_TESTS)
     if (hadResources)
     {
         g_liveResourceSets.fetch_sub(1, std::memory_order_relaxed);
     }
+#endif
 }
 
 HRESULT WeatherGpuResources::BuildStaticAtlas() noexcept
@@ -729,12 +741,16 @@ HRESULT WeatherGpuResources::BuildStaticAtlas() noexcept
         ++_glyphCount;
         ++heroLinked;
     }
+#if defined(ENABLE_TESTS)
     g_heroTwinCount.store(heroLinked, std::memory_order_relaxed);
     g_iconCellCount.store(iconCells, std::memory_order_relaxed);
+#endif
     _staticGlyphCount = _glyphCount;
     _dynamicCursor    = _glyphCount;
     _dirtyGlyphs.reset();
+#if defined(ENABLE_TESTS)
     g_typographyCount.fetch_add(1, std::memory_order_relaxed);
+#endif
     return S_OK;
 }
 
@@ -804,10 +820,14 @@ HRESULT WeatherGpuResources::EnsureGlyphs(const wchar_t* text, uint32_t characte
         _preparationFontFactory = std::move(session.factory);
         _preparationFontFace    = std::move(session.face);
         _preparationIconFace    = std::move(session.iconFace);
+#if defined(ENABLE_TESTS)
         g_livePreparationFonts.fetch_add(1, std::memory_order_relaxed);
+#endif
     }
+#if defined(ENABLE_TESTS)
     if (g_failNextGlyphPreparationForTest.exchange(false, std::memory_order_relaxed))
         return E_OUTOFMEMORY;
+#endif
     for (uint32_t index = 0; index < characters; ++index)
     {
         const wchar_t character = text[index];
@@ -845,7 +865,9 @@ HRESULT WeatherGpuResources::EnsureGlyphs(const wchar_t* text, uint32_t characte
         }
         _dirtyGlyphs.set(slot);
     }
+#if defined(ENABLE_TESTS)
     g_typographyCount.fetch_add(1, std::memory_order_relaxed);
+#endif
     return S_OK;
 }
 
@@ -974,13 +996,17 @@ HRESULT WeatherGpuResources::AppendIconFit(
 
 void WeatherGpuResources::ReleasePreparationFonts() noexcept
 {
+#if defined(ENABLE_TESTS)
     const bool hadFonts = _preparationFontFace != nullptr;
+#endif
     _preparationIconFace.reset();
     _preparationFontFace.reset();
     _preparationFontFactory.reset();
     _preparationFontModule.reset();
+#if defined(ENABLE_TESTS)
     if (hadFonts)
         g_livePreparationFonts.fetch_sub(1, std::memory_order_relaxed);
+#endif
 }
 
 void WeatherGpuResources::UploadDirtyGlyphs() noexcept
@@ -1004,8 +1030,10 @@ void WeatherGpuResources::UploadDirtyGlyphs() noexcept
         const uint32_t cell = _glyphCell[slot];
         const D3D11_BOX box{x, y, 0, x + cell, y + cell, 1};
         context->UpdateSubresource(_atlas.get(), 0, &box, _atlasPixels.get() + y * kWeatherAtlasSize + x, kWeatherAtlasSize, 0);
+#if defined(ENABLE_TESTS)
         g_uploadCellCount.fetch_add(1, std::memory_order_relaxed);
         g_uploadBytes.fetch_add(cell * cell, std::memory_order_relaxed);
+#endif
     }
     _dirtyGlyphs.reset();
 }
@@ -1041,7 +1069,9 @@ HRESULT WeatherGpuResources::Render(ID3D11DeviceContext* context, float width, f
     }
     std::memcpy(mapped.pData, list.Data(), sizeof(WeatherQuadInstance) * list.Count());
     context->Unmap(_instanceBuffer.get(), 0);
+#if defined(ENABLE_TESTS)
     g_mapCount.fetch_add(1, std::memory_order_relaxed);
+#endif
 
     const UINT stride                   = sizeof(WeatherQuadInstance);
     const UINT offset                   = 0;
@@ -1062,7 +1092,9 @@ HRESULT WeatherGpuResources::Render(ID3D11DeviceContext* context, float width, f
     context->OMSetDepthStencilState(_depthState.get(), 0);
     context->OMSetBlendState(_blendState.get(), blendFactor, 0xffffffff);
     context->DrawInstanced(6, list.Count(), 0, 0);
+#if defined(ENABLE_TESTS)
     g_drawCount.fetch_add(1, std::memory_order_relaxed);
+#endif
     return S_OK;
 }
 
@@ -1092,6 +1124,7 @@ void WeatherGpuRelease() noexcept
     ReleaseSRWLockExclusive(&g_gpuLock);
 }
 
+#if defined(ENABLE_TESTS)
 uint32_t WeatherGpuHeroTwinCount() noexcept
 {
     return g_heroTwinCount.load(std::memory_order_relaxed);
@@ -1101,12 +1134,14 @@ uint32_t WeatherGpuIconCellCount() noexcept
 {
     return g_iconCellCount.load(std::memory_order_relaxed);
 }
+#endif
 
 WeatherGpuResources* WeatherGpuGet() noexcept
 {
     return g_users > 0 ? &g_resources : nullptr;
 }
 
+#if defined(ENABLE_TESTS)
 uint32_t WeatherGpuCpuAtlasBytes() noexcept
 {
     AcquireSRWLockShared(&g_gpuLock);
@@ -1146,6 +1181,7 @@ uint32_t WeatherGpuLivePreparationFonts() noexcept
 {
     return g_livePreparationFonts.load(std::memory_order_relaxed);
 }
+#endif
 
 void WeatherGpuLock() noexcept
 {

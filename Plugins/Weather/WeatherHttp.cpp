@@ -43,16 +43,22 @@ std::once_flag g_curlOnce;
 SRWLOCK g_cacheLock = SRWLOCK_INIT;
 std::array<CacheEntry, kWeatherHttpCacheEntries> g_cache{};
 uint32_t g_cacheClients = 0;
+bool g_curlReady        = false;
+#if defined(ENABLE_TESTS)
 std::atomic<bool> g_failNextCacheAllocation{false};
-bool g_curlReady = false;
 std::atomic<uint32_t> g_httpGetCount{0};
 std::atomic<WeatherHttpTestTransportFn> g_testTransport{nullptr};
 std::atomic<uint64_t> g_testCacheTick{0};
+#endif
 
 [[nodiscard]] uint64_t CacheTick() noexcept
 {
+#if defined(ENABLE_TESTS)
     const uint64_t test = g_testCacheTick.load(std::memory_order_relaxed);
     return test ? test : GetTickCount64();
+#else
+    return GetTickCount64();
+#endif
 }
 
 struct FetchState final
@@ -251,8 +257,10 @@ size_t HeaderCallback(char* buffer, size_t size, size_t count, void* user) noexc
     CacheEntry candidate;
     if (! target->body || target->bytes != response.bytes)
     {
+#if defined(ENABLE_TESTS)
         if (g_failNextCacheAllocation.exchange(false, std::memory_order_relaxed))
             return E_OUTOFMEMORY;
+#endif
         candidate.body.reset(new (std::nothrow) char[static_cast<size_t>(response.bytes) + 1]);
         if (! candidate.body)
             return E_OUTOFMEMORY;
@@ -441,6 +449,7 @@ void WeatherHttpReleaseCacheClient() noexcept
     if (g_cacheClients != 0 && --g_cacheClients == 0)
         ClearCache();
 }
+#if defined(ENABLE_TESTS)
 void WeatherHttpFailNextCacheAllocationForTest(bool fail) noexcept
 {
     g_failNextCacheAllocation.store(fail, std::memory_order_relaxed);
@@ -460,10 +469,13 @@ void WeatherHttpSetTestResponse(WeatherHttpTestResponseFn response) noexcept
 {
     g_testResponse.store(response, std::memory_order_release);
 }
+#endif
 
 HRESULT WeatherHttpGet(std::string_view url, HANDLE cancelEvent, WeatherHttpResponse& response) noexcept
 {
+#if defined(ENABLE_TESTS)
     g_httpGetCount.fetch_add(1, std::memory_order_relaxed);
+#endif
     if (url.empty() || url.size() > kWeatherMaximumUrlBytes || url.find('\0') != std::string_view::npos || ! cancelEvent)
     {
         return E_INVALIDARG;
@@ -477,6 +489,7 @@ HRESULT WeatherHttpGet(std::string_view url, HANDLE cancelEvent, WeatherHttpResp
     {
         return HRESULT_FROM_WIN32(ERROR_CANCELLED);
     }
+#if defined(ENABLE_TESTS)
     if (const auto test = g_testResponse.load(std::memory_order_acquire))
     {
         const char* body     = nullptr;
@@ -489,6 +502,7 @@ HRESULT WeatherHttpGet(std::string_view url, HANDLE cancelEvent, WeatherHttpResp
         response.status = 200;
         return CopyBody(body, bytes, response.body, response.bytes, response.capacity);
     }
+#endif
     AcquireSRWLockShared(&g_cacheLock);
     CacheEntry* cached = FindCache(url);
     std::array<char, 128> etag{};
@@ -510,8 +524,9 @@ HRESULT WeatherHttpGet(std::string_view url, HANDLE cancelEvent, WeatherHttpResp
     ReleaseSRWLockShared(&g_cacheLock);
 
     std::array<char, 2048> headers{};
+    HRESULT fetched = S_OK;
+#if defined(ENABLE_TESTS)
     const auto transport = g_testTransport.load(std::memory_order_acquire);
-    HRESULT fetched      = S_OK;
     if (transport)
     {
         WeatherHttpTestTransportResponse result{sizeof(WeatherHttpTestTransportResponse)};
@@ -531,6 +546,7 @@ HRESULT WeatherHttpGet(std::string_view url, HANDLE cancelEvent, WeatherHttpResp
         }
     }
     else
+#endif
     {
         std::array<char, kWeatherMaximumUrlBytes + 1> terminated{};
         WeatherCopyNarrow(url, terminated.data(), terminated.size());
@@ -566,6 +582,7 @@ HRESULT WeatherHttpGet(std::string_view url, HANDLE cancelEvent, WeatherHttpResp
     return StoreCache(url, response, headerText);
 }
 
+#if defined(ENABLE_TESTS)
 void WeatherHttpSetTestTransport(WeatherHttpTestTransportFn transport) noexcept
 {
     g_testTransport.store(transport, std::memory_order_release);
@@ -588,3 +605,4 @@ void WeatherHttpCacheMetrics(uint32_t& clients, uint32_t& entries, uint32_t& bod
             bodyCapacityBytes += entry.bytes + 1;
     }
 }
+#endif

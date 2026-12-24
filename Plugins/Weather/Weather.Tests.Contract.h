@@ -85,12 +85,13 @@ struct WeatherTestSnapshot final
     uint32_t hongKongBytes;
 };
 
-#if defined(REDXE_PLUGIN_EXPORTS)
+#if defined(REDXE_PLUGIN_EXPORTS) && defined(ENABLE_TESTS)
 #define REDXE_WEATHER_TEST_API __declspec(dllexport)
 #else
 #define REDXE_WEATHER_TEST_API
 #endif
 
+#if defined(ENABLE_TESTS)
 extern "C" REDXE_WEATHER_TEST_API HRESULT __stdcall RedXeWeatherGetTestDiagnostics(WeatherTestDiagnostics* diagnostics) noexcept;
 extern "C" REDXE_WEATHER_TEST_API HRESULT __stdcall RedXeWeatherGetTestCacheDiagnostics(WeatherHttpCacheTestDiagnostics* diagnostics) noexcept;
 // Lower offline transport and direct cache-path probe are restricted to automated hosts. Controls change only
@@ -154,5 +155,6 @@ inline constexpr char kWeatherTryAutomaticLocationExport[]       = "RedXeWeather
 inline constexpr char kWeatherProbeHttpGetOnSmallStackExport[]   = "RedXeWeatherProbeHttpGetOnSmallStack";
 inline constexpr char kWeatherBuildTestLocationSearchUrlExport[] = "RedXeWeatherBuildTestLocationSearchUrl";
 inline constexpr char kWeatherSetTestTimeZoneExport[]            = "RedXeWeatherSetTestTimeZone";
+#endif
 
 #undef REDXE_WEATHER_TEST_API

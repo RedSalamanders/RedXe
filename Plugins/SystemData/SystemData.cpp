@@ -1533,25 +1533,31 @@ constexpr std::array kSourceRequirements{
 };
 static_assert(kSourceRequirements.size() == kDataSets.size());
 
+#if defined(ENABLE_TESTS)
 std::atomic<uint32_t> gSourceAllocationFault{0};
 std::atomic<uint32_t> gSourceArenaCount{0};
 std::atomic<uint64_t> gSourceCommittedBytes{0};
 std::atomic<uint32_t> gSourceGpuOwners{0};
 std::atomic<uint32_t> gSourceNetOwners{0};
 std::atomic<uint32_t> gSourcePowerOwners{0};
+#endif
 
 // Existing identity/RAII/reference traits intentionally delete these implicit operations.
 // Preserve aggregate and overload behavior. Owner: repository maintainers; review: 2027-01-31.
 #pragma warning(push)
 #pragma warning(disable : 4625 4626)
+#if defined(ENABLE_TESTS)
 class SystemDataSource final : public RedXeComObject<SystemDataSource, IRedXeDataSource, IRedXeSystemDataTestSource>
+#else
+class SystemDataSource final : public RedXeComObject<SystemDataSource, IRedXeDataSource>
+#endif
 {
 public:
     SystemDataSource() noexcept : _arenaCommittedBytes(SourcePageRound(sizeof(SystemDataSource)))
     {
     }
 
-#if defined(REDXE_SYSTEMDATA_TEST_API)
+#if defined(ENABLE_TESTS)
     [[nodiscard]] static HRESULT TestExternalRateRollback() noexcept;
 #endif
 
@@ -1562,6 +1568,7 @@ public:
             if ((_arenaCommittedFamilies & (uint64_t{1} << index)) != 0 && kSourceSlots[index].destroy)
                 kSourceSlots[index].destroy(ArenaAddress(kSourceSlots[index].offset));
         }
+#if defined(ENABLE_TESTS)
         if (HasStorage(SourceFamily::Gpu))
             gSourceGpuOwners.fetch_sub(1, std::memory_order_relaxed);
         if (HasStorage(SourceFamily::Net))
@@ -1570,11 +1577,13 @@ public:
             gSourcePowerOwners.fetch_sub(1, std::memory_order_relaxed);
         gSourceCommittedBytes.fetch_sub(_arenaCommittedBytes, std::memory_order_relaxed);
         gSourceArenaCount.fetch_sub(1, std::memory_order_relaxed);
+#endif
     }
 
     // RedXeComObject's final delete returns this self-owned reservation only after typed destruction.
     static void* operator new(size_t bytes, const std::nothrow_t&) noexcept
     {
+#if defined(ENABLE_TESTS)
         const uint32_t fault = gSourceAllocationFault.exchange(0, std::memory_order_relaxed);
         if (fault == 1 || bytes > kSourceControlRegionBytes)
             return nullptr;
@@ -1583,6 +1592,13 @@ public:
             return nullptr;
         gSourceArenaCount.fetch_add(1, std::memory_order_relaxed);
         gSourceCommittedBytes.fetch_add(SourcePageRound(bytes), std::memory_order_relaxed);
+#else
+        if (bytes > kSourceControlRegionBytes)
+            return nullptr;
+        wil::unique_virtualalloc_ptr<void> region{VirtualAlloc(nullptr, kSourceArenaBytes, MEM_RESERVE, PAGE_READWRITE)};
+        if (! region || ! VirtualAlloc(region.get(), SourcePageRound(bytes), MEM_COMMIT, PAGE_READWRITE))
+            return nullptr;
+#endif
         return region.release(); // Transfer to the COM lifetime; operator delete adopts it back into WIL.
     }
 
@@ -1595,6 +1611,7 @@ public:
         operator delete(address);
     }
 
+#if defined(ENABLE_TESTS)
     HRESULT STDMETHODCALLTYPE FailArenaCommitForTest(uint32_t successfulNewCommitsBeforeFailure) noexcept override
     {
         if (_collecting.test_and_set(std::memory_order_acquire))
@@ -1603,6 +1620,7 @@ public:
         _arenaFailureAfter   = successfulNewCommitsBeforeFailure;
         return S_OK;
     }
+#endif
 
     HRESULT STDMETHODCALLTYPE GetDataSets(const RedXeDataSetDescriptor** descriptors, uint32_t* count) noexcept override
     {
@@ -1719,6 +1737,7 @@ public:
         return S_OK;
     }
 
+#if defined(ENABLE_TESTS)
     HRESULT STDMETHODCALLTYPE GetTestDiagnostics(SystemDataTestDiagnostics* diagnostics) noexcept override
     {
         if (! diagnostics)
@@ -1844,6 +1863,7 @@ public:
         FinishProcessCollection(rowCount, false, hasSystemTimes, systemTotal, ++_sequence, CurrentTimestamp(), snapshot);
         return S_OK;
     }
+#endif
 
 private:
     [[nodiscard]] void* ArenaAddress(size_t offset) noexcept
@@ -1878,6 +1898,7 @@ private:
         const size_t valueCount = kMaximumProcesses * processColumns;
         if (HasStorage(family) && (! values || valueCount <= _processValueCapacity))
             return S_OK;
+#if defined(ENABLE_TESTS)
         ++_arenaCommitAttempts;
         if (_arenaFailureAfter != UINT32_MAX)
         {
@@ -1888,6 +1909,7 @@ private:
             }
             --_arenaFailureAfter;
         }
+#endif
         const size_t bytes      = values ? SourcePageRound(valueCount * sizeof(RedXeDataValue)) : slot.bytes;
         const size_t priorBytes = values ? SourcePageRound(_processValueCapacity * sizeof(RedXeDataValue)) : 0;
         auto* address           = static_cast<std::byte*>(ArenaAddress(slot.offset));
@@ -1905,6 +1927,7 @@ private:
             slot.construct(address);
         _arenaCommittedFamilies |= SourceFamilyBit(family);
         _arenaCommittedBytes += bytes - priorBytes;
+#if defined(ENABLE_TESTS)
         gSourceCommittedBytes.fetch_add(bytes - priorBytes, std::memory_order_relaxed);
         if (family == SourceFamily::Gpu)
             gSourceGpuOwners.fetch_add(1, std::memory_order_relaxed);
@@ -1912,6 +1935,7 @@ private:
             gSourceNetOwners.fetch_add(1, std::memory_order_relaxed);
         if (family == SourceFamily::Power)
             gSourcePowerOwners.fetch_add(1, std::memory_order_relaxed);
+#endif
         return S_OK;
     }
 
@@ -2078,35 +2102,37 @@ private:
 
     void PrepareBatchSamples(const RedXeDataCollectRequest& request) noexcept
     {
-        _cheapReady                = false;
-        _walkReady                 = false;
-        _processReady              = false;
-        _needProcessDetails        = false;
-        _needProcessActivity       = false;
+        _cheapReady          = false;
+        _walkReady           = false;
+        _processReady        = false;
+        _needProcessDetails  = false;
+        _needProcessActivity = false;
+#if defined(ENABLE_TESTS)
         _processSystemTimesForTest = false;
-        _gpuAdaptersReady          = false;
-        _gpuEnginesReady           = false;
-        _gpuProcessesReady         = false;
-        _disksReady                = false;
-        _diskTempsReady            = false;
-        _powerReady                = false;
-        _cpuPowerReady             = false;
-        _batteriesReady            = false;
-        _acpiReady                 = false;
-        _fanPresenceReady          = false;
-        bool needCheap             = false;
-        bool needWalk              = false;
-        bool needThreads           = false;
-        bool needGpuAdapters       = false;
-        bool needGpuEngines        = false;
-        bool needGpuProcesses      = false;
-        bool needDisks             = false;
-        bool needDiskTemps         = false;
-        bool needPower             = false;
-        bool needCpuPower          = false;
-        bool needBatteries         = false;
-        bool needAcpi              = false;
-        bool needFanPresence       = false;
+#endif
+        _gpuAdaptersReady     = false;
+        _gpuEnginesReady      = false;
+        _gpuProcessesReady    = false;
+        _disksReady           = false;
+        _diskTempsReady       = false;
+        _powerReady           = false;
+        _cpuPowerReady        = false;
+        _batteriesReady       = false;
+        _acpiReady            = false;
+        _fanPresenceReady     = false;
+        bool needCheap        = false;
+        bool needWalk         = false;
+        bool needThreads      = false;
+        bool needGpuAdapters  = false;
+        bool needGpuEngines   = false;
+        bool needGpuProcesses = false;
+        bool needDisks        = false;
+        bool needDiskTemps    = false;
+        bool needPower        = false;
+        bool needCpuPower     = false;
+        bool needBatteries    = false;
+        bool needAcpi         = false;
+        bool needFanPresence  = false;
         for (uint32_t index = 0; index < request.dataSetCount; ++index)
         {
             const char* id = request.dataSetIds[index];
@@ -2175,6 +2201,7 @@ private:
             walk.threads = needThreads ? std::span<RedXeNativeThreadRow>(Storage<SourceFamily::ThreadScratch>().rows) : std::span<RedXeNativeThreadRow>{};
             if (! needThreads)
                 walk.threadCount = 0;
+#if defined(ENABLE_TESTS)
             if (_walkTestPending)
             {
                 _walkReady                 = Storage<SourceFamily::Walk>()._walk.valid;
@@ -2182,6 +2209,7 @@ private:
                 _processSystemTimesForTest = true;
             }
             else
+#endif
                 _walkReady = RedXeNativeQueryWalk(Storage<SourceFamily::Walk>().buffer, walk);
         }
         if (needGpuAdapters)
@@ -4082,7 +4110,9 @@ private:
                                  uint64_t timestamp,
                                  const RedXeDataSnapshot** output) noexcept
     {
+#if defined(ENABLE_TESTS)
         ++_processHistoryCommits;
+#endif
         Storage<SourceFamily::Process>()._processHistory.fill({});
         for (size_t index = 0; index < rowCount; ++index)
         {
@@ -4128,18 +4158,22 @@ private:
 
     [[nodiscard]] bool ReadProcessSystemTimes(uint64_t& idle, uint64_t& total) const noexcept
     {
+#if defined(ENABLE_TESTS)
         if (_processSystemTimesForTest && _walkReady)
         {
             idle  = 0;
             total = _processTestSystemTotal;
             return total != 0;
         }
+#endif
         return ReadSystemTimes(idle, total);
     }
 
     [[nodiscard]] wil::unique_handle OpenProcessForCollection(DWORD access, DWORD pid) noexcept
     {
+#if defined(ENABLE_TESTS)
         ++_processHandleOpens;
+#endif
         return wil::unique_handle{OpenProcess(access, FALSE, pid)};
     }
 
@@ -4241,8 +4275,10 @@ private:
     [[nodiscard]] HRESULT CollectProcessRows(uint64_t timestamp, uint64_t sequence, const RedXeDataSnapshot** output) noexcept
     {
         _processValueStride = _needProcessDetails ? kProcessColumnCount : kProcessActivityColumnCount;
+#if defined(ENABLE_TESTS)
         ++_processCollections;
         _processBackend = static_cast<uint32_t>(_walkReady && Storage<SourceFamily::Walk>()._walk.valid ? kBackendNative : kBackendWin32);
+#endif
         if (_walkReady && Storage<SourceFamily::Walk>()._walk.valid)
         {
             return CollectProcessesFromWalk(timestamp, sequence, output);
@@ -4292,9 +4328,11 @@ private:
     }
 
     uint64_t _arenaCommittedBytes;
-    uint64_t _arenaCommittedFamilies   = 0;
-    uint32_t _arenaCommitAttempts      = 1;
-    uint32_t _arenaFailureAfter        = UINT32_MAX;
+    uint64_t _arenaCommittedFamilies = 0;
+#if defined(ENABLE_TESTS)
+    uint32_t _arenaCommitAttempts = 1;
+    uint32_t _arenaFailureAfter   = UINT32_MAX;
+#endif
     uint32_t _processValueCapacity     = 0;
     RedXeDataValue* _processValuesBase = nullptr;
     std::atomic_flag _collecting       = ATOMIC_FLAG_INIT;
@@ -4352,17 +4390,21 @@ private:
     RedXeDataSnapshot _threadSnapshot{};
     RedXeDataSnapshot _summarySnapshot{};
     RedXeDataSnapshot _processActivitySnapshot{};
+#if defined(ENABLE_TESTS)
     uint64_t _processCollections     = 0;
     uint64_t _processHandleOpens     = 0;
     uint64_t _processHistoryCommits  = 0;
     uint64_t _processTestSystemTotal = 0;
-    uint32_t _processValueStride     = 0;
     uint32_t _processBackend         = 0;
-    bool _processReady               = false;
-    bool _needProcessDetails         = false;
-    bool _needProcessActivity        = false;
-    bool _walkTestPending            = false;
-    bool _processSystemTimesForTest  = false;
+#endif
+    uint32_t _processValueStride = 0;
+    bool _processReady           = false;
+    bool _needProcessDetails     = false;
+    bool _needProcessActivity    = false;
+#if defined(ENABLE_TESTS)
+    bool _walkTestPending           = false;
+    bool _processSystemTimesForTest = false;
+#endif
     RedXeDataSnapshot _processSnapshot{};
     RedXeDataSnapshot _networkInterfaceSnapshot{};
     RedXeDataSnapshot _networkProtocolSnapshot{};
@@ -4385,7 +4427,7 @@ private:
 
 static_assert(sizeof(SystemDataSource) <= kSourceControlRegionBytes);
 
-#if defined(REDXE_SYSTEMDATA_TEST_API)
+#if defined(ENABLE_TESTS)
 HRESULT SystemDataSource::TestExternalRateRollback() noexcept
 {
     const auto source = std::unique_ptr<SystemDataSource>{new (std::nothrow) SystemDataSource};
@@ -4482,7 +4524,7 @@ extern "C" HRESULT __stdcall RedXeGetPluginSettingsContract(const char* pluginId
     return RedXeGetStaticPluginSettingsContract(kPluginId, pluginId, &kSettingsContract, contract);
 }
 
-#if defined(REDXE_SYSTEMDATA_TEST_API)
+#if defined(ENABLE_TESTS)
 extern "C" __declspec(dllexport) HRESULT WINAPI RedXeSystemDataTestRateRollback() noexcept
 {
     return SystemDataSource::TestExternalRateRollback();

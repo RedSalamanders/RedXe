@@ -25,9 +25,11 @@ namespace Logicon
 {
 namespace
 {
+#if defined(ENABLE_TESTS)
 std::atomic<uint32_t> g_cpuFaceCopyBytes{0};
 std::atomic<uint32_t> g_faceAllocations{0};
 std::atomic<bool> g_failNextFacePreparationForTest{false};
+#endif
 constexpr float kPadding                  = 12.0f;
 constexpr float kPageButtonRowHeight      = 38.0f;
 constexpr uint32_t kTraceLines            = 8;
@@ -1109,6 +1111,7 @@ private:
 #pragma warning(pop)
 } // namespace
 
+#if defined(ENABLE_TESTS)
 uint32_t MonitorCpuFaceCopyBytesForTest() noexcept
 {
     return g_cpuFaceCopyBytes.load(std::memory_order_relaxed);
@@ -1123,6 +1126,7 @@ void FailNextMonitorFacePreparationForTest() noexcept
 {
     g_failNextFacePreparationForTest.store(true, std::memory_order_relaxed);
 }
+#endif
 
 HRESULT CreateMonitorProvider(REFIID interfaceId, const RedXeFactoryOptions* options, IRedXeHost* host, void** result) noexcept
 {

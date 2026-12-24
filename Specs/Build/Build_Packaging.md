@@ -52,13 +52,13 @@ that link resolves app-local DLLs and `GetModuleFileNameW` against the link's di
   package root, and starts `<root>\RedXe.exe` by absolute path with the root as working directory and every argument
   passed through with `CommandLineToArgvW`-compatible quoting. It hands its standard handles to the child so
   `RedXe --help > file` and terminal output work although `RedXe.exe` is a GUI-subsystem image.
-- A normal dashboard launch returns immediately with exit code 0. For `--help`, `-h`, `/?`, `-?`, `--self-test`,
-  `--screenshot`, `--crash-test`, and `--crash-test-stack-overflow`, and for any line with an argument that
-  `RedXeFindUnknownArgument` rejects (RedXe.exe reports it and exits 2 at once), it waits for `RedXe.exe` and returns
-  its exit code unchanged, including an `NTSTATUS` above `INT_MAX` such as `0xC0000409` from a fail-fast exit.
-  `--crash-test-directory=` only changes where a crash writes its dump; it does not make an ordinary launch
-  self-terminating. `RedXe/CommandLine.h` owns the launcher's wait flag for each switch and the unknown-argument
-  scanner both executables use.
+- A normal dashboard launch returns immediately with exit code 0. For `--help`, `-h`, `/?`, `-?`, `--screenshot`
+  (and in `ENABLE_TESTS` builds `--self-test`, `--crash-probe`, `--crash-test`, `--crash-test-stack-overflow`, and
+  `--crash-test-worker`), and for any line with an argument that `RedXeFindUnknownArgument` rejects (RedXe.exe
+  reports it and exits 2 at once — including test switches in Production Release builds), it waits for `RedXe.exe`
+  and returns its exit code unchanged, including an `NTSTATUS` above `INT_MAX` such as `0xC0000409` from a fail-fast
+  exit. `RedXe/CommandLine.h` owns the launcher's wait flag for each switch and the unknown-argument scanner both
+  executables use.
 - `test.ps1` MUST run `RedXeLauncher.exe --help` and check that the RedXe help text is relayed with exit code 0, and
   that an unknown switch alone through the launcher relays its error with exit code 2.
 
@@ -92,8 +92,10 @@ The package MUST contain, with forward-slash entry names and no directory entrie
   `AVControlCamera.dll`, `AVControlCameraSetup.exe`), `WeatherLocation.exe`, `libcurl.dll`, its pinned Release `z.dll`, `Plugins/yyjson.dll`,
   the Weather Icons font and its `OFL.txt`, and `msvcp140.dll`, `msvcp140_atomic_wait.dll`, `vcruntime140.dll`,
   `vcruntime140_1.dll` at both levels are required. A missing required entry fails packaging.
-- Build artifacts, `*Tests.exe`, `SystemDataPhase0.exe`, and anything under `Plugins/ZoomSdk/` are forbidden.
-  `zoom.action.dll` opens Zoom's web join page and meeting invites in the default browser; it ships no Zoom SDK.
+- Build artifacts, `*Tests.exe`, `SystemDataPhase0.exe`, `LogiconProbe.exe` (`Plugins/LogiconProbe.exe`), and
+  anything under `Plugins/ZoomSdk/` are forbidden. `LogiconProbe.vcxproj` is also excluded from `-ProductionOnly`
+  builds (`build.ps1`). `zoom.action.dll` opens Zoom's web join page and meeting invites in the default browser; it
+  ships no Zoom SDK.
 - Both `RedXe.exe` and `RedXeLauncher.exe` MUST be Release images of the target architecture stamped with the
   package version; a Debug or mismatched stamp fails packaging.
 - `RedMonitor-LICENSE.txt` is the RedMonitor client's MIT notice and nothing else. The vendored
@@ -106,13 +108,24 @@ The package MUST contain, with forward-slash entry names and no directory entrie
   vendored file that is only the client's MIT text satisfies the same extraction.
 - The package is never written until the clean-extraction smoke accepts a staged copy: the archive is expanded into
   a fresh directory, its entry list is checked against the rules above, the packaged `RedMonitor-LICENSE.txt` is
-  checked to be exactly the MIT section, and when the host can run the platform
-  (`x64` on x64/ARM64 Windows, `ARM64` only on ARM64 Windows) the packaged `RedXe.exe --self-test --warp` MUST exit
-  0. A second hidden WARP run uses Weather as the only widget and checks successful loading and drawing from that
-  extraction. `RedXeLauncher.exe --help` MUST relay the help text and exit 0. A missing operand and a switch-shaped
-  operand MUST relay the child's diagnostic and exit 2. These run through `Invoke-RedXeStreamingProcess`
-  with a time budget (fifteen and two minutes) and a log under `.build/logs/`, which outlives the extraction; the
-  extraction is removed afterwards.
+  checked to be exactly the MIT section, and `Assert-RedXeProductionPluginExports` parses the PE32+ export directory
+  of every bundled plugin DLL (on both x64 and ARM64, even when `-SkipExecution` or cross-compiling) to verify zero
+  non-production or `ENABLE_TESTS` exports ship (allowing only `RedXeCreate`, `RedXeEnumeratePlugins`,
+  `RedXeGetPluginSettingsContract`, `RedXeGetActionContract`, `RedXePluginShutdown`, `RedXeAttachDxUi`,
+  `RedXeDetachDxUi`, and `RedXeAVControlQueryProbeStatistics`). When the host can run the platform (`x64` on x64/ARM64
+  Windows, `ARM64` only on ARM64 Windows), the smoke MUST verify:
+  - `RedXeLauncher.exe --help` exits 0, lists `--capture`, `--probe`, `--redmonitor-probe`, `--dock`, and `--settings`,
+    and omits `--self-test`, `--crash-probe`, `--crash-test`, `--crash-test-stack-overflow`, `--crash-test-worker`, and
+    `--crash-test-directory`;
+  - missing-operand and switch-operand launcher invocations relay exit code 2 and the child diagnostic;
+  - Production `RedXe.exe` (and `RedXeLauncher.exe` for `--self-test` and `--crash-probe`) refuses every
+    `ENABLE_TESTS`-only switch with exit code 2 naming the rejected switch; and
+  - a clean-extraction WARP run using Weather as the only widget with `--capture`, `--after 1250`, and `--probe=1`
+    exits 0 with a non-empty PNG (or 8 with a known GPU-less capture HRESULT `0x80004001`, `0x887A0004`, or
+    `0x80070057`), emits at least one `"event":"probe"` JSONL record, and emits no `module-map-failed` or
+    `settings-fallback-notice` record.
+  These run through `Invoke-RedXeStreamingProcess` with a time budget (two minutes per invocation) and logs under
+  `.build/logs/`, which outlive the extraction; the extraction is removed afterwards.
 
 The hosted production adapter requests a fresh version 1 smoke result under `.build/logs/package-smoke/`.
 The result binds the executed portable ZIP's pre-extraction SHA-256 to the admitted source, platform and run
@@ -135,7 +148,7 @@ produced the binaries, and the portable ZIP carries no PDB. `package.ps1` theref
   package entry `Plugins/X.dll` takes `Plugins/X.pdb` from the same folder. Shipped binaries that this repository does
   not build have no PDB there and are left out: the Visual C++ runtime DLLs and the vcpkg DLLs (`libcurl.dll`,
   `yyjson.dll`, and the zlib DLL), which the build copies without their PDBs. Any other shipped executable or DLL
-  (for example `Plugins/LogiconProbe.exe`) contributes its PDB when it has one.
+  contributes its PDB when it has one.
 - Packaging fails, naming the binary, when a required first-party binary has no PDB: `RedXe.exe`, `RedXeLauncher.exe`,
   every DLL named in `RedXe/BundledPlugins.h`, and `AVControlBroker.exe`, `AVControlCamera.dll`,
   `AVControlCameraSetup.exe`, and `WeatherLocation.exe`. It also fails when a PDB's binary is not in that output, when a

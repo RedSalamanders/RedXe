@@ -241,7 +241,9 @@ public:
     // the widget whose GPU setup failed). The copy is synchronous and under a lock, from the formatted line on the
     // caller's stack: one write per line to a pipe or a file, 256-byte chunks to a console
     // (RedXeFailureReports::WriteUtf8ToStandardError); it allocates nothing.
+#if defined(ENABLE_TESTS)
     void SetStandardErrorLog(bool enabled) noexcept;
+#endif
 
     // UI-thread cold-path registration pins a slot across construction/drawing/teardown. The host outlives the binding.
     class WidgetStatusBinding final
@@ -584,9 +586,11 @@ private:
     uint32_t _logPurgedRetentionDays = 0;
     // kShutdownLogFlushMilliseconds; tests raise it so a loaded runner cannot miss the bound.
     uint32_t _shutdownLogFlushMilliseconds = kShutdownLogFlushMilliseconds;
+#if defined(ENABLE_TESTS)
     // SetStandardErrorLog; the lock keeps the lines of concurrent callers whole.
     std::atomic<bool> _standardErrorLog{false};
     SRWLOCK _standardErrorLock = SRWLOCK_INIT;
+#endif
 #if defined(REDXE_HOST_PLUGIN_TESTS)
     // Test seam, set before the writer starts: while this manual-reset event is reset, the writer waits before it
     // takes each queued line. FlushLog sets it, so a test sees exactly which lines a flush wrote.

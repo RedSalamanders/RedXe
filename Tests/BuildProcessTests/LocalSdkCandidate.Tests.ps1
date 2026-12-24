@@ -20,7 +20,7 @@ $Descriptor='C:/synthetic-not-read/local snapshot.json';$DescriptorSha256='a'*64
 . ([scriptblock]::Create($contracts[0].Extent.Text))
 . ([scriptblock]::Create($calls[0].Extent.Text))
 if($received.ProjectRoot -cne $root -or $received.Descriptor -cne $Descriptor -or $received.ExpectedDescriptorSha256 -cne $DescriptorSha256 -or $received.Platform -cne 'x64' -or $received.BuildNumber -ne 123 -or $result.Sentinel -cne 'original broker result'){throw 'Actual local SDK routing changed source, descriptor, profile, version or result.'}
-if($received.BuildContract.Count -ne 9 -or $received.BuildContract.sdkProperty -cne 'RedXeDxUiSdkRoot' -or $received.BuildContract.outputProperty -cne 'RedXeOutputRoot' -or $received.BuildContract.metadataProject -cne 'RedXe/RedXe.vcxproj' -or $received.BuildContract.target -cne 'RedXe' -or $received.BuildContract.testsProperty -cne ''){throw 'Actual application SDK/owned-output binding changed.'}
+if($received.BuildContract.Count -ne 9 -or $received.BuildContract.sdkProperty -cne 'RedXeDxUiSdkRoot' -or $received.BuildContract.outputProperty -cne 'RedXeOutputRoot' -or $received.BuildContract.metadataProject -cne 'RedXe/RedXe.vcxproj' -or $received.BuildContract.target -cne 'RedXe' -or $received.BuildContract.testsProperty -cne 'RedXeEnableTests'){throw 'Actual application SDK/owned-output binding changed.'}
 $saved=$env:CI_NATIVE_BUILDS_DISABLED
 try{
     $env:CI_NATIVE_BUILDS_DISABLED='true';$refused=$false

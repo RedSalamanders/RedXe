@@ -12,8 +12,10 @@
 namespace Logicon
 {
 [[nodiscard]] HRESULT CreateMonitorProvider(REFIID interfaceId, const RedXeFactoryOptions* options, IRedXeHost* host, void** result) noexcept;
+#if defined(ENABLE_TESTS)
 // UI-thread Debug test accounting; Release's diagnostic stub never calls these.
 [[nodiscard]] uint32_t MonitorCpuFaceCopyBytesForTest() noexcept;
 [[nodiscard]] uint32_t MonitorFaceAllocationCountForTest() noexcept;
 void FailNextMonitorFacePreparationForTest() noexcept;
+#endif
 } // namespace Logicon

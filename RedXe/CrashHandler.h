@@ -19,6 +19,7 @@ void RetainRecentReports(const wchar_t* directory) noexcept;
 
 void ShowPreviousCrashUiIfPresent(HWND ownerWindow) noexcept;
 
+#if defined(ENABLE_TESTS)
 [[nodiscard]] HRESULT SetCrashDirectoryForTesting(const wchar_t* directory) noexcept;
 #if defined(REDXE_HOST_PLUGIN_TESTS)
 void WritePendingMarkerForTesting(const wchar_t* dumpPath) noexcept;
@@ -27,4 +28,5 @@ void WritePendingMarkerForTesting(const wchar_t* dumpPath) noexcept;
 [[noreturn]] void TriggerCrashTest() noexcept;
 [[noreturn]] void TriggerStackOverflowCrashTest() noexcept;
 [[nodiscard]] HRESULT TriggerWorkerCrashTest() noexcept;
+#endif
 } // namespace CrashHandler

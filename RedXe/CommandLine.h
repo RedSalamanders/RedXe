@@ -65,12 +65,14 @@ enum class RedXeSwitch : uint8_t
     Widget,
     After,
     Probe,
+#if defined(ENABLE_TESTS)
     SelfTest,
     CrashProbe,
     CrashTest,
     CrashTestStackOverflow,
     CrashTestWorker,
     CrashTestDirectory,
+#endif
     RedMonitorProbe,
     Count,
 };
@@ -213,6 +215,7 @@ inline constexpr std::array<RedXeCommandLineSwitch, static_cast<size_t>(RedXeSwi
                            L"[=seconds]",
                            L"Log production resource samples every 1 through 3600 seconds (default 5); keeps running.",
                            L"Diagnostics"},
+#if defined(ENABLE_TESTS)
     RedXeCommandLineSwitch{RedXeSwitch::SelfTest,
                            L"--self-test",
                            nullptr,
@@ -261,6 +264,7 @@ inline constexpr std::array<RedXeCommandLineSwitch, static_cast<size_t>(RedXeSwi
                            L"<directory>",
                            L"An existing isolated directory under the build root. Required by the --crash-test modes.",
                            L"Diagnostics"},
+#endif
     RedXeCommandLineSwitch{RedXeSwitch::RedMonitorProbe,
                            L"--redmonitor-probe",
                            nullptr,
@@ -475,7 +479,9 @@ inline constexpr int kRedXeScreenshotFailedExitCode = 8;
     text += L"RedXe — CORSAIR XENEON EDGE dashboard\n\n";
     text += L"Usage: RedXe.exe [--settings <path>] [--dock <edge>[@<monitor>] [dock options]]\n";
     text += L"                 [--capture <png> [--page <id>] [--widget <ordinal>] [--after <ms>]] [--warp]\n";
+#if defined(ENABLE_TESTS)
     text += L"       RedXe.exe --crash-probe <directory>\n";
+#endif
     text += L"       RedXe.exe --help\n";
     text += L"\nWithout switches RedXe follows the settings file under %LocalAppData%\\RedXe\\Settings and watches it for "
             L"edits:\n";
@@ -545,7 +551,11 @@ inline constexpr int kRedXeScreenshotFailedExitCode = 8;
         }
     }
     text += L"\nExit codes: 0 ok, 1 settings, 2 command line or window, 3 plugins, 5 graphics, 7 settings watcher,\n";
+#if defined(ENABLE_TESTS)
     text += L"8 screenshot capture. --self-test: 6 a failed check, 3 a failed Debug runtime check, 4 abort(), each\n";
     text += L"reported on stderr. Settings, dock, pages, and actions: docs/usage.md and docs/actions.md.\n";
+#else
+    text += L"8 screenshot capture. Settings, dock, pages, and actions: docs/usage.md and docs/actions.md.\n";
+#endif
     return text;
 }

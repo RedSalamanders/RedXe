@@ -210,6 +210,7 @@ private:
 
 [[nodiscard]] HRESULT WeatherGpuAcquire(ID3D11Device* device) noexcept;
 void WeatherGpuRelease() noexcept;
+#if defined(ENABLE_TESTS)
 // Private test accounting includes the reusable CPU atlas, independently of context-held GPU bindings.
 [[nodiscard]] uint32_t WeatherGpuCpuAtlasBytes() noexcept;
 [[nodiscard]] uint32_t WeatherGpuResourceSetCount() noexcept;
@@ -223,6 +224,7 @@ void WeatherGpuFailNextGlyphPreparationForTest() noexcept;
 [[nodiscard]] uint32_t WeatherGpuHeroTwinCount() noexcept;
 // kWeatherIconGlyphs entries that own both a 48 px cell and a 96 px twin in the shared atlas; test diagnostics only.
 [[nodiscard]] uint32_t WeatherGpuIconCellCount() noexcept;
+#endif
 // UI-thread borrow while this widget holds a GPU user. Workers never use the atlas.
 [[nodiscard]] WeatherGpuResources* WeatherGpuGet() noexcept;
 void WeatherGpuLock() noexcept;

@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <windows.h>
 
-#if defined(REDXE_PLUGIN_EXPORTS)
+#if defined(REDXE_PLUGIN_EXPORTS) && defined(ENABLE_TESTS)
 #define REDXE_LOGICON_TEST_API __declspec(dllexport)
 #else
 #define REDXE_LOGICON_TEST_API

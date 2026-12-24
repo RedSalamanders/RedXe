@@ -207,6 +207,63 @@
       "reason": "plugin contracts, shared host-settings consumers, host integration and deployment"
     },
     {
+      "pattern": "Plugins/5H4D3R5/**",
+      "scopes": [
+        "LauncherAlias",
+        "PluginContract",
+        "HostPlugin",
+        "HostSmoke",
+        "Packaging",
+        "Settings"
+      ],
+      "reason": "shader slideshow plugin contracts, host integration and deployment"
+    },
+    {
+      "pattern": "Plugins/MatrixRain/**",
+      "scopes": [
+        "LauncherAlias",
+        "PluginContract",
+        "HostPlugin",
+        "HostSmoke",
+        "Packaging",
+        "Settings"
+      ],
+      "reason": "Matrix Rain plugin contracts, host integration and deployment"
+    },
+    {
+      "pattern": "Plugins/GdiOrbit/**",
+      "scopes": [
+        "LauncherAlias",
+        "PluginContract",
+        "HostPlugin",
+        "HostSmoke",
+        "Packaging"
+      ],
+      "reason": "native-window example plugin contracts, host integration and deployment"
+    },
+    {
+      "pattern": "Plugins/RotatingTriangle/**",
+      "scopes": [
+        "LauncherAlias",
+        "PluginContract",
+        "HostPlugin",
+        "HostSmoke",
+        "Packaging"
+      ],
+      "reason": "GPU example plugin contracts, host integration and deployment"
+    },
+    {
+      "pattern": "Plugins/WeatherLocation/**",
+      "scopes": [
+        "LauncherAlias",
+        "Weather",
+        "HostPlugin",
+        "HostSmoke",
+        "Packaging"
+      ],
+      "reason": "Weather location helper integration, host integration and deployment"
+    },
+    {
       "pattern": "Plugins/SystemData/**",
       "scopes": [
         "LauncherAlias",

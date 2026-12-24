@@ -201,9 +201,9 @@ RedXe uses the shared `project-release.yml` caller for versioned releases from m
 The pinned engine reads its release version base from `Common/Version.h`. The [packaging contract](Build_Packaging.md#project-release)
 documents the operator choices and RedXe's package and installed-launcher requirements.
 
-The winget adapter declares a bounded installed RedXe alias --self-test --warp smoke in addition to the shared --help
-check for every alias. Native registry identity, exact target/version and actual manifest-based cleanup must pass on
-both architectures before submission. Source-correlated winget list is not the oracle for an unpublished version.
+The winget adapter declares a bounded installed RedXe alias `--help` check (matching `.ci/project.json`
+`winget.smokeTests`; Production Release packages omit `--self-test`). Native registry identity, exact target/version
+and actual manifest-based cleanup must pass on both architectures before submission.
 
 Application publication uses the organization WINGET_TOKEN under the owner's current public-repositories-except-DxUi
 access policy. RedSalamander and RedXe repository overrides have been removed; all six repositories are public, and
@@ -230,8 +230,8 @@ hosted-origin acceptance; neither SDK recipe supplies a product test verdict.
 DxUi provenance binds the selected build role. Test-enabled builds require RedXe.exe, AVControl.dll and
 AVControlTests.exe; ProductionOnly requires the two shipping consumers and never demands an unbuilt test target.
 Cross-role provenance cannot qualify tests or packaging. package.ps1 builds ProductionOnly by default and -SkipBuild
-requires its source/pin/profile/module hashes. The shipped product diagnostic self-test remains available for
-clean-extraction smoke.
+requires its source/pin/profile/module hashes. Clean-extraction smoke verifies the PE32+ plugin export allowlist,
+Production `--help`, exit-`2` test-switch refusals, and a Weather WARP `--capture --probe=1` run.
 
 The deployed engine admits only the three reviewed QualifiedAbiV2 producer attempts with successful x64 and ARM64
 qualification. Eligible Release roles authenticate the original run/attempt, caller/controller, archive digest and

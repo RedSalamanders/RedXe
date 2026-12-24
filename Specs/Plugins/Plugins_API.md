@@ -180,13 +180,16 @@ that a plugin author reading only `Common/PlugInterfaces/` can implement a corre
   is optional because most modules need no global shutdown. A DLL independently linking DxUi MUST export both
   `RedXeAttachDxUi` and `RedXeDetachDxUi`. The host calls the checked detach on its UI thread before unloading the
   module. See the [DxUi integration contract](../Core/Core_DxUiIntegration.md#module-ownership).
-- A plugin MAY additionally export a bounded test-support surface. It is present in Release because the required
-  Release validation drives it, so it is part of the shipped export set rather than a debug-only convenience. Each
-  such export MUST be declared in that plugin's `<Plugin>.Tests.Contract.h` (an active native test source, so it is
+- A plugin MAY additionally export a bounded test-support surface. It MUST be gated behind `#if defined(ENABLE_TESTS)`
+  so Production Release (`-ProductionOnly`) DLLs never export test entry points, fault hooks, synthetic devices, or
+  unit-test runners (`Assert-RedXeProductionPluginExports` enforces the allowlist in `Build/Package.psm1`). The sole
+  non-test diagnostic export retained in Production Release is `RedXeAVControlQueryProbeStatistics` (used by `--probe`).
+  Each test export MUST be declared in that plugin's `<Plugin>.Tests.Contract.h` (an active native test source, so it is
   listed in `Tests/native-test-files.json`; [`Build_Process.md`](../Build/Build_Process.md) "Scoped iteration and PR
-  coverage") behind a single `REDXE_*_TEST_API` macro, never as a raw `__declspec(dllexport)` in the implementation, so
-  the shipped export set is readable from the contract header.
-  The host never calls these exports. The current surface is: `RedXeMatrixRainGetTestDiagnostics`, `RedXeShadersGetTestDiagnostics`,
+  coverage") behind a single `REDXE_*_TEST_API` macro gated on `defined(REDXE_PLUGIN_EXPORTS) && defined(ENABLE_TESTS)`,
+  never as a raw `__declspec(dllexport)` in the implementation, so the test export set is readable from the contract header.
+  The host never calls these exports. In `ENABLE_TESTS` builds (`Debug`, `ASan Debug`, and `Release + -EnableTests`),
+  the current surface is: `RedXeMatrixRainGetTestDiagnostics`, `RedXeShadersGetTestDiagnostics`,
   `RedXeProcessViewerGetTestDiagnostics`, `RedXeStudioClockGetTestDiagnostics`, `RedXeStudioClockSetTestTime`,
   `RedXeDeskClockGetTestDiagnostics`, `RedXeDeskClockSetTestTime`, `RedXeWeatherGetTestDiagnostics`, and
   the cold initialization faults `RedXeProcessViewerFailNextAtlasInitialization` and
@@ -201,7 +204,7 @@ that a plugin author reading only `Common/PlugInterfaces/` can implement a corre
   `RedXeLogiconSetBrightness`, `RedXeLogiconGetMonitorTestDiagnostics`, and
   `RedXeLogiconFailNextMonitorGlyphPreparation`, and `RedXeLogiconFailNextMonitorFacePreparation`.
   The monitor exports are UI-thread Debug accounting/fault hooks;
-  Release returns a zero-resource `E_NOTIMPL` diagnostic and the fault is a no-op. The monitor fault occurs after
+  `Release + -EnableTests` returns a zero-resource `E_NOTIMPL` diagnostic and the fault is a no-op. The monitor fault occurs after
   acquiring the real temporary font owners, so cleanup on failure is validated. The face fault consumes one actual
   lazy face-copy allocation attempt and allocates nothing; hidden/clean preparations do not consume it.
   Private monitor diagnostics are 40 bytes and include live face-copy bytes and successful allocation count;

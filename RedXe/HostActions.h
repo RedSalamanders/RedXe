@@ -94,6 +94,7 @@ inline constexpr UINT_PTR kHeldInputTimerId             = 0x5C7;
 inline constexpr UINT_PTR kSequenceTimerId              = 0x5C8;
 inline constexpr uint32_t kMaximumInputBatch            = 32;
 
+#if defined(ENABLE_TESTS)
 // Counters for automated hosts and tests; every field counts since the last reset.
 struct Counters final
 {
@@ -107,8 +108,9 @@ struct Counters final
 };
 [[nodiscard]] Counters CopyCounters() noexcept;
 void ResetCounters() noexcept;
+#endif
 
-#if defined(REDXE_HOST_PLUGIN_TESTS)
+#if defined(ENABLE_TESTS) && defined(REDXE_HOST_PLUGIN_TESTS)
 // Test seam: every injection is counted and then fails with `failure`, even with device access disabled, until the
 // next call passes S_OK. A failed injection never reaches SendInput.
 void FailInjectionForTesting(HRESULT failure) noexcept;
