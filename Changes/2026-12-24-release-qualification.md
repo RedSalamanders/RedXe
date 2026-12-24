@@ -1,0 +1,1 @@
+- Include the AV Control DxUi lifetime fixture in the native test inventory and verify the hosted SDK adapter against the current DxUi lock.

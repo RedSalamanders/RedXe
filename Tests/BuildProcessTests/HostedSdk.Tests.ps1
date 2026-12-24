@@ -12,7 +12,9 @@ if($build.Count -ne 1 -or $package.Count -ne 1){throw 'Expected one actual build
 $fixture=Join-Path $repo ('.build/hosted-sdk-controls/'+[guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory((Join-Path $fixture 'Dependencies'))
 [void][IO.Directory]::CreateDirectory((Join-Path $fixture '.build/packages'))
-Copy-Item (Join-Path $repo 'Dependencies/DxUi.lock.json') (Join-Path $fixture 'Dependencies/DxUi.lock.json')
+$lockPath = Join-Path $repo 'Dependencies/DxUi.lock.json'
+$expectedLock = Get-Content -LiteralPath $lockPath -Raw | ConvertFrom-Json
+Copy-Item -LiteralPath $lockPath -Destination (Join-Path $fixture 'Dependencies/DxUi.lock.json')
 $stage=[scriptblock]::Create(@'
 param($Phase,$Configuration,$Platform,$Available,$root,$Probe)
 $profile=@('-Platform',$Platform,'-Configuration',$Configuration);$number='123';$EngineRoot='controlled-engine';$context=@{fixture=$true}
@@ -49,7 +51,7 @@ foreach($phase in @('Static','ReleaseTestBuild','ReleaseTest','Production','Qual
         & $stage $phase $configuration $platform $available $fixture $probe
         $eligible=$configuration -ceq 'Release' -and $phase -cin @('ReleaseTestBuild','Production')
         if($probe.prepares -ne [int]$eligible -or $probe.imports -ne [int]$eligible){throw "Wrong SDK preparation role/profile: $phase/$configuration/$platform"}
-        if($eligible -and ($probe.source -cne 'f2e328a0a26a18ca66bf4b2aea77bf010c9515e1' -or $probe.api -ne 4)){throw 'Adapter changed its actual lock.'}
+        if($eligible -and ($probe.source -cne $expectedLock.commit -or $probe.api -ne $expectedLock.apiRevision)){throw 'Adapter changed its actual lock.'}
         $expectedCommands=if($phase -ceq 'Production'){3}elseif($phase -cin @('ReleaseTestBuild','Qualification')){2}else{0}
         if($probe.commands.Count -ne $expectedCommands){throw 'Build/package command coverage changed.'}
         foreach($command in @($probe.commands|Where-Object{$_.script -cin @('build.ps1','package.ps1')})){

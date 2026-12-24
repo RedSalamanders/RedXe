@@ -1,1 +1,0 @@
-- Include the AV Control DxUi lifetime fixture in the native test inventory so the tooling gate checks it.
