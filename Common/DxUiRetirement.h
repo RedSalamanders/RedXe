@@ -5,7 +5,7 @@
 #include <objbase.h>
 
 #include <DxUi/Failure.h>
-#include <UIAutomationCoreApi.h>
+#include <UIAutomation.h>
 #include <algorithm>
 #include <optional>
 #include <wil/resource.h>
