@@ -24,9 +24,12 @@ template <typename Retire> HRESULT RetireDxUi(Retire retire) noexcept
             PostQuitMessage(static_cast<int>(*quit));
     });
     HRESULT result         = retire();
+    std::fprintf(stderr, "AV Control retirement: retire returned 0x%08lx.\n", static_cast<unsigned long>(result));
     while (result == HRESULT_FROM_WIN32(ERROR_BUSY) && GetTickCount64() - start < budget)
     {
+        std::fprintf(stderr, "AV Control retirement: disconnecting UI Automation providers.\n");
         result = DxUi::Failure::InvokeNative(&UiaDisconnectAllProviders);
+        std::fprintf(stderr, "AV Control retirement: disconnect returned 0x%08lx.\n", static_cast<unsigned long>(result));
         if (FAILED(result))
             break;
         const auto elapsed = GetTickCount64() - start;
@@ -51,6 +54,7 @@ template <typename Retire> HRESULT RetireDxUi(Retire retire) noexcept
             }
         }
         result = retire();
+        std::fprintf(stderr, "AV Control retirement: retry returned 0x%08lx.\n", static_cast<unsigned long>(result));
     }
     if (FAILED(result))
     {

@@ -7,6 +7,7 @@
 #include <DxUi/Failure.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <utility>
 #include <wil/result.h>
@@ -740,9 +741,18 @@ extern "C" __declspec(dllexport) HRESULT __stdcall RedXeDetachDxUi() noexcept
         return HRESULT_FROM_WIN32(ERROR_BUSY);
     if (DxUi::Failure::IsConfigured())
     {
+#if defined(ENABLE_TESTS) && defined(_M_ARM64)
+        std::fprintf(stderr, "AV Control DLL retirement: shutting down native text input.\n");
+#endif
         DxUi::ShutdownNativeTextInputForCurrentThread();
+#if defined(ENABLE_TESTS) && defined(_M_ARM64)
+        std::fprintf(stderr, "AV Control DLL retirement: releasing the retained device stack.\n");
+#endif
         (void)DxUi::ReleaseRetainedNativeDeviceStack();
     }
+#if defined(ENABLE_TESTS) && defined(_M_ARM64)
+    std::fprintf(stderr, "AV Control DLL retirement: detaching the registered module.\n");
+#endif
     return AVControl::dxUiModule.Detach();
 }
 extern "C" void __stdcall RedXePluginShutdown() noexcept

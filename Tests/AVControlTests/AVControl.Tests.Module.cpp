@@ -4,13 +4,17 @@
 #include "AVControlDiagnostics.h"
 #include "AVControlLayout.h"
 #include "AVControlSettings.h"
+#include "Common/FailureReports.h"
 #include "Common/PlugInterfaces/FactoryImpl.h"
 #include "Common/PlugInterfaces/Widget.h"
 #include "RedXe/AccessibilityHost.h"
 #include <DxUi/Failure.h>
 #include <cstdio>
+#include <cwchar>
 #include <filesystem>
+#include <iterator>
 #include <stdexcept>
+#include <strsafe.h>
 #include <thread>
 #include <wil/com.h>
 #include <wil/resource.h>
@@ -27,11 +31,42 @@ LRESULT CALLBACK AccessibilityFixtureProcedure(HWND window, UINT message, WPARAM
 uint32_t checks = 0;
 void Check(bool condition, const char* description)
 {
-    std::fprintf(stderr, "AVControl module: %s\n", description);
     ++checks;
     if (! condition)
         throw std::runtime_error(description);
 }
+#if defined(_M_ARM64)
+void ReportRetirementAddress(const wchar_t* label, uintptr_t address) noexcept
+{
+    MEMORY_BASIC_INFORMATION memory{};
+    wchar_t image[MAX_PATH]{};
+    if (VirtualQuery(reinterpret_cast<const void*>(address), &memory, sizeof(memory)) && memory.Type == MEM_IMAGE)
+    {
+        (void)GetModuleFileNameW(static_cast<HMODULE>(memory.AllocationBase), image, MAX_PATH);
+    }
+    const wchar_t* leaf = std::wcsrchr(image, L'\\');
+    const auto offset   = address - reinterpret_cast<uintptr_t>(memory.AllocationBase);
+    wchar_t line[MAX_PATH + 100]{};
+    (void)StringCchPrintfW(line,
+                           std::size(line),
+                           L"AV Control retirement %s on thread %lu at %s+0x%llx\n",
+                           label,
+                           GetCurrentThreadId(),
+                           leaf ? leaf + 1 : image,
+                           static_cast<unsigned long long>(offset));
+    RedXeFailureReports::WriteToStandardError(line);
+}
+
+LONG CALLBACK ObserveRetirementFault(EXCEPTION_POINTERS* failure) noexcept
+{
+    if (failure->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION)
+    {
+        ReportRetirementAddress(L"fault", reinterpret_cast<uintptr_t>(failure->ExceptionRecord->ExceptionAddress));
+        ReportRetirementAddress(L"link register", static_cast<uintptr_t>(failure->ContextRecord->Lr));
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
 // Existing identity/RAII/reference traits intentionally delete these implicit operations.
 // Preserve aggregate and overload behavior. Owner: repository maintainers; review: 2027-01-31.
 #pragma warning(push)
@@ -656,12 +691,21 @@ uint32_t RunModuleTests(const DxUi::Failure::HostServices& services)
     }
     shutdown();
     cleanup.release();
+#if defined(_M_ARM64)
+    auto* const observer = AddVectoredExceptionHandler(0, ObserveRetirementFault);
+    Check(observer != nullptr, "ARM64 retirement fault observer installed");
+    const auto removeObserver = wil::scope_exit([&]() noexcept { (void)RemoveVectoredExceptionHandler(observer); });
+#endif
     Check(detachDxUi() == HRESULT_FROM_WIN32(ERROR_BUSY), "retained UIA client keeps the DLL registration busy");
     VARIANT retired{};
     Check(retainedProvider && retainedProvider->GetPropertyValue(UIA_NamePropertyId, &retired) == UIA_E_ELEMENTNOTAVAILABLE && retired.vt == VT_EMPTY,
           "DLL disconnected provider remains callable until the client releases it");
+    std::fprintf(stderr, "AV Control retirement: releasing the retained provider.\n");
     retainedProvider.reset();
-    Check(AVControlTests::RetireDxUi(detachDxUi) == S_OK && detachDxUi() == S_FALSE, "released UIA client allows idempotent module detach");
+    std::fprintf(stderr, "AV Control retirement: draining DxUi.\n");
+    const HRESULT retiredResult = AVControlTests::RetireDxUi(detachDxUi);
+    std::fprintf(stderr, "AV Control retirement: confirming idempotent detach.\n");
+    Check(retiredResult == S_OK && detachDxUi() == S_FALSE, "released UIA client allows idempotent module detach");
     detachOnExit.release();
     module.reset();
     Check(! GetModuleHandleW(L"AVControl.dll"), "registered DLL can unload after provider retirement");
