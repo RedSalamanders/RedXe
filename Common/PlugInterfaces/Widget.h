@@ -423,7 +423,7 @@ interface __declspec(uuid("1B6B4F9E-5421-4B4E-BC2D-190EE6CE86CB")) __declspec(no
 };
 
 // Optional sibling interface for widgets that cache Windows user settings. The UI thread calls it for each
-// current or staged widget when the host window receives WM_SETTINGCHANGE, including hidden views.
+// current or staged widget, including hidden views, on WM_SETTINGCHANGE or WM_TIMECHANGE.
 // A widget may request a coalesced frame through IRedXeHost::RequestFrame.
 interface __declspec(uuid("68A7E639-9256-495D-9AC0-A10AD6B8C87C")) __declspec(novtable) IRedXeUserSettingsWidget : IUnknown
 {

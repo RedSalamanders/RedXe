@@ -662,6 +662,25 @@ void ValidateRendering(const Exports& exports)
     Expect(RenderOnly(*created.gpu, target, 0.0f, 144) == S_OK && Diagnostics(exports).lastMapCount == 0, "Studio Clock repeated an unchanged DPI upload");
     ValidateAllocationFreeRender(*created.gpu, target);
 
+    SetTime(exports, 2024, 12, 31, 12, 34, 1, 0);
+    const uint64_t beforeQueries = Diagnostics(exports).timeSampleCount;
+    uint32_t delay               = 0;
+    Expect(created.scheduled->GetNextFrameDelayMilliseconds(&delay) == S_OK && delay == 1 && created.scheduled->GetNextFrameDelayMilliseconds(&delay) == S_OK &&
+               delay == 1 && Diagnostics(exports).timeSampleCount == beforeQueries,
+           "Studio Clock deadline queries consumed a pending display sample");
+    const auto nextSecond = RenderAndReadback(*created.gpu, target);
+    Expect(CountActiveRingDots(nextSecond, target.width, target.height) == 2 && Diagnostics(exports).timeSampleCount == beforeQueries + 1U,
+           "Studio Clock did not sample and draw the changed time on the next frame");
+
+    wil::com_ptr_nothrow<IRedXeUserSettingsWidget> settings;
+    Expect(created.widget.query_to(settings.put()) == S_OK, "Studio Clock did not expose its clock-settings refresh");
+    const uint64_t beforeRefresh = Diagnostics(exports).timeSampleCount;
+    settings->RefreshUserSettings();
+    Expect(Diagnostics(exports).timeSampleCount == beforeRefresh, "Studio Clock sampled during the settings notification");
+    Expect(RenderOnly(*created.gpu, target, 0.0f) == S_OK && Diagnostics(exports).timeSampleCount == beforeRefresh + 1U &&
+               Diagnostics(exports).lastMapCount == 0,
+           "Studio Clock did not refresh its sample while preserving unchanged constants");
+
     D3D11_VIEWPORT shifted{
         -160.0f,
         0.0f,

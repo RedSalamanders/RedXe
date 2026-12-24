@@ -626,8 +626,8 @@ GPU vtables.
   display-off, occluded, inactive-page, and shutdown states retain no scheduled deadline.
 - A malformed or failed scheduling result is isolated and never creates a retry loop.
 
-`IRedXeUserSettingsWidget` optionally receives `WM_SETTINGCHANGE` through the application's UI thread. The host
-calls the interface on current and staged widgets. A widget refreshes retained system settings and may request a
+`IRedXeUserSettingsWidget` optionally receives `WM_SETTINGCHANGE` and `WM_TIMECHANGE` through the application's UI
+thread. The host calls the interface on current and staged widgets. A widget refreshes retained system settings and may request a
 frame through `IRedXeHost::RequestFrame`. The message and its borrowed Win32 parameters stay in the host.
 
 ## GPU widget contract
@@ -1384,8 +1384,9 @@ I/O, wait, synchronization, CPU dot loop, runtime shader compilation, timer, wor
 
 When either seconds element is visible, Studio Clock requests one millisecond after the next local second boundary;
 otherwise it requests one millisecond after the next local minute boundary. This post-boundary guard prevents a
-coarse or early host wait from rendering the prior wall-clock bucket twice. A detected wall-clock discontinuity
-requests one 1 ms corrective frame, after which a fresh guarded boundary is established. Host visibility, power,
+coarse or early host wait from rendering the prior wall-clock bucket twice. Deadline queries observe the current
+clock without consuming a render sample or changing constants. A detected wall-clock discontinuity requests a 1 ms
+corrective frame. A Windows clock-change notification makes the next frame sample immediately. Host visibility, power,
 suspend, occlusion, and active-page policy owns deadline retention, so missed hidden ticks are not replayed and the
 first recovery frame shows current local time. Device loss
 preserves validated CPU state, releases the constant buffer and shared device set idempotently, and rebuilds them
@@ -1423,8 +1424,9 @@ Bahnschrift SemiBold Condensed face, with a deterministic in-box fallback, into 
 short mip chain. It preserves the font's contours, proportions, common baseline, and real date advances; it does not
 stretch individual glyphs into synthetic fixed-width shapes.
 
-The atlas is rasterized during transactional device-resource initialization and again on `OnTargetSizeChanged`, at a
-resolution tier chosen from the size the host is about to draw. Every cell, offset, and em size scales with the tier,
+The atlas is rasterized during transactional device-resource initialization and again on `OnTargetSizeChanged`. From
+the first size notification after attachment, the provider selects the largest requested tier of its attached widgets.
+Every cell, offset, and em size scales with the tier,
 so normalized atlas coordinates are identical across tiers and the pixel shader needs only the live edge length. The
 base tier is 1024 square; a second tier of 2048 square covers a widget drawn larger than the base tier can resolve,
 which no amount of filtering can fix because the detail was never rasterized. Mip levels cover the opposite case, a
@@ -1435,8 +1437,9 @@ and under 6 MiB at the second, and the higher tier is only built while a widget 
 The constraint is on the steady path, not on DirectWrite. Each rasterization loads the system32 DirectWrite module
 through an isolated factory and releases its module handle, factory, font faces, analysis objects, and temporary CPU
 coverage before returning. Inactive discovery and `Render` do no font lookup, shaping, rasterization, or allocation. A
-failed tier change leaves the previous atlas intact and the widget still renders. The composition scales uniformly and
-centers within landscape, portrait, minimum, and DPI-adjusted viewports without stretching individual cards. It loads
+failed tier change leaves the previous atlas intact and the widget still renders. On the next draw, each attached
+widget refreshes cached glyph advances and shader constants when the shared tier changes. The composition scales
+uniformly and centers within landscape, portrait, minimum, and DPI-adjusted viewports without stretching individual cards. It loads
 no WIC, loose font or image asset, or runtime shader compiler.
 
 At a changed local-time sample, all changed tiles share one two-phase transition: the old upper half rotates to the
@@ -1445,9 +1448,11 @@ remain static. Smooth monotonic progress uses measured frame delta, angle-depend
 final target has no retained moving face. A date change cross-fades the date once. A gap greater than two seconds,
 device recovery, or first visible frame snaps to current local time and never replays missed ticks.
 
-The provider owns four embedded stripped Shader Model 5.0 blobs, one 1024×1024 `R8_UNORM` atlas, one 400-byte
+The provider owns four embedded stripped Shader Model 5.0 blobs, one tiered `R8_UNORM` atlas, one 400-byte
 dynamic visual constant buffer, and immutable sampler, blend,
-rasterizer, and depth states. It creates the set transactionally per provider/device and releases it idempotently.
+rasterizer, and depth states. Attached siblings share that set on one device. The last detach releases it.
+Device loss and widget destruction both detach idempotently. If a departing sibling held the highest tier, the
+remaining atlas can shrink on the next size notification, where texture creation is allowed.
 Geometry comes from `SV_VertexID`; there are no vertex, index, instance-offset, per-tile, off-screen, depth-texture, or post-process
 resources. A static frame submits one constant upload only when cached visual state changed, one background draw,
 and one 40-instance draw containing the twelve card halves and twenty-eight glyph/separator/date instances. An
@@ -1456,12 +1461,14 @@ maps compact instance IDs into the original logical ranges without changing prim
 Thus a frame uses two draws with 40 submitted instances while static or 46 while animating; logical instance indices
 remain within 0 through 59. No per-frame offset-buffer binding or additional constant upload is required.
 
-The first frame samples local time and requests one immediate bootstrap frame when necessary. A static clock requests
+The first frame samples local time and requests one immediate bootstrap frame when necessary. Deadline queries leave
+time samples and transition progress to rendering. A static clock requests
 the remaining 1–1000 milliseconds to the next local second. A detected changed sample and every active flip frame
 request one millisecond; completion returns immediately to the remaining second deadline. Ordinary execution samples
 time at most once per displayed second. The plugin owns no timer, worker, HWND, wait, I/O, or synchronization, and its
 render path performs no heap allocation. Host visibility, power, suspension, occlusion, active-page, and continuous-
-sibling policy owns deadline retention, pacing, and suppression. `WM_TIMECHANGE` invalidates one host frame.
+sibling policy owns deadline retention, pacing, and suppression. `WM_TIMECHANGE` requests a fresh clock sample on the
+invalidated host frame.
 
 Weather manual city lookup MUST encode the UTF-8 location as one URL query value. ASCII unreserved bytes pass through;
 all other bytes, including spaces, Unicode bytes, and query delimiters, use percent encoding. The bounded builder
