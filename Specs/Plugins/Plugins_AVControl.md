@@ -96,7 +96,8 @@ of several providers MUST NOT clear a surviving widget's model. A provider alloc
 unused cache while preserving one held by existing providers. Queued/in-flight host control work retains its
 retiring coordinator through synchronized completion; its callback wait drains before final destruction. A revisit
 constructs a fresh coordinator and never publishes an old work result into the new model or reuses its borrowed
-host. The image pin for disconnected UIA providers remains process scoped and retains no coordinator or helper.
+host. A retained, disconnected UIA provider keeps the DLL mapped until checked detach succeeds. The provider
+retains no coordinator or helper.
 
 The shipped-DLL tests MUST cover cold failure, synthetic-only cold and surviving-provider allocation faults and
 their consumed-fault retries, independent providers, widget-held provider references, failed

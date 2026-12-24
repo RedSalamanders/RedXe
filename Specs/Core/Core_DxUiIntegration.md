@@ -277,8 +277,9 @@ on assertion failure. The later camera fixtures enter their own MTA after this d
 
 Destroy application windows, text services, widget and provider owners, and stop host-owned work before module
 retirement. `RedXePluginShutdown` runs once before the checked `RedXeDetachDxUi`. A retained UI Automation peer
-keeps registration and the DLL image alive until release. The EXE alone disconnects process-wide UIA providers
-and retries detach and uninstall within a five-second cooperative drain budget while COM and the reporter are live.
+keeps registration and the DLL image alive until release. On a busy result, the EXE requests one process-wide UIA
+disconnect per drain. It pumps pending release messages and retries detach and uninstall within the same five-second
+budget while COM and the reporter are live.
 During a busy retry it polls retained construction and service workers with zero wait. When the last worker has
 returned, the host joins it and finishes ordinary shutdown before retrying detach. A drain failure keeps COM,
 the reporter, and any retained module alive through process termination.
