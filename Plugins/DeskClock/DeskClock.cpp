@@ -1433,8 +1433,10 @@ public:
             *delayMilliseconds = 1;
             return S_OK;
         }
-        const double rounded = std::ceil(_millisecondsUntilSample);
-        *delayMilliseconds   = static_cast<uint32_t>(std::clamp(rounded, 1.0, static_cast<double>(kRedXeMaximumScheduledFrameDelayMilliseconds)));
+        // Float frame deltas can leave an integral deadline just above a whole millisecond.
+        const double remainingMilliseconds = std::round(_millisecondsUntilSample * 1'000.0) / 1'000.0;
+        const double rounded               = std::ceil(remainingMilliseconds);
+        *delayMilliseconds                 = static_cast<uint32_t>(std::clamp(rounded, 1.0, static_cast<double>(kRedXeMaximumScheduledFrameDelayMilliseconds)));
         return S_OK;
     }
 
