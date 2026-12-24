@@ -381,6 +381,13 @@ $avControlTests = Join-Path $repoRoot ".build\$Platform\$Configuration\AVControl
 Write-Host 'Running AV Control model, input and layout tests...' -ForegroundColor Cyan
 $avControlProcess = Invoke-RedXeStreamingProcess -FilePath $avControlTests -WorkingDirectory $repoRoot -TimeoutSeconds $testTimeoutSeconds -LogPath (Join-Path $evidence.Path ([IO.Path]::GetFileName($avControlTests) + '.log')) -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8
 if ($avControlProcess -ne 0) {
+    if ($Platform -eq 'ARM64' -and $avControlProcess -eq -1073741819) {
+        $profileOutput = Split-Path -Parent $avControlTests
+        foreach ($image in @('AVControlTests.exe', 'AVControlTests.pdb', 'Plugins/AVControl.dll', 'Plugins/AVControl.pdb')) {
+            $diagnostic = Join-Path $profileOutput $image
+            if ([IO.File]::Exists($diagnostic)) { Copy-Item -LiteralPath $diagnostic -Destination $evidence.Path }
+        }
+    }
     throw "AV Control tests failed with exit code $($avControlProcess)."
 }
 # The suite's own stage watchdog must turn a stage that never returns into exit code 10 that names the stage; 3 and 4
