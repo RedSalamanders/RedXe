@@ -13,7 +13,7 @@
 namespace RedXe
 {
 // Run on the host STA after closing new UIA entry points, while COM and the DxUi reporter are still live.
-template <typename Retire> HRESULT DrainDxUiRetirement(Retire retire) noexcept
+template <typename Retire> [[nodiscard]] HRESULT DrainDxUiRetirement(Retire retire) noexcept
 {
     constexpr HRESULT busy     = HRESULT_FROM_WIN32(ERROR_BUSY);
     constexpr ULONGLONG budget = 5'000;

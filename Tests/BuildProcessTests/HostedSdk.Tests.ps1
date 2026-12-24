@@ -51,7 +51,9 @@ foreach($phase in @('Static','ReleaseTestBuild','ReleaseTest','Production','Qual
         & $stage $phase $configuration $platform $available $fixture $probe
         $eligible=$configuration -ceq 'Release' -and $phase -cin @('ReleaseTestBuild','Production')
         if($probe.prepares -ne [int]$eligible -or $probe.imports -ne [int]$eligible){throw "Wrong SDK preparation role/profile: $phase/$configuration/$platform"}
-        if($eligible -and ($probe.source -cne $expectedLock.commit -or $probe.api -ne $expectedLock.apiRevision)){throw 'Adapter changed its actual lock.'}
+        if ($eligible -and ($probe.source -cne $expectedLock.commit -or $probe.api -ne $expectedLock.apiRevision)) {
+            throw 'The adapter must pass the commit and API revision from the DxUi lock.'
+        }
         $expectedCommands=if($phase -ceq 'Production'){3}elseif($phase -cin @('ReleaseTestBuild','Qualification')){2}else{0}
         if($probe.commands.Count -ne $expectedCommands){throw 'Build/package command coverage changed.'}
         foreach($command in @($probe.commands|Where-Object{$_.script -cin @('build.ps1','package.ps1')})){
