@@ -1,6 +1,7 @@
 #include "Application.h"
 #include "CommandLine.h"
 #include "Common/CommandLineOutput.h"
+#include "Common/DxUiRetirement.h"
 #include "Common/FailureReports.h"
 #include "Common/Resources.h"
 #include "CrashHandler.h"
@@ -12,7 +13,6 @@
 
 #include <DxUi/DxUi.h>
 #include <DxUi/Failure.h>
-#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cwchar>
@@ -20,15 +20,12 @@
 #include <memory>
 #include <new>
 #include <objbase.h>
-#include <optional>
 #include <shellapi.h>
 #include <string>
 #include <string_view>
 #include <wil/resource.h>
 #include <wil/result.h>
 #include <windows.h>
-
-#include <UIAutomationCoreApi.h>
 
 namespace
 {
@@ -130,48 +127,13 @@ HRESULT ReportDxUiFailure(void*, const DxUi::Failure::Record& record) noexcept
 HRESULT RetireDxUi(DxUi::Failure::ProcessHooks& hooks) noexcept
 {
     DxUi::ShutdownNativeTextInputForCurrentThread();
-    constexpr HRESULT busy            = HRESULT_FROM_WIN32(ERROR_BUSY);
-    constexpr DWORD drainMilliseconds = 5'000;
-    const ULONGLONG start             = GetTickCount64();
-    std::optional<WPARAM> quit;
-    const auto restoreQuit = wil::scope_exit([&]() noexcept
-    {
-        if (quit)
-            PostQuitMessage(static_cast<int>(quit.value()));
-    });
-    auto& host             = PluginHost::Instance();
-    for (;;)
+    auto& host = PluginHost::Instance();
+    return RedXe::DrainDxUiRetirement([&]() noexcept
     {
         host.ResumeRetainedShutdown();
         const HRESULT modules = host.RetireDxUiModules();
-        const HRESULT retired = modules == S_OK ? hooks.Uninstall() : modules;
-        if (retired != busy)
-            return retired;
-        const auto elapsed = GetTickCount64() - start;
-        if (elapsed >= drainMilliseconds)
-            return busy;
-        RETURN_IF_FAILED(DxUi::Failure::InvokeNative(&UiaDisconnectAllProviders));
-        const ULONGLONG afterDisconnect = GetTickCount64() - start;
-        if (afterDisconnect >= drainMilliseconds)
-            continue; // Check whether the disconnection retired the final provider before returning BUSY.
-        const DWORD wait = static_cast<DWORD>(std::min<ULONGLONG>(50, drainMilliseconds - afterDisconnect));
-        if (MsgWaitForMultipleObjectsEx(0, nullptr, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_FAILED)
-            return HRESULT_FROM_WIN32(GetLastError());
-        // The application closed its entry points. Dispatch a bounded batch for COM/UIA release delivery.
-        for (unsigned count = 0; count < 64; ++count)
-        {
-            MSG pending{};
-            if (! PeekMessageW(&pending, nullptr, 0, 0, PM_REMOVE))
-                break;
-            if (pending.message == WM_QUIT)
-            {
-                if (! quit)
-                    quit = pending.wParam;
-                continue;
-            }
-            (void)DxUi::Failure::InvokeNative(&DispatchMessageW, &pending);
-        }
-    }
+        return modules == S_OK ? hooks.Uninstall() : modules;
+    });
 }
 
 int RunApplication(HINSTANCE instance, int showCommand) noexcept

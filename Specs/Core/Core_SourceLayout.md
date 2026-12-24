@@ -22,6 +22,7 @@ Common/Actions/
   FluentGlyphNames.h, GlyphIcon.*  Segoe Fluent Icons name table and DirectWrite glyph rasterization shared by Logicon faces and Launcher tiles
 Common/
   CommandLineOutput.h Unicode console and UTF-8 redirected output used by RedXe and the alias launcher
+  DxUiRetirement.h  Host STA drain shared by application shutdown and AV Control test teardown
   MonitorDiagnostics.* RedXe's only RedMonitor adapter: ETW provider, log-level mapping, --redmonitor launch and --redmonitor-probe
 ThirdParty/RedMonitor/ Hash-pinned RedMonitor client header and licence (Dependencies/RedMonitor.lock.json; Verify-/Update-RedMonitorClient.ps1)
 Plugins/
