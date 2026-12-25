@@ -50,6 +50,7 @@ namespace
     return true;
 }
 
+#if defined(ENABLE_TESTS)
 [[nodiscard]] bool ReadCrashTestDirectory(wchar_t* const* arguments, int argumentCount, std::wstring_view& directory) noexcept
 {
     for (int index = 1; index < argumentCount;)
@@ -65,6 +66,7 @@ namespace
     }
     return true;
 }
+#endif
 
 // Command-line text (the `--help` catalog or an argument error) goes to the console this process was started from
 // (a GUI process has none of its own, so it attaches to the parent's), to a redirected stream as UTF-8, or, without
@@ -150,23 +152,31 @@ try
 
     // Help wins over everything else on the line, and every other token must be a catalogued switch or its value
     // so a typo never runs the dashboard with a silently ignored option.
+#if defined(ENABLE_TESTS)
     const bool selfTest = RedXeHasSwitch(arguments.get(), argumentCount, RedXeSwitch::SelfTest);
+#else
+    constexpr bool selfTest = false;
+#endif
     // test.ps1 runs the self-test and agents run captures unattended: such a run never waits on a modal box. Its caller
     // reads the exit code, the console or redirected output, and (for a capture) the JSONL log, and a failed Debug
     // check ends it with its report instead of a dialog.
     std::wstring_view screenshotPath;
+    const bool validCapture     = GetValueArgument(arguments.get(), argumentCount, RedXeSwitchName(RedXeSwitch::Screenshot), screenshotPath);
+    const bool screenshotSwitch = ! validCapture || ! screenshotPath.empty();
+#if defined(ENABLE_TESTS)
     std::wstring_view crashProbeDirectory;
     std::wstring_view crashTestDirectory;
-    const bool validCapture           = GetValueArgument(arguments.get(), argumentCount, RedXeSwitchName(RedXeSwitch::Screenshot), screenshotPath);
     const bool validCrashProbe        = GetValueArgument(arguments.get(), argumentCount, RedXeSwitchName(RedXeSwitch::CrashProbe), crashProbeDirectory);
     const bool validCrashDirectory    = ReadCrashTestDirectory(arguments.get(), argumentCount, crashTestDirectory);
-    const bool screenshotSwitch       = ! validCapture || ! screenshotPath.empty();
     const bool crashProbe             = ! validCrashProbe || ! crashProbeDirectory.empty();
     const bool crashTest              = RedXeHasSwitch(arguments.get(), argumentCount, RedXeSwitch::CrashTest);
     const bool stackOverflowCrashTest = RedXeHasSwitch(arguments.get(), argumentCount, RedXeSwitch::CrashTestStackOverflow);
     const bool workerCrashTest        = RedXeHasSwitch(arguments.get(), argumentCount, RedXeSwitch::CrashTestWorker);
     const int crashModes              = static_cast<int>(crashProbe) + crashTest + stackOverflowCrashTest + workerCrashTest;
     const bool unattended             = RedXeIsUnattendedRun(selfTest, screenshotSwitch) || crashModes != 0 || ! crashTestDirectory.empty();
+#else
+    const bool unattended = RedXeIsUnattendedRun(selfTest, screenshotSwitch);
+#endif
     if (unattended)
     {
         RedXeFailureReports::RouteAwayFromDialogs();
@@ -304,6 +314,7 @@ try
             }
         }
     }
+#if defined(ENABLE_TESTS)
     if (! validCrashProbe || ! validCrashDirectory || crashModes > 1 || (! crashTestDirectory.empty() && (crashModes == 0 || crashProbe)))
     {
         ReportCommandLineError(IDS_USAGE_CRASH_PROBE, unattended);
@@ -330,6 +341,7 @@ try
         }
         CrashHandler::TriggerCrashTest();
     }
+#endif
 
     if (! unattended && probeSeconds == 0)
     {
@@ -400,7 +412,11 @@ try
                 // The first request of the process, so never busy; the window closes once the capture has run.
                 (void)application->RequestScreenshot(screenshotPath, screenshotPage, screenshotDelayMilliseconds, screenshotWidgetOrdinal, true);
             }
+#if defined(ENABLE_TESTS)
             exitCode = selfTest ? application->RunSelfTest(settingsPath) : application->Run(showCommand, settingsPath);
+#else
+            exitCode = application->Run(showCommand, settingsPath);
+#endif
             // Exit 8 unless the PNG was written, including a run that ended before its capture finished and one that
             // a startup, graphics, or rendering failure closed first.
             if (screenshotRun)

@@ -101,6 +101,7 @@ try {
     Reject 'a package with a legacy settings schema' { Assert-RedXePackageEntries -RepoRoot $repo -Entries ($required + 'Settings/RedXe.settings.schema.json') }
     Reject 'a package with a PDB' { Assert-RedXePackageEntries -RepoRoot $repo -Entries ($required + 'RedXe.pdb') }
     Reject 'a package with the Zoom SDK' { Assert-RedXePackageEntries -RepoRoot $repo -Entries ($required + 'Plugins/ZoomSdk/tp.dll') }
+    Reject 'a package with LogiconProbe.exe' { Assert-RedXePackageEntries -RepoRoot $repo -Entries ($required + 'Plugins/LogiconProbe.exe') }
     Reject 'a package with a test executable' { Assert-RedXePackageEntries -RepoRoot $repo -Entries ($required + 'SettingsTests.exe') }
     Write-Host 'PASS package entry policy'
 
@@ -187,13 +188,13 @@ try {
         'RedXeBundledPluginSpec{"builtin.beta", L"Beta.dll"},')
     $linked = [datetime]::new(2026, 10, 29, 12, 0, 0, [DateTimeKind]::Utc)
     $runtimeDlls = @('msvcp140.dll', 'msvcp140_atomic_wait.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
-    # First-party: the executables, the catalogued plugins, the helpers, and one extra shipped tool (LogiconProbe.exe).
+    # First-party: the executables, the catalogued plugins, the helpers, and one extra shipped tool (OptionalTool.exe).
     $firstPartyBinaries = @('RedXe.exe', 'RedXeLauncher.exe', 'Plugins/Alpha.dll', 'Plugins/Beta.dll', 'Plugins/AVControlBroker.exe', 'Plugins/AVControlCamera.dll',
-        'Plugins/AVControlCameraSetup.exe', 'Plugins/WeatherLocation.exe', 'Plugins/LogiconProbe.exe')
+        'Plugins/AVControlCameraSetup.exe', 'Plugins/WeatherLocation.exe', 'Plugins/OptionalTool.exe')
     # Built elsewhere: vcpkg DLLs copied into the output (DLLs only), shipped with no PDB.
     $thirdPartyBinaries = @('yyjson.dll', 'Plugins/yyjson.dll', 'Plugins/libcurl.dll', 'Plugins/z.dll')
     $expectedPdbs = @('Plugins/AVControlBroker.pdb', 'Plugins/AVControlCamera.pdb', 'Plugins/AVControlCameraSetup.pdb', 'Plugins/Alpha.pdb', 'Plugins/Beta.pdb',
-        'Plugins/LogiconProbe.pdb', 'Plugins/WeatherLocation.pdb', 'RedXe.pdb', 'RedXeLauncher.pdb')
+        'Plugins/OptionalTool.pdb', 'Plugins/WeatherLocation.pdb', 'RedXe.pdb', 'RedXeLauncher.pdb')
     $symbolListing = $firstPartyBinaries + $thirdPartyBinaries + $runtimeDlls + @($runtimeDlls | ForEach-Object { "Plugins/$_" }) +
         @('LICENSE.txt', 'README.txt', 'Settings/RedXe.settings.json', 'Plugins/weathericons-regular-webfont.ttf', 'Plugins/OFL.txt')
     function New-FakeFile([string] $Path, [string] $Content, [datetime] $WhenUtc) {
@@ -298,12 +299,12 @@ try {
         } -Naming @("'$victim'", 'No PDB for the first-party binary')
         if (@(Get-ChildItem -LiteralPath $failedPackages -Force).Count -ne 0) { throw "A failed symbols run left files behind: $((Get-ChildItem -LiteralPath $failedPackages -Force).Name -join ', ')" }
     }
-    # A shipped tool that neither the plugin catalog nor the helper list requires (LogiconProbe.exe) is archived when it
+    # A shipped tool that neither the plugin catalog nor the helper list requires (OptionalTool.exe) is archived when it
     # has a PDB and, like any other binary without one, left out when it has none.
     $probeOutput = New-SymbolOutput 'symbol-output-probe'
-    Remove-Item -LiteralPath (Join-Path $probeOutput 'Plugins\LogiconProbe.pdb')
+    Remove-Item -LiteralPath (Join-Path $probeOutput 'Plugins\OptionalTool.pdb')
     $withoutProbe = New-RedXeSymbolArchive -RepoRoot $symbolRepo -Version '1.0.42' -Platform x64 -PackageEntries $symbolListing -BuildOutput $probeOutput -OutputDirectory (Join-Path $symbolPackages 'probe')
-    if ($withoutProbe.Entries -ccontains 'Plugins/LogiconProbe.pdb' -or $withoutProbe.Excluded -cnotcontains 'Plugins/LogiconProbe.exe' -or $withoutProbe.Entries.Count -ne $expectedPdbs.Count - 1) { throw 'An unrequired binary without a PDB must be left out.' }
+    if ($withoutProbe.Entries -ccontains 'Plugins/OptionalTool.pdb' -or $withoutProbe.Excluded -cnotcontains 'Plugins/OptionalTool.exe' -or $withoutProbe.Entries.Count -ne $expectedPdbs.Count - 1) { throw 'An unrequired binary without a PDB must be left out.' }
     $noBinary = New-SymbolOutput 'symbol-output-binary-missing'
     Remove-Item -LiteralPath (Join-Path $noBinary 'Plugins\Alpha.dll')
     Reject 'a PDB whose shipped binary is not in the output' {
@@ -346,6 +347,56 @@ try {
         if ($realSymbols.Entries -cnotcontains $pdb) { throw "The real required set lacks $pdb." }
     }
     Write-Host 'PASS symbols ZIP covers the real required first-party set'
+
+    # PE export allowlist check: synthetic PE32+ DLL fixtures (one clean, one exporting a forbidden test symbol).
+    function New-SyntheticPe32PlusWithExports([string] $Path, [string[]] $ExportNames) {
+        $buf = New-Object byte[] 0x600
+        $buf[0] = 0x4D; $buf[1] = 0x5A # MZ
+        [BitConverter]::GetBytes([int32]0x80).CopyTo($buf, 0x3C)
+        $pe = 0x80
+        $buf[$pe] = 0x50; $buf[$pe + 1] = 0x45 # PE\0\0
+        [BitConverter]::GetBytes([uint16]0x8664).CopyTo($buf, $pe + 4) # AMD64
+        [BitConverter]::GetBytes([uint16]1).CopyTo($buf, $pe + 6) # NumberOfSections
+        [BitConverter]::GetBytes([uint16]0xF0).CopyTo($buf, $pe + 20) # SizeOfOptionalHeader
+        $opt = $pe + 24
+        [BitConverter]::GetBytes([uint16]0x20B).CopyTo($buf, $opt) # PE32+
+        [BitConverter]::GetBytes([uint32]16).CopyTo($buf, $opt + 108) # NumberOfRvaAndSizes
+        [BitConverter]::GetBytes([uint32]0x1000).CopyTo($buf, $opt + 112) # Export RVA
+        [BitConverter]::GetBytes([uint32]0x200).CopyTo($buf, $opt + 116) # Export Size
+        $sec = $opt + 0xF0
+        [BitConverter]::GetBytes([uint32]0x400).CopyTo($buf, $sec + 8) # VirtualSize
+        [BitConverter]::GetBytes([uint32]0x1000).CopyTo($buf, $sec + 12) # VirtualAddress
+        [BitConverter]::GetBytes([uint32]0x400).CopyTo($buf, $sec + 16) # SizeOfRawData
+        [BitConverter]::GetBytes([uint32]0x200).CopyTo($buf, $sec + 20) # PointerToRawData
+        $exp = 0x200
+        [BitConverter]::GetBytes([uint32]$ExportNames.Count).CopyTo($buf, $exp + 24) # NumberOfNames
+        [BitConverter]::GetBytes([uint32]0x1040).CopyTo($buf, $exp + 32) # AddressOfNames RVA
+        $namesTable = 0x240
+        $strRva = 0x1100
+        $strOffset = 0x300
+        for ($i = 0; $i -lt $ExportNames.Count; ++$i) {
+            [BitConverter]::GetBytes([uint32]$strRva).CopyTo($buf, $namesTable + ($i * 4))
+            $ascii = [Text.Encoding]::ASCII.GetBytes($ExportNames[$i])
+            $ascii.CopyTo($buf, $strOffset)
+            $strOffset += $ascii.Length + 1
+            $strRva += $ascii.Length + 1
+        }
+        [void](New-Item -ItemType Directory -Path (Split-Path -Parent $Path) -Force)
+        [IO.File]::WriteAllBytes($Path, $buf)
+    }
+    $exportRepo = Join-Path $fixture 'export-repo'
+    [void](New-Item -ItemType Directory -Path (Join-Path $exportRepo 'RedXe') -Force)
+    Set-Content -LiteralPath (Join-Path $exportRepo 'RedXe\BundledPlugins.h') -Value 'RedXeBundledPluginSpec{"builtin.sample", L"Sample.dll"},'
+    $exportPlugins = Join-Path $exportRepo 'Plugins'
+    New-SyntheticPe32PlusWithExports (Join-Path $exportPlugins 'Sample.dll') @('RedXeCreate', 'RedXeEnumeratePlugins', 'RedXePluginShutdown')
+    $foundExports = @(Get-RedXePeExports -Path (Join-Path $exportPlugins 'Sample.dll'))
+    if (($foundExports -join ',') -cne 'RedXeCreate,RedXeEnumeratePlugins,RedXePluginShutdown') { throw "Unexpected PE exports parsed: $($foundExports -join ',')" }
+    Assert-RedXeProductionPluginExports -RepoRoot $exportRepo -PluginDirectory $exportPlugins
+    New-SyntheticPe32PlusWithExports (Join-Path $exportPlugins 'Sample.dll') @('RedXeCreate', 'RedXeSampleGetTestDiagnostics')
+    Reject 'a production plugin DLL exporting a test symbol' {
+        Assert-RedXeProductionPluginExports -RepoRoot $exportRepo -PluginDirectory $exportPlugins
+    } -Naming @('Sample.dll', 'RedXeSampleGetTestDiagnostics')
+    Write-Host 'PASS PE32+ production plugin export allowlist'
 
     # What a built package cannot show here, because no real build exists in this suite: package.ps1 writes the ZIP,
     # both ZIPs write their sidecar through one writer, the package carries and re-checks the RedMonitor notice, and its

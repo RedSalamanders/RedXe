@@ -79,6 +79,7 @@ enum class WeatherDensity : uint32_t
     Standard,
 };
 
+#if defined(ENABLE_TESTS)
 std::atomic<uint32_t> gLiveProviderCount{0};
 std::atomic<uint32_t> gLiveWidgetCount{0};
 std::atomic<uint32_t> gPaintCount{0};
@@ -110,6 +111,7 @@ std::array<wchar_t, 64> gLastAttribution{}; // Protected by gLastLocationLock; t
 std::atomic<bool> gUseTestSnapshot{false};
 WeatherSnapshot gTestSnapshot{};
 SRWLOCK gTestSnapshotLock = SRWLOCK_INIT;
+#endif
 
 [[nodiscard]] WeatherDensity DensityForSize(float width, float height, bool raised) noexcept
 {
@@ -419,7 +421,9 @@ void ReportStatus(IRedXeHost* host, const char* instanceId, uint32_t status, con
     }
     RedXeWidgetStatusReport report{sizeof(RedXeWidgetStatusReport), status, reason};
     (void)host->ReportWidgetStatus(instanceId, &report);
+#if defined(ENABLE_TESTS)
     gLastStatus.store(status, std::memory_order_relaxed);
+#endif
 }
 
 void LogWeather(IRedXeHost* host, uint32_t level, const char* instanceId, const char* eventId, const char* message, HRESULT code = S_OK) noexcept
@@ -450,7 +454,9 @@ public:
           _host(host)
     {
         WeatherCopyNarrow(instanceId ? instanceId : "", _instanceId.data(), _instanceId.size());
+#if defined(ENABLE_TESTS)
         gLiveWidgetCount.fetch_add(1, std::memory_order_relaxed);
+#endif
         WeatherHttpAcquireCacheClient();
         LogWeather(_host, RedXeLogLevelInfo, _instanceId.data(), "widget-created", "weather widget constructed.");
         ReportStatus(_host, _instanceId.data(), RedXeWidgetStatusInitializing, L"Waiting for weather.");
@@ -462,7 +468,9 @@ public:
         {
             WeatherGpuRelease();
         }
+#if defined(ENABLE_TESTS)
         gLiveWidgetCount.fetch_sub(1, std::memory_order_relaxed);
+#endif
         WeatherHttpReleaseCacheClient();
     }
 
@@ -638,8 +646,10 @@ public:
 
     HRESULT STDMETHODCALLTYPE OnDeviceCreated(const RedXeGpuDeviceContext* context) noexcept override
     {
+#if defined(ENABLE_TESTS)
         if (_visible.load(std::memory_order_acquire))
             gDeviceCallbacksWhileVisible.fetch_add(1, std::memory_order_relaxed);
+#endif
         if (! context || context->sizeBytes != sizeof(RedXeGpuDeviceContext) || ! context->device)
         {
             return E_INVALIDARG;
@@ -667,8 +677,10 @@ public:
     {
         _paintReady        = false;
         _preparationFailed = false;
+#if defined(ENABLE_TESTS)
         if (_visible.load(std::memory_order_acquire))
             gDeviceCallbacksWhileVisible.fetch_add(1, std::memory_order_relaxed);
+#endif
         if (_gpuHeld.exchange(false, std::memory_order_acq_rel))
         {
             WeatherGpuRelease();
@@ -715,7 +727,9 @@ public:
             _preparationFailed        = true;
             _failedRevision           = revision;
             _failedPreparationExtents = extents;
+#if defined(ENABLE_TESTS)
             gPreparationFailureCount.fetch_add(1, std::memory_order_relaxed);
+#endif
             return result;
         }
         resources->UploadDirtyGlyphs();
@@ -725,7 +739,9 @@ public:
         _paintRevision     = revision;
         _paintReady        = true;
         _preparationFailed = false;
+#if defined(ENABLE_TESTS)
         gPreparationCount.fetch_add(1, std::memory_order_relaxed);
+#endif
         return S_OK;
     }
 
@@ -753,6 +769,7 @@ public:
             *resources, list, _paintSnapshot, _paintHasSnapshot, static_cast<float>(frame.widthPixels), static_cast<float>(frame.heightPixels), frame.dpi);
         if (SUCCEEDED(result))
         {
+#if defined(ENABLE_TESTS)
             uint32_t overflow = 0;
             for (uint32_t index = 0; gTestNow.load(std::memory_order_relaxed) != 0 && index < list.Count(); ++index)
             {
@@ -762,12 +779,15 @@ public:
                     ++overflow;
             }
             gLastOverflowCount.store(overflow, std::memory_order_relaxed);
+#endif
             result = resources->Render(context->deviceContext, static_cast<float>(frame.widthPixels), static_cast<float>(frame.heightPixels), list);
         }
+#if defined(ENABLE_TESTS)
         if (SUCCEEDED(result))
         {
             gPaintCount.fetch_add(1, std::memory_order_relaxed);
         }
+#endif
         return result;
     }
 
@@ -799,7 +819,9 @@ public:
         {
             return E_POINTER;
         }
+#if defined(ENABLE_TESTS)
         gNetworkWorkCount.fetch_add(1, std::memory_order_relaxed);
+#endif
         if (WaitForSingleObject(cancelEvent, 0) == WAIT_OBJECT_0)
         {
             return HRESULT_FROM_WIN32(ERROR_CANCELLED);
@@ -807,6 +829,7 @@ public:
 
         WeatherSnapshot snapshot{};
         bool usedFixture = false;
+#if defined(ENABLE_TESTS)
         AcquireSRWLockShared(&gTestSnapshotLock);
         if (gUseTestSnapshot.load(std::memory_order_acquire))
         {
@@ -814,6 +837,7 @@ public:
             usedFixture = true;
         }
         ReleaseSRWLockShared(&gTestSnapshotLock);
+#endif
 
         uint32_t delay = kWeatherDefaultRefreshMilliseconds;
         HRESULT result = S_OK;
@@ -827,7 +851,9 @@ public:
         }
         *nextDelayMilliseconds = WeatherClampRefreshMilliseconds(delay);
         _nextFrameDelay.store(*nextDelayMilliseconds, std::memory_order_release);
+#if defined(ENABLE_TESTS)
         gLastDelay.store(*nextDelayMilliseconds, std::memory_order_relaxed);
+#endif
         if (FAILED(result))
         {
             LogWeather(_host, RedXeLogLevelWarning, _instanceId.data(), "forecast-failed", "weather fetch or parse failed.", result);
@@ -892,6 +918,7 @@ private:
         {
             if (! _locationAttempted)
             {
+#if defined(ENABLE_TESTS)
                 gLocationHelperRuns.fetch_add(1, std::memory_order_relaxed);
                 const uint32_t mode = gTestHelperMode.load(std::memory_order_relaxed);
                 _locationResult     = WeatherLocateWithHelper(cancelEvent,
@@ -903,7 +930,10 @@ private:
                                                               : mode == 4 ? L"--test-cached"
                                                               : mode == 5 ? L"--test-default"
                                                                           : nullptr);
-                _locationAttempted  = _locationResult != HRESULT_FROM_WIN32(ERROR_CANCELLED);
+#else
+                _locationResult = WeatherLocateWithHelper(cancelEvent, snapshot.latitude, snapshot.longitude, nullptr);
+#endif
+                _locationAttempted = _locationResult != HRESULT_FROM_WIN32(ERROR_CANCELLED);
             }
             if (FAILED(_locationResult))
             {
@@ -1014,12 +1044,14 @@ private:
         _hasSnapshot = true;
         ++_snapshotRevision;
         ReleaseSRWLockExclusive(&_lock);
+#if defined(ENABLE_TESTS)
         gLastTemperature.store(snapshot.temperatureCelsius, std::memory_order_relaxed);
         gLastDailyCount.store(snapshot.dailyCount, std::memory_order_relaxed);
         gLastAlertCount.store(snapshot.alertCount, std::memory_order_relaxed);
         AcquireSRWLockExclusive(&gLastLocationLock);
         WeatherCopyWide(snapshot.locationName.data(), gLastLocation.data(), gLastLocation.size());
         ReleaseSRWLockExclusive(&gLastLocationLock);
+#endif
         const uint32_t status = degraded || snapshot.stale ? RedXeWidgetStatusDegraded : RedXeWidgetStatusOk;
         ReportStatus(_host, _instanceId.data(), status, reason && reason[0] != L'\0' ? reason : nullptr);
         return S_OK;
@@ -1063,11 +1095,14 @@ private:
                                      float height,
                                      uint32_t dpi) noexcept
     {
+#if defined(ENABLE_TESTS)
         gLastHourlyDrawn.store(0, std::memory_order_relaxed);
         gLastDailyDrawn.store(0, std::memory_order_relaxed);
         gLastPrecipitationNotice.store(false, std::memory_order_relaxed);
+#endif
         _pageCount.store(1, std::memory_order_relaxed);
-        _lastDots              = RedXePageIndicatorLayout{};
+        _lastDots = RedXePageIndicatorLayout{};
+#if defined(ENABLE_TESTS)
         const auto publishDots = wil::scope_exit([this]() noexcept
         {
             gLastPageCount.store(_pageCount.load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -1076,7 +1111,8 @@ private:
             gLastPageDotY.store(_lastDots.centerY, std::memory_order_relaxed);
             gLastPageDotGap.store(_lastDots.gap, std::memory_order_relaxed);
         });
-        const float inset      = kPanelInset;
+#endif
+        const float inset = kPanelInset;
         (void)list.AddFill(inset,
                            inset,
                            width - 2 * inset,
@@ -1108,8 +1144,12 @@ private:
         }
         FILETIME fileTime{};
         GetSystemTimeAsFileTime(&fileTime);
+#if defined(ENABLE_TESTS)
         const uint64_t testNow = gTestNow.load(std::memory_order_relaxed);
-        const uint64_t now     = testNow != 0 ? testNow : (static_cast<uint64_t>(fileTime.dwHighDateTime) << 32) | fileTime.dwLowDateTime;
+#else
+        constexpr uint64_t testNow = 0;
+#endif
+        const uint64_t now = testNow != 0 ? testNow : (static_cast<uint64_t>(fileTime.dwHighDateTime) << 32) | fileTime.dwLowDateTime;
         std::array<wchar_t, 32> temperature{}, range{}, wind{};
         (void)WeatherFormatTemperature(
             snapshot.temperatureCelsius, _configuration.temperatureUnit, temperature.data(), static_cast<uint32_t>(temperature.size()));
@@ -1141,7 +1181,9 @@ private:
                 const float mark = 22.0f;
                 DrawConditionIcon(resources, list, left, y, mark, noticeCondition, WeatherAlertColor(WeatherAlertSeverity::Yellow));
                 AppendTextFit(resources, list, left + mark + 8.0f, y, std::max(1.0f, available - mark - 8.0f), 22.0f, precipitation.data());
+#if defined(ENABLE_TESTS)
                 gLastPrecipitationNotice.store(true, std::memory_order_relaxed);
+#endif
             }
             return S_OK;
         }
@@ -1284,7 +1326,9 @@ private:
         {
             DrawNoticeBanner(resources, list, left, y, available, noticeH, noticeColor, noticeCondition, false, precipitation.data());
             y += noticeH + noticeGap;
+#if defined(ENABLE_TESTS)
             gLastPrecipitationNotice.store(true, std::memory_order_relaxed);
+#endif
         }
 
         uint32_t hidden    = 0;
@@ -1336,7 +1380,9 @@ private:
                     centered(amount.data(), y + 87.0f * s, 18.0f * s, 0.65f);
                 }
             }
+#if defined(ENABLE_TESTS)
             gLastHourlyDrawn.store(columns, std::memory_order_relaxed);
+#endif
             y += hoursBodyH * s;
         }
 
@@ -1385,7 +1431,9 @@ private:
             y += rowH;
             ++drawn;
         }
+#if defined(ENABLE_TESTS)
         gLastDailyDrawn.store(drawn, std::memory_order_relaxed);
+#endif
         // Hours and days on later pages are reached through the page control below. Days that no page reaches
         // (the hour strip is paging, or no day row fits) keep the `+N` caption.
         const bool daysPaged = hourPages <= 1 && daysFit > 0;
@@ -1403,12 +1451,14 @@ private:
                          body[0] != L'\0' ? L"  |  " : L"",
                          body,
                          snapshot.stale ? L"  |  Cached forecast" : L"");
+#if defined(ENABLE_TESTS)
         if (gTestNow.load(std::memory_order_relaxed) != 0)
         {
             AcquireSRWLockExclusive(&gLastLocationLock);
             gLastAttribution = attribution;
             ReleaseSRWLockExclusive(&gLastLocationLock);
         }
+#endif
         // Footer, right to left: the page control (one dot per hour or day page, right-aligned so the attribution
         // keeps the left), an optional `+N` for unreachable days, then the attribution in what is left.
         _lastDots         = RedXePageIndicatorInStrip(left,
@@ -1500,12 +1550,16 @@ class WeatherProvider final : public RedXeComObject<WeatherProvider, IRedXeWidge
 public:
     WeatherProvider(const WeatherConfiguration& configuration, IRedXeHost* host) noexcept : _configuration(configuration), _host(host)
     {
+#if defined(ENABLE_TESTS)
         gLiveProviderCount.fetch_add(1, std::memory_order_relaxed);
+#endif
     }
 
     ~WeatherProvider()
     {
+#if defined(ENABLE_TESTS)
         gLiveProviderCount.fetch_sub(1, std::memory_order_relaxed);
+#endif
     }
 
     HRESULT STDMETHODCALLTYPE GetWidgetTypes(const RedXeWidgetTypeDescriptor** descriptors, uint32_t* count) noexcept override
@@ -1628,6 +1682,7 @@ extern "C" void __stdcall RedXePluginShutdown() noexcept
     WeatherHttpShutdown();
 }
 
+#if defined(ENABLE_TESTS)
 extern "C" void __stdcall RedXeWeatherFailNextAtlasInitialization() noexcept
 {
     WeatherGpuFailNextInitializationForTest();
@@ -1991,3 +2046,4 @@ extern "C" HRESULT __stdcall RedXeWeatherProbeHttpGetOnSmallStack(uint32_t stack
     }
     return context.result;
 }
+#endif

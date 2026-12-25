@@ -365,6 +365,7 @@ constexpr RedXePluginSettingsContract kTopN16Contract{
     sizeof(kTopN16Defaults) - 1,
 };
 
+#if defined(ENABLE_TESTS)
 std::atomic<uint32_t> g_liveProviderCount{0};
 std::atomic<uint32_t> g_liveWidgetCount{0};
 std::atomic<uint32_t> g_liveSubscriptionCount{0};
@@ -382,6 +383,7 @@ std::atomic<uint32_t> g_lastPageIndex{0};
 std::atomic<float> g_lastPageDotFirstX{0.0f};
 std::atomic<float> g_lastPageDotY{0.0f};
 std::atomic<float> g_lastPageDotGap{0.0f};
+#endif
 
 [[nodiscard]] const ViewerCatalogEntry& Catalog(ViewerKind kind) noexcept
 {
@@ -1223,11 +1225,13 @@ public:
           _instanceHash(instanceHash),
           _configHash(configHash)
     {
+#if defined(ENABLE_TESTS)
         g_liveWidgetCount.fetch_add(1, std::memory_order_relaxed);
         if (kind == ViewerKind::ProcessViewer)
         {
             g_configuredTopN.store(topN, std::memory_order_relaxed);
         }
+#endif
     }
 
     ~ViewerWidget()
@@ -1238,7 +1242,9 @@ public:
         for (uint32_t index = 0; index < _subscriptionCount; ++index)
         {
             _subscriptions[index].reset();
+#if defined(ENABLE_TESTS)
             g_liveSubscriptionCount.fetch_sub(1, std::memory_order_relaxed);
+#endif
         }
         for (wil::com_ptr_nothrow<IRedXeDataSink>& sink : _sinks)
         {
@@ -1259,7 +1265,9 @@ public:
         {
             ViewerGpuRelease();
         }
+#if defined(ENABLE_TESTS)
         g_liveWidgetCount.fetch_sub(1, std::memory_order_relaxed);
+#endif
     }
 
     [[nodiscard]] HRESULT InitializeSubscriptions(IRedXeDataProvider& provider) noexcept
@@ -1313,7 +1321,9 @@ public:
                 return result;
             }
             ++_subscriptionCount;
+#if defined(ENABLE_TESTS)
             g_liveSubscriptionCount.fetch_add(1, std::memory_order_relaxed);
+#endif
         }
         return S_OK;
     }
@@ -1332,7 +1342,9 @@ public:
             _lastSampleQpc = nowQpc;
             _pendingPulse  = HighBandActive(_pendingSample);
             ++_sampleRevision;
+#if defined(ENABLE_TESTS)
             g_sampleCount.fetch_add(1, std::memory_order_relaxed);
+#endif
         }
         ReleaseSRWLockExclusive(&_lock);
         return result;
@@ -1540,8 +1552,10 @@ public:
 
     HRESULT STDMETHODCALLTYPE OnDeviceCreated(const RedXeGpuDeviceContext* context) noexcept override
     {
+#if defined(ENABLE_TESTS)
         if (_visible.load(std::memory_order_acquire))
             g_deviceCallbacksWhileVisible.fetch_add(1, std::memory_order_relaxed);
+#endif
         if (! context || context->sizeBytes != sizeof(RedXeGpuDeviceContext) || ! context->device)
         {
             return E_INVALIDARG;
@@ -1562,8 +1576,10 @@ public:
 
     void STDMETHODCALLTYPE OnDeviceLost() noexcept override
     {
+#if defined(ENABLE_TESTS)
         if (_visible.load(std::memory_order_acquire))
             g_deviceCallbacksWhileVisible.fetch_add(1, std::memory_order_relaxed);
+#endif
         if (_gpuHeld.exchange(false, std::memory_order_acq_rel))
         {
             ViewerGpuRelease();
@@ -1637,7 +1653,9 @@ public:
             _failedRevision           = revision;
             _failedPreparationExtents = extents;
             _animationScheduled       = false;
+#if defined(ENABLE_TESTS)
             g_preparationFailureCount.fetch_add(1, std::memory_order_relaxed);
+#endif
             return result;
         }
         resources->UploadDirtyGlyphs();
@@ -1665,7 +1683,9 @@ public:
         ReleaseSRWLockExclusive(&_lock);
         _paintReady        = true;
         _preparationFailed = false;
+#if defined(ENABLE_TESTS)
         g_preparationCount.fetch_add(1, std::memory_order_relaxed);
+#endif
         return S_OK;
     }
 
@@ -1756,10 +1776,12 @@ public:
         {
             result = resources->Render(context->deviceContext, static_cast<float>(frame.widthPixels), static_cast<float>(frame.heightPixels), list);
         }
+#if defined(ENABLE_TESTS)
         if (SUCCEEDED(result))
         {
             g_paintCount.fetch_add(1, std::memory_order_relaxed);
         }
+#endif
         _animationScheduled = SUCCEEDED(result) && (easing || pulse > 0.0f);
         return result;
     }
@@ -2230,7 +2252,9 @@ private:
         PreserveRowMotion(_pendingSample, next);
         _pendingSample.rowCount = next.rowCount;
         _pendingSample.rows     = next.rows;
+#if defined(ENABLE_TESTS)
         g_lastPublishedRowCount.store(next.rowCount, std::memory_order_relaxed);
+#endif
         return S_OK;
     }
 
@@ -3239,6 +3263,7 @@ private:
         {
             DrawPageDots(resources, list, panel, height);
         }
+#if defined(ENABLE_TESTS)
         if (_kind == ViewerKind::ProcessViewer)
         {
             g_lastPageCount.store(_pageCount.load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -3247,6 +3272,7 @@ private:
             g_lastPageDotY.store(_lastDots.centerY, std::memory_order_relaxed);
             g_lastPageDotGap.store(_lastDots.gap, std::memory_order_relaxed);
         }
+#endif
         return drawn;
     }
 
@@ -4465,12 +4491,16 @@ public:
             entry.minimumHeight,
             RedXeWidgetFlagNone,
         };
+#if defined(ENABLE_TESTS)
         g_liveProviderCount.fetch_add(1, std::memory_order_relaxed);
+#endif
     }
 
     ~ViewerProvider()
     {
+#if defined(ENABLE_TESTS)
         g_liveProviderCount.fetch_sub(1, std::memory_order_relaxed);
+#endif
     }
 
     HRESULT STDMETHODCALLTYPE GetWidgetTypes(const RedXeWidgetTypeDescriptor** descriptors, uint32_t* count) noexcept override
@@ -4763,6 +4793,7 @@ extern "C" void __stdcall RedXePluginShutdown() noexcept
     ProcessViewerCache::ResetAll();
 }
 
+#if defined(ENABLE_TESTS)
 extern "C" void __stdcall RedXeProcessViewerFailNextAtlasInitialization() noexcept
 {
     ViewerGpuFailNextInitializationForTest();
@@ -5240,3 +5271,4 @@ extern "C" HRESULT __stdcall RedXeProcessViewerRunTelemetryUnitTests() noexcept
     }
     return S_OK;
 }
+#endif

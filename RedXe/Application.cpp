@@ -10,7 +10,9 @@
 
 #include "CrashHandler.h"
 #include "DisplayEnumeration.h"
+#if defined(ENABLE_TESTS)
 #include "FailureReports.h"
+#endif
 #include "FluentIcons.h"
 #include "FrameScheduler.h"
 #include "MonitorDiagnostics.h"
@@ -269,6 +271,7 @@ struct TouchContact final
     return 1;
 }
 
+#if defined(ENABLE_TESTS)
 [[nodiscard]] HRESULT ValidateExecutableShellIcon() noexcept
 {
     std::array<wchar_t, 1024> executablePath{};
@@ -289,6 +292,7 @@ struct TouchContact final
     wil::unique_hicon smallIcon{extractedSmall};
     return count != 0 && largeIcon && smallIcon ? S_OK : HRESULT_FROM_WIN32(ERROR_RESOURCE_DATA_NOT_FOUND);
 }
+#endif
 
 SIZE ScaleXeneonClientSize(UINT dpi) noexcept
 {
@@ -568,6 +572,7 @@ struct FirstRunTopology final
     return true;
 }
 
+#if defined(ENABLE_TESTS)
 [[nodiscard]] size_t CountGpuWidgets(const PluginManager& plugins) noexcept
 {
     size_t count = 0;
@@ -577,6 +582,7 @@ struct FirstRunTopology final
     }
     return count;
 }
+#endif
 
 // The page a `page.goto` or `redxe.screenshot` target names: a page id, else a 0-based page index. UINT32_MAX when
 // it names no page.
@@ -597,6 +603,7 @@ struct FirstRunTopology final
     return UINT32_MAX;
 }
 
+#if defined(ENABLE_TESTS)
 [[nodiscard]] bool PluginEnabled(const AppSettings& settings, std::string_view pluginId) noexcept
 {
     const PluginSettings* plugin = FindPluginSettings(settings, pluginId);
@@ -604,7 +611,6 @@ struct FirstRunTopology final
 }
 
 // Kept for the ENABLE_TESTS plugin-admission regression.
-#if defined(ENABLE_TESTS)
 [[nodiscard]] HRESULT DisablePluginAndRemoveWidgets(AppSettings& settings, std::string_view pluginId) noexcept
 {
     PluginSettings* plugin = FindPluginSettings(settings, pluginId);
@@ -1238,6 +1244,7 @@ int Application::Run(int showCommand, std::wstring_view settingsPath) noexcept
     return FAILED(_runtimeFailure) ? 5 : 0;
 }
 
+#if defined(ENABLE_TESTS)
 namespace
 {
 // `--self-test`'s exit code for a failed check, as `--help` documents it (CommandLine.h). A failed Debug runtime check
@@ -1797,6 +1804,7 @@ int Application::RunSelfTest(std::wstring_view settingsPath) noexcept
     }
     return 0;
 }
+#endif
 
 HRESULT Application::RegisterWindowClass() noexcept
 {
@@ -4054,7 +4062,9 @@ RECT Application::ReachableClientRect() const noexcept
         ++target->count;
         return TRUE;
     };
+#if defined(ENABLE_TESTS)
     ++_reachableClientDisplayWalks;
+#endif
     (void)EnumDisplayMonitors(nullptr, &windowBounds, collect, reinterpret_cast<LPARAM>(&collector));
     _reachableClientCache      = PageEdgeReachableClient(client, collector.areas.data(), collector.count);
     _reachableClientCacheValid = true;

@@ -116,7 +116,9 @@ LogiconService* LogiconService::Current() noexcept
 
 LogiconService::LogiconService(IRedXeHost* host, uint32_t backgroundRgb) noexcept : _host(host), _backgroundRgb(backgroundRgb & 0x00FFFFFFU)
 {
+#if defined(ENABLE_TESTS)
     _syntheticDialpad.ActAsDialpad(true);
+#endif
     const auto guard = wil::AcquireSRWLockExclusive(&g_currentLock);
     if (! g_current)
     {
@@ -497,6 +499,7 @@ HRESULT LogiconService::SetBrightness(uint32_t percent) noexcept
     return S_OK;
 }
 
+#if defined(ENABLE_TESTS)
 HRESULT LogiconService::SetSynthetic(bool enabled) noexcept
 {
     {
@@ -525,6 +528,7 @@ HRESULT LogiconService::InjectSyntheticReport(const uint8_t* report, uint32_t by
 {
     return _synthetic.InjectReport(report, bytes);
 }
+#endif
 
 void LogiconService::RequestNamed(const char* action, const char* target) noexcept
 {
@@ -752,6 +756,7 @@ HRESULT LogiconService::TryOpenDevice(HANDLE stopEvent) noexcept
 {
     ++_connectAttempts;
     HRESULT result = S_OK;
+#if defined(ENABLE_TESTS)
     if (_syntheticActive)
     {
         result = _synthetic.Initialize();
@@ -762,6 +767,7 @@ HRESULT LogiconService::TryOpenDevice(HANDLE stopEvent) noexcept
         }
     }
     else
+#endif
     {
         HidCollections collections{};
         result = EnumerateVendorCollections(kVendorId, kKeypadProductId, kVendorUsagePage, collections);
@@ -829,7 +835,9 @@ HRESULT LogiconService::TryOpenDevice(HANDLE stopEvent) noexcept
     {
         slot.composed = false;
     }
+#if defined(ENABLE_TESTS)
     if (! _syntheticActive)
+#endif
     {
         DetectCompetingWriter();
     }
@@ -837,7 +845,11 @@ HRESULT LogiconService::TryOpenDevice(HANDLE stopEvent) noexcept
     (void)sprintf_s(message.data(),
                     message.size(),
                     "keypad connected (%s): display 0x%02X%s, controls 0x%02X, brightness 0x%02X, %u collection(s).",
+#if defined(ENABLE_TESTS)
                     _syntheticActive ? "synthetic" : "usb",
+#else
+                    "usb",
+#endif
                     _session.Features().display,
                     _session.Features().displayAssumed ? " (assumed)" : "",
                     _session.Features().reprogControls,
@@ -861,6 +873,7 @@ HRESULT LogiconService::TryOpenDialpad(HANDLE stopEvent) noexcept
 {
     ++_dialpadAttempts;
     HRESULT result = S_OK;
+#if defined(ENABLE_TESTS)
     if (_syntheticDialpadMode != kSyntheticDialpadNone)
     {
         result          = _syntheticDialpad.Initialize();
@@ -873,6 +886,7 @@ HRESULT LogiconService::TryOpenDialpad(HANDLE stopEvent) noexcept
         }
     }
     else
+#endif
     {
         HidCollections collections{};
         result = EnumerateVendorCollections(kVendorId, kDialpadProductId, kVendorUsagePage, collections);
@@ -936,7 +950,11 @@ HRESULT LogiconService::TryOpenDialpad(HANDLE stopEvent) noexcept
     (void)sprintf_s(message.data(),
                     message.size(),
                     "dialpad connected (%s): controls 0x%02X, %u collection(s), buttons diverted 0x%X; wheels %s.",
+#if defined(ENABLE_TESTS)
                     _syntheticDialpadMode != kSyntheticDialpadNone ? "synthetic" : "bluetooth",
+#else
+                    "bluetooth",
+#endif
                     _dialpad.Features().reprogControls,
                     _dialpad.PortCount(),
                     _dialpad.DivertedDialButtons(),
@@ -1373,7 +1391,11 @@ void LogiconService::FillSnapshot() noexcept
     snapshot.laneRunning      = _laneRunning.load(std::memory_order_acquire);
     snapshot.deviceAccess     = _deviceAccess.load(std::memory_order_acquire);
     snapshot.connected        = _session.Connected();
-    snapshot.synthetic        = _syntheticActive;
+#if defined(ENABLE_TESTS)
+    snapshot.synthetic = _syntheticActive;
+#else
+    snapshot.synthetic = false;
+#endif
     snapshot.rendererReady    = _renderer.Ready();
     snapshot.iconFont         = _renderer.HasIconFont();
     snapshot.competingWriter  = _competingWriter;
@@ -1507,6 +1529,7 @@ HRESULT LogiconService::RunDeviceWork(HANDLE stopEvent, HANDLE wakeEvent) noexce
     std::array<HANDLE, 2 + 2 * kMaximumHidCollections> handles{};
     for (;;)
     {
+#if defined(ENABLE_TESTS)
         bool syntheticWanted            = false;
         uint32_t syntheticDialpadWanted = kSyntheticDialpadNone;
         {
@@ -1531,6 +1554,7 @@ HRESULT LogiconService::RunDeviceWork(HANDLE stopEvent, HANDLE wakeEvent) noexce
             _dialpadPresent = false;
             dialpadLink.Rediscover();
         }
+#endif
 
         // Adopt new settings and requests first so discovery below connects with the current bindings.
         std::array<InjectedControl, kMaximumInjectedControls> injected{};
@@ -1612,13 +1636,19 @@ HRESULT LogiconService::RunDeviceWork(HANDLE stopEvent, HANDLE wakeEvent) noexce
         // A backoff counts from the end of the failed attempt, which can spend a whole 1 s command timeout; the
         // clock is read after the attempt returns.
         uint64_t now = GetTickCount64();
-        if (! _session.HasPorts() && keypadLink.discoverPending && now >= keypadLink.retryDue && (deviceAccess || _syntheticActive))
+#if defined(ENABLE_TESTS)
+        const bool keypadAccess  = deviceAccess || _syntheticActive;
+        const bool dialpadAccess = deviceAccess || _syntheticDialpadMode != kSyntheticDialpadNone;
+#else
+        const bool keypadAccess  = deviceAccess;
+        const bool dialpadAccess = deviceAccess;
+#endif
+        if (! _session.HasPorts() && keypadLink.discoverPending && now >= keypadLink.retryDue && keypadAccess)
         {
             const HRESULT opened = TryOpenDevice(stopEvent);
             forceAll             = forceAll || SUCCEEDED(opened);
             keypadLink.Note(opened, GetTickCount64());
         }
-        const bool dialpadAccess = deviceAccess || _syntheticDialpadMode != kSyntheticDialpadNone;
         if (! _dialpad.HasPorts() && dialpadLink.discoverPending && now >= dialpadLink.retryDue && dialpadAccess)
         {
             const HRESULT opened = TryOpenDialpad(stopEvent);

@@ -11,7 +11,7 @@ struct MatrixRainTestDiagnostics final
     uint32_t liveDeviceResourceSetCount;
 };
 
-#if defined(REDXE_PLUGIN_EXPORTS)
+#if defined(REDXE_PLUGIN_EXPORTS) && defined(ENABLE_TESTS)
 #define REDXE_MATRIX_TEST_API __declspec(dllexport)
 #else
 #define REDXE_MATRIX_TEST_API

@@ -13,8 +13,8 @@ plugin, broker, camera and intermediate outputs; the ordinary `RedXeBuildRoot` d
 tree remains separate. Every project refuses a noncanonical root unless the local SDK
 contract and shared live output lease authorize it before writes. Non-DxUi plugin projects
 call only the shared output verifier; they do not import SDK headers or link its archive.
-RedXe and AVControl retain the complete SDK ABI guard. The existing application test surface
-is unconditional, so the adapter explicitly supplies no test-property override. A retained
+RedXe and AVControl retain the complete SDK ABI guard. The application test surface (`--self-test`, `--crash-*`, `ENABLE_TESTS` plugin exports) is enabled via
+`testsProperty='RedXeEnableTests'` so local SDK `HostSmoke` continues to run against the candidate build. A retained
 local build/link record never qualifies tests, native ARM64 runtime, packages or publication.
 
 `test.ps1 -Configuration Release -SkipBuild -Suites HostSmoke` accepts an explicit
@@ -99,10 +99,16 @@ The root command uses repository-owned dependency trees and leaves the caller's 
 Routine repository validators and their regression tests require PowerShell 7 and no Python or external YAML module.
 
 Every native project and solution mapping supports Debug, Release and ASan Debug on x64 and ARM64.
-`ENABLE_TESTS` selects the optional app plugin-admission check in Debug and ASan Debug.
-The app's ordinary Release build omits that check. The independent Settings and HostPlugin targets use
-`ENABLE_TESTS` and their suite-specific definitions for the shared settings fault fixtures in every profile.
-The app's `--self-test` entry point is available in every profile.
+`ENABLE_TESTS` is defined in Debug, ASan Debug, and `Release + -EnableTests` (`Directory.Build.props`).
+Production Release (`build.ps1 -Configuration Release -ProductionOnly` / `package.ps1`) MUST omit `ENABLE_TESTS`,
+excluding `--self-test`, all `--crash-*` switches (`--crash-probe`, `--crash-test`, `--crash-test-stack-overflow`,
+`--crash-test-worker`, `--crash-test-directory`), `REDXE_AUTOMATED_HOST` bypasses, `HostActions::Counters`,
+`ValidateTaskbarSettingsLink`, `SetStandardErrorLog`, `LogiconSynthetic`, and every plugin `*.Tests.Contract.h`
+export, fault hook, synthetic device, unit-test runner, and test-only counter. Documented zero-overhead production
+features and exceptions that remain outside `ENABLE_TESTS` are `--capture`/`--screenshot` (shared with the
+`redxe.screenshot` user action), `--probe[=seconds]`, `--redmonitor-probe`, and `RedXeAVControlQueryProbeStatistics`.
+The independent Settings and HostPlugin targets use `ENABLE_TESTS` and their suite-specific definitions for the
+shared settings fault fixtures in every profile.
 Optimized Release projects MUST use full link-time code generation (`/LTCG`), preserving whole-program
 optimization without `/LTCG:incremental`. The v145 incremental cache has reused old inlined member offsets after a
 private `PluginHost` layout change, producing a Release page-activation hang despite successful compilation and

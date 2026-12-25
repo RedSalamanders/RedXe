@@ -178,17 +178,21 @@ public:
     [[nodiscard]] HRESULT InjectControl(uint32_t kind, uint32_t index, bool down) noexcept;
     [[nodiscard]] HRESULT SetFaceOverride(uint32_t slot, OverrideKind kind, uint32_t colorRgb) noexcept;
     [[nodiscard]] HRESULT SetBrightness(uint32_t percent) noexcept;
+#if defined(ENABLE_TESTS)
     [[nodiscard]] HRESULT SetSynthetic(bool enabled) noexcept;
     // kSyntheticDialpadNone, kSyntheticDialpadAnswering, or kSyntheticDialpadUnresponsive.
     [[nodiscard]] HRESULT SetSyntheticDialpad(uint32_t mode) noexcept;
     [[nodiscard]] HRESULT InjectSyntheticReport(const uint8_t* report, uint32_t bytes) noexcept;
+#endif
     void AttachMonitor(bool attached) noexcept;
     [[nodiscard]] bool Started() const noexcept;
+#if defined(ENABLE_TESTS)
     // The in-memory keypad the lane uses when synthetic mode is on; its counters are internally locked.
     [[nodiscard]] SyntheticKeypad* Synthetic() noexcept
     {
         return &_synthetic;
     }
+#endif
 
     // Module singleton for the monitor tile and the test contract; borrowed, may be null.
     [[nodiscard]] static LogiconService* Current() noexcept;
@@ -255,11 +259,13 @@ private:
     std::array<FaceOverride, kKeyCount> _overrides{};
     uint32_t _overrideGeneration = 0;
     std::array<InjectedControl, kMaximumInjectedControls> _injected{};
-    uint32_t _injectedCount             = 0;
-    uint32_t _brightnessRequest         = 0;
+    uint32_t _injectedCount     = 0;
+    uint32_t _brightnessRequest = 0;
+#if defined(ENABLE_TESTS)
     bool _syntheticRequested            = false;
     uint32_t _syntheticDialpadRequested = kSyntheticDialpadNone;
-    HANDLE _wakeEvent                   = nullptr;
+#endif
+    HANDLE _wakeEvent = nullptr;
     MonitorSnapshot _snapshot{};
     std::unique_ptr<uint32_t[]> _grid;
     uint32_t _faceGeneration   = 0;
@@ -298,8 +304,10 @@ private:
     // Whether the last dialpad discovery found it, and whether the wheels were last asked to run.
     bool _dialpadPresent = false;
     bool _wheelsWanted   = false;
+#if defined(ENABLE_TESTS)
     SyntheticKeypad _syntheticDialpad;
-    uint32_t _syntheticDialpadMode    = kSyntheticDialpadNone;
+    uint32_t _syntheticDialpadMode = kSyntheticDialpadNone;
+#endif
     uint32_t _dialpadAttempts         = 0;
     uint32_t _dialButtonPresses       = 0;
     uint32_t _wheelSteps              = 0;
@@ -308,8 +316,10 @@ private:
     HRESULT _lastDialpadFailure       = S_OK;
     HRESULT _lastLoggedDialpadFailure = S_OK;
     FaceRenderer _renderer;
+#if defined(ENABLE_TESTS)
     SyntheticKeypad _synthetic;
     bool _syntheticActive = false;
+#endif
     bool _competingWriter = false;
     std::array<SlotState, kKeyCount> _slots{};
     std::array<uint32_t, kFacePixels> _tile{};

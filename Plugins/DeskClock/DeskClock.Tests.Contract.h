@@ -36,7 +36,7 @@ struct DeskClockTestDiagnostics final
     uint32_t constantBytes;
 };
 
-#if defined(REDXE_PLUGIN_EXPORTS)
+#if defined(REDXE_PLUGIN_EXPORTS) && defined(ENABLE_TESTS)
 #define REDXE_DESK_CLOCK_TEST_API __declspec(dllexport)
 #else
 #define REDXE_DESK_CLOCK_TEST_API

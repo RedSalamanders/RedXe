@@ -46,8 +46,11 @@ static_assert(sizeof(WeatherHttpResponse) <= kWeatherHttpResponseMaximumBytes);
 // Builds a complete Nominatim search URL from an unescaped UTF-8 city/postcode. Never performs I/O.
 [[nodiscard]] HRESULT WeatherBuildLocationSearchUrl(std::string_view location, char* url, uint32_t capacity) noexcept;
 void WeatherHttpShutdown() noexcept;
+#if defined(ENABLE_TESTS)
 [[nodiscard]] uint32_t WeatherHttpGetCount() noexcept;
+#endif
 [[nodiscard]] HRESULT WeatherHttpGet(std::string_view url, HANDLE cancelEvent, WeatherHttpResponse& response) noexcept;
+#if defined(ENABLE_TESTS)
 using WeatherHttpTestResponseFn = HRESULT(__stdcall*)(const char* url, uint32_t urlBytes, const char** body, uint32_t* bodyBytes) noexcept;
 // Offline harness hook; set/clear only while no network callback is active.
 void WeatherHttpSetTestResponse(WeatherHttpTestResponseFn response) noexcept;
@@ -72,6 +75,9 @@ using WeatherHttpTestTransportFn = HRESULT(__stdcall*)(
 void WeatherHttpSetTestTransport(WeatherHttpTestTransportFn transport) noexcept;
 void WeatherHttpSetTestCacheTick(uint64_t tick) noexcept;
 void WeatherHttpCacheMetrics(uint32_t& clients, uint32_t& entries, uint32_t& bodyCapacityBytes) noexcept;
+#endif
 void WeatherHttpAcquireCacheClient() noexcept;
 void WeatherHttpReleaseCacheClient() noexcept;
+#if defined(ENABLE_TESTS)
 void WeatherHttpFailNextCacheAllocationForTest(bool fail) noexcept;
+#endif

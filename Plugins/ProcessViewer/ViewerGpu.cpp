@@ -30,6 +30,7 @@ constexpr uint32_t kMissingGlyph        = 0xFFFFFFFFu;
 SRWLOCK g_gpuLock = SRWLOCK_INIT;
 ViewerGpuResources g_resources;
 uint32_t g_users = 0;
+#if defined(ENABLE_TESTS)
 std::atomic<uint32_t> g_liveResourceSets{0};
 std::atomic<bool> g_failNextInitializationForTest{false};
 std::atomic<uint32_t> g_uploadCellCount{0};
@@ -37,6 +38,7 @@ std::atomic<uint64_t> g_uploadBytes{0};
 std::atomic<uint32_t> g_fontSessionCount{0};
 std::atomic<uint32_t> g_livePreparationFonts{0};
 std::atomic<bool> g_failNextGlyphPreparationForTest{false};
+#endif
 
 [[nodiscard]] HRESULT CreateViewerFontFace(IDWriteFactory& factory, wil::com_ptr_nothrow<IDWriteFontFace>& face) noexcept
 {
@@ -113,8 +115,10 @@ struct DirectWriteSession final
         return result;
     }
     result = CreateViewerFontFace(*session.factory, session.face);
+#if defined(ENABLE_TESTS)
     if (SUCCEEDED(result))
         g_fontSessionCount.fetch_add(1, std::memory_order_relaxed);
+#endif
     return result;
 }
 
@@ -287,9 +291,11 @@ HRESULT ViewerGpuResources::Initialize(ID3D11Device* device) noexcept
         return result;
     }
 
+#if defined(ENABLE_TESTS)
     // Cold-only private test fault, after the CPU allocation and raster work, before committing GPU resources.
     if (g_failNextInitializationForTest.exchange(false, std::memory_order_relaxed))
         return E_OUTOFMEMORY;
+#endif
     auto scratch = std::unique_ptr<ViewerDrawList>{new (std::nothrow) ViewerDrawList};
     if (! scratch)
         return E_OUTOFMEMORY;
@@ -436,7 +442,9 @@ HRESULT ViewerGpuResources::Initialize(ID3D11Device* device) noexcept
     _depthState     = std::move(depthState);
     _blendState     = std::move(blendState);
     _dirtyGlyphs.reset();
+#if defined(ENABLE_TESTS)
     g_liveResourceSets.fetch_add(1, std::memory_order_relaxed);
+#endif
     return S_OK;
 }
 
@@ -452,7 +460,9 @@ void ViewerGpuResources::Reset() noexcept
 
 void ViewerGpuResources::ResetGpuResources() noexcept
 {
+#if defined(ENABLE_TESTS)
     const bool hadResources = _instanceBuffer != nullptr;
+#endif
     _vertexShader.reset();
     _pixelShader.reset();
     _inputLayout.reset();
@@ -465,10 +475,12 @@ void ViewerGpuResources::ResetGpuResources() noexcept
     _depthState.reset();
     _blendState.reset();
     _deviceIdentity = nullptr;
+#if defined(ENABLE_TESTS)
     if (hadResources)
     {
         g_liveResourceSets.fetch_sub(1, std::memory_order_relaxed);
     }
+#endif
 }
 
 HRESULT ViewerGpuResources::BuildStaticAtlas() noexcept
@@ -581,11 +593,15 @@ HRESULT ViewerGpuResources::EnsureGlyphs(const wchar_t* text, uint32_t character
         _preparationFontModule  = std::move(session.module);
         _preparationFontFactory = std::move(session.factory);
         _preparationFontFace    = std::move(session.face);
+#if defined(ENABLE_TESTS)
         g_livePreparationFonts.fetch_add(1, std::memory_order_relaxed);
+#endif
     }
+#if defined(ENABLE_TESTS)
     // Inject after acquiring the real font owners so callers' failure cleanup is exercised too.
     if (g_failNextGlyphPreparationForTest.exchange(false, std::memory_order_relaxed))
         return E_OUTOFMEMORY;
+#endif
     for (uint32_t index = 0; index < characters; ++index)
     {
         const wchar_t character = text[index];
@@ -687,12 +703,16 @@ HRESULT ViewerGpuResources::AppendText(
 
 void ViewerGpuResources::ReleasePreparationFonts() noexcept
 {
+#if defined(ENABLE_TESTS)
     const bool hadFonts = _preparationFontFace != nullptr;
+#endif
     _preparationFontFace.reset();
     _preparationFontFactory.reset();
     _preparationFontModule.reset();
+#if defined(ENABLE_TESTS)
     if (hadFonts)
         g_livePreparationFonts.fetch_sub(1, std::memory_order_relaxed);
+#endif
 }
 
 void ViewerGpuResources::UploadDirtyGlyphs() noexcept
@@ -715,8 +735,10 @@ void ViewerGpuResources::UploadDirtyGlyphs() noexcept
         const uint32_t y = (slot / kViewerGlyphColumns) * kViewerGlyphCell;
         const D3D11_BOX box{x, y, 0, x + kViewerGlyphCell, y + kViewerGlyphCell, 1};
         context->UpdateSubresource(_atlas.get(), 0, &box, _atlasPixels.get() + y * kViewerAtlasSize + x, kViewerAtlasSize, 0);
+#if defined(ENABLE_TESTS)
         g_uploadCellCount.fetch_add(1, std::memory_order_relaxed);
         g_uploadBytes.fetch_add(kViewerGlyphCell * kViewerGlyphCell, std::memory_order_relaxed);
+#endif
     }
     _dirtyGlyphs.reset();
 }
@@ -812,6 +834,7 @@ ViewerGpuResources* ViewerGpuGet() noexcept
     return g_users > 0 ? &g_resources : nullptr;
 }
 
+#if defined(ENABLE_TESTS)
 uint32_t ViewerGpuCpuAtlasBytes() noexcept
 {
     AcquireSRWLockShared(&g_gpuLock);
@@ -854,3 +877,4 @@ void ViewerGpuFailNextInitializationForTest() noexcept
 {
     g_failNextInitializationForTest.store(true, std::memory_order_relaxed);
 }
+#endif

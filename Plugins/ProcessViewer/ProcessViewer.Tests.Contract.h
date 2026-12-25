@@ -33,7 +33,7 @@ struct ProcessViewerTestDiagnostics final
 };
 static_assert(sizeof(ProcessViewerTestDiagnostics) == 96);
 
-#if defined(REDXE_PLUGIN_EXPORTS)
+#if defined(REDXE_PLUGIN_EXPORTS) && defined(ENABLE_TESTS)
 #define REDXE_PROCESS_VIEWER_TEST_API __declspec(dllexport)
 #else
 #define REDXE_PROCESS_VIEWER_TEST_API

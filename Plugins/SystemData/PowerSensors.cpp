@@ -828,7 +828,7 @@ void FillBatteryRow(RedXePowerState& state, RedXeBatteryCache& cache, RedXeBatte
 RedXePowerState::RedXePowerState() noexcept  = default;
 RedXePowerState::~RedXePowerState() noexcept = default;
 
-#if defined(REDXE_SYSTEMDATA_TEST_API)
+#if defined(ENABLE_TESTS)
 extern "C" __declspec(dllexport) BOOL WINAPI RedXeSystemDataTestReadEmiV2(
     const void* data, uint32_t bytes, uint32_t* consumedBytes, uint32_t* measurementUnit, wchar_t* name, uint32_t nameCapacity) noexcept
 {

@@ -200,6 +200,7 @@ private:
 
 [[nodiscard]] HRESULT ViewerGpuAcquire(ID3D11Device* device, bool alreadyHeld = false) noexcept;
 void ViewerGpuRelease() noexcept;
+#if defined(ENABLE_TESTS)
 // Private test accounting includes the reusable CPU atlas, independently of context-held GPU bindings.
 [[nodiscard]] uint32_t ViewerGpuCpuAtlasBytes() noexcept;
 [[nodiscard]] uint32_t ViewerGpuResourceSetCount() noexcept;
@@ -209,5 +210,6 @@ void ViewerGpuFailNextInitializationForTest() noexcept;
 [[nodiscard]] uint32_t ViewerGpuFontSessionCount() noexcept;
 [[nodiscard]] uint32_t ViewerGpuLivePreparationFonts() noexcept;
 void ViewerGpuFailNextGlyphPreparationForTest() noexcept;
+#endif
 // Borrowed on the UI thread while this widget holds a GPU user; workers never access the resource hub.
 [[nodiscard]] ViewerGpuResources* ViewerGpuGet() noexcept;

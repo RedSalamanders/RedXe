@@ -97,6 +97,9 @@ nested message loop.
 
 ## Deterministic crash harness
 
+Compiled only when `ENABLE_TESTS` is defined (`Debug`, `ASan Debug`, and `Release + -EnableTests`; refused with exit
+code `2` as unknown arguments in Production Release packages).
+
 `--crash-probe <directory>` MUST raise a non-continuable application exception after handler installation and before
 application or plugin initialization. `--crash-test` remains available for existing callers.
 `--crash-test-stack-overflow` MUST exhaust the main-thread stack to produce `0xC00000FD` through that same production

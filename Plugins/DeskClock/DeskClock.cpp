@@ -197,6 +197,7 @@ static_assert(kGlyphAtlasMaximumBytes < 6U * 1024U * 1024U);
 }
 inline constexpr float kDateBaselineX = 4.0f;
 
+#if defined(ENABLE_TESTS)
 std::atomic<uint32_t> gTargetSizeChangeCount{0};
 std::atomic<uint32_t> gLiveLargeAtlasCount{0};
 std::atomic<uint32_t> gLiveProviderCount{0};
@@ -208,6 +209,7 @@ std::atomic<uint64_t> gDrawCallCount{0};
 std::atomic<uint64_t> gScheduleQueryCount{0};
 std::atomic<uint64_t> gTypographyBuildCount{0};
 std::atomic<uint64_t> gTestTime{0};
+#endif
 
 [[nodiscard]] uint32_t ConfigurationMemberForKey(std::string_view key) noexcept
 {
@@ -750,7 +752,9 @@ struct GlyphAtlasBuildResult final
     }
 
     atlas = std::move(built);
+#if defined(ENABLE_TESTS)
     gTypographyBuildCount.fetch_add(1, std::memory_order_relaxed);
+#endif
     return S_OK;
 }
 
@@ -950,7 +954,9 @@ public:
         _dateAdvances           = glyphAtlas.dateAdvances;
         _dateSpaceAdvance       = glyphAtlas.dateSpaceAdvance;
         _atlasUsers.front()     = 1;
+#if defined(ENABLE_TESTS)
         gLiveDeviceResourceSetCount.fetch_add(1, std::memory_order_relaxed);
+#endif
         return S_OK;
     }
 
@@ -1032,21 +1038,25 @@ private:
         _dateAdvances     = glyphAtlas.dateAdvances;
         _dateSpaceAdvance = glyphAtlas.dateSpaceAdvance;
         _atlasScale       = glyphAtlas.scale;
+#if defined(ENABLE_TESTS)
         if (_atlasScale == kGlyphAtlasMaxScale)
             gLiveLargeAtlasCount.fetch_add(1, std::memory_order_relaxed);
         else
             gLiveLargeAtlasCount.fetch_sub(1, std::memory_order_relaxed);
+#endif
         return S_OK;
     }
 
     void Reset() noexcept
     {
+#if defined(ENABLE_TESTS)
         if (_deviceIdentity)
         {
             gLiveDeviceResourceSetCount.fetch_sub(1, std::memory_order_relaxed);
             if (_atlasScale == kGlyphAtlasMaxScale)
                 gLiveLargeAtlasCount.fetch_sub(1, std::memory_order_relaxed);
         }
+#endif
         _constantBuffer.reset();
         _alphaBlend.reset();
         _opaqueBlend.reset();
@@ -1087,7 +1097,9 @@ public:
             context->Unmap(_constantBuffer.get(), 0);
             _lastOwner   = owner;
             _lastVersion = version;
+#if defined(ENABLE_TESTS)
             gConstantUploadCount.fetch_add(1, std::memory_order_relaxed);
+#endif
         }
 
         ID3D11Buffer* constantBuffer        = _constantBuffer.get();
@@ -1112,7 +1124,9 @@ public:
         context->PSSetShader(_clockPixelShader.get(), nullptr, 0);
         context->DrawInstanced(6, transitionActive ? 46U : 40U, 0, 0);
 
+#if defined(ENABLE_TESTS)
         gDrawCallCount.fetch_add(2, std::memory_order_relaxed);
+#endif
         return S_OK;
     }
 
@@ -1139,15 +1153,18 @@ private:
     float _dateSpaceAdvance = 0.0f;
 };
 
+#if defined(ENABLE_TESTS)
 [[nodiscard]] uint64_t PackTestTime(const DeskClockTestTime& time) noexcept
 {
     return (1ULL << 63U) | static_cast<uint64_t>(time.milliseconds) | (static_cast<uint64_t>(time.second) << 10U) |
            (static_cast<uint64_t>(time.minute) << 16U) | (static_cast<uint64_t>(time.hour) << 22U) | (static_cast<uint64_t>(time.day) << 27U) |
            (static_cast<uint64_t>(time.dayOfWeek) << 32U) | (static_cast<uint64_t>(time.month) << 35U) | (static_cast<uint64_t>(time.year) << 39U);
 }
+#endif
 
 void ReadLocalClock(SYSTEMTIME& time, uint64_t packed) noexcept
 {
+#if defined(ENABLE_TESTS)
     if ((packed & (1ULL << 63U)) == 0)
     {
         GetLocalTime(&time);
@@ -1165,6 +1182,10 @@ void ReadLocalClock(SYSTEMTIME& time, uint64_t packed) noexcept
         time.wYear         = static_cast<WORD>((packed >> 39U) & 0xFFFU);
     }
     gTimeSampleCount.fetch_add(1, std::memory_order_relaxed);
+#else
+    (void)packed;
+    GetLocalTime(&time);
+#endif
 }
 
 [[nodiscard]] uint32_t DateGlyphIndex(char character) noexcept
@@ -1253,13 +1274,17 @@ public:
     {
         _oldDate.fill(kNoGlyph);
         _targetDate.fill(kNoGlyph);
+#if defined(ENABLE_TESTS)
         gLiveWidgetCount.fetch_add(1, std::memory_order_relaxed);
+#endif
     }
 
     ~DeskClockWidget()
     {
         OnDeviceLost();
+#if defined(ENABLE_TESTS)
         gLiveWidgetCount.fetch_sub(1, std::memory_order_relaxed);
+#endif
     }
 
     HRESULT STDMETHODCALLTYPE SetVisible(BOOL) noexcept override
@@ -1341,7 +1366,9 @@ public:
         {
             return E_INVALIDARG;
         }
+#if defined(ENABLE_TESTS)
         gTargetSizeChangeCount.fetch_add(1, std::memory_order_relaxed);
+#endif
         if (! _deviceAttached)
         {
             // No device resources yet; the tier is chosen from the first size reported after OnDeviceCreated.
@@ -1390,7 +1417,11 @@ public:
             return E_UNEXPECTED;
 
         RefreshAtlasMetrics();
-        const uint64_t testTime        = gTestTime.load(std::memory_order_acquire);
+#if defined(ENABLE_TESTS)
+        const uint64_t testTime = gTestTime.load(std::memory_order_acquire);
+#else
+        constexpr uint64_t testTime = 0;
+#endif
         const double deltaMilliseconds = static_cast<double>(frame.deltaSeconds) * 1000.0;
         if (! _hasTimeSample || deltaMilliseconds > 2'000.0)
         {
@@ -1422,8 +1453,12 @@ public:
         {
             return E_POINTER;
         }
+#if defined(ENABLE_TESTS)
         gScheduleQueryCount.fetch_add(1, std::memory_order_relaxed);
         if (! _hasTimeSample || _transitionActive || gTestTime.load(std::memory_order_acquire) != _sampledTestTime)
+#else
+        if (! _hasTimeSample || _transitionActive)
+#endif
         {
             *delayMilliseconds = 1;
             return S_OK;
@@ -1684,12 +1719,16 @@ class DeskClockProvider final : public RedXeComObject<DeskClockProvider, IRedXeW
 public:
     explicit DeskClockProvider(const DeskClockConfiguration& configuration) noexcept : _configuration(configuration)
     {
+#if defined(ENABLE_TESTS)
         gLiveProviderCount.fetch_add(1, std::memory_order_relaxed);
+#endif
     }
 
     ~DeskClockProvider()
     {
+#if defined(ENABLE_TESTS)
         gLiveProviderCount.fetch_sub(1, std::memory_order_relaxed);
+#endif
     }
 
     HRESULT STDMETHODCALLTYPE GetWidgetTypes(const RedXeWidgetTypeDescriptor** descriptors, uint32_t* count) noexcept override
@@ -1797,9 +1836,12 @@ extern "C" HRESULT __stdcall RedXeGetPluginSettingsContract(const char* pluginId
 
 extern "C" void __stdcall RedXePluginShutdown() noexcept
 {
+#if defined(ENABLE_TESTS)
     gTestTime.store(0, std::memory_order_release);
+#endif
 }
 
+#if defined(ENABLE_TESTS)
 extern "C" HRESULT __stdcall RedXeDeskClockSetTestTime(const DeskClockTestTime* time) noexcept
 {
     if (! time)
@@ -1842,3 +1884,4 @@ extern "C" HRESULT __stdcall RedXeDeskClockGetTestDiagnostics(DeskClockTestDiagn
     diagnostics->constantBytes          = sizeof(DeskClockConstants);
     return S_OK;
 }
+#endif

@@ -48,11 +48,6 @@
       <AdditionalDependencies>psapi.lib;iphlpapi.lib;setupapi.lib;dxgi.lib;pdh.lib;powrprof.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
-  <ItemDefinitionGroup Condition="'$(RedXeEnableTests)'=='true'">
-    <ClCompile>
-      <PreprocessorDefinitions>REDXE_SYSTEMDATA_TEST_API;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-    </ClCompile>
-  </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="DeviceIo.cpp" />
     <ClCompile Include="GpuQuery.cpp" />

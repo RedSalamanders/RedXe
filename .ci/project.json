@@ -81,11 +81,10 @@
     "minimumOSVersion": "10.0.22000.2600",
     "smokeTests": [
       {
-        "timeoutSeconds": 300,
+        "timeoutSeconds": 30,
         "command": "redxe",
         "arguments": [
-          "--self-test",
-          "--warp"
+          "--help"
         ]
       }
     ]

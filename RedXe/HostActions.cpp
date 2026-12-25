@@ -52,7 +52,9 @@ HWND g_hostWindow = nullptr;
 IRedXeHost* g_log = nullptr;
 RECT g_xeneonBounds{};
 bool g_xeneonFound = false;
+#if defined(ENABLE_TESTS)
 Counters g_counters{};
+#endif
 KeyChord g_heldChord{};
 Hold g_chord{};
 uint32_t g_heldMouseFlags = 0;
@@ -88,7 +90,7 @@ struct PendingSequence final
 
 PendingSequence g_sequence{};
 
-#if defined(REDXE_HOST_PLUGIN_TESTS)
+#if defined(ENABLE_TESTS) && defined(REDXE_HOST_PLUGIN_TESTS)
 HRESULT g_injectionFailure = S_OK;
 InjectionLog g_injectionLog{};
 TestSeam g_testSeam{};
@@ -187,11 +189,13 @@ bool g_hasTestSeam = false;
     return outWindow != nullptr;
 }
 
+#if defined(ENABLE_TESTS)
 void CountExecution(const RedXeActionDescriptor& descriptor) noexcept
 {
     ++g_counters.executed;
     strncpy_s(g_counters.lastAction.data(), g_counters.lastAction.size(), descriptor.name, _TRUNCATE);
 }
+#endif
 
 [[nodiscard]] bool ContainsIgnoreCase(const wchar_t* haystack, const wchar_t* needle) noexcept
 {
@@ -301,7 +305,9 @@ void ReleasePartiallySentKeys(const INPUT* sentInputs, uint32_t sentCount) noexc
         release.ki.dwFlags |= KEYEVENTF_KEYUP;
         releases[i] = release;
     }
+#if defined(ENABLE_TESTS)
     g_counters.injectedInputs += pressedCount;
+#endif
 #if defined(REDXE_HOST_PLUGIN_TESTS)
     for (uint32_t index = 0; index < pressedCount; ++index, ++g_injectionLog.count)
     {
@@ -323,7 +329,9 @@ enum class PartialKeyCleanup : uint8_t
 // Sends at most kMaximumInputBatch records per call and never sleeps between batches.
 [[nodiscard]] HRESULT Inject(const INPUT* inputs, uint32_t count, bool deviceAccess, PartialKeyCleanup cleanup = PartialKeyCleanup::None) noexcept
 {
+#if defined(ENABLE_TESTS)
     g_counters.injectedInputs += count;
+#endif
 #if defined(REDXE_HOST_PLUGIN_TESTS)
     for (uint32_t index = 0; index < count; ++index, ++g_injectionLog.count)
     {
@@ -489,7 +497,9 @@ void BeginHold(Hold& hold, bool deviceAccess) noexcept
     }
     else
     {
+#if defined(ENABLE_TESTS)
         ++g_counters.heldReleases;
+#endif
         hold.phase = expired ? HoldPhase::Expired : HoldPhase::Idle;
     }
     hold.failedReleases = 0;
@@ -809,7 +819,9 @@ void CancelPendingSequence() noexcept
     {
         return E_INVALIDARG;
     }
+#if defined(ENABLE_TESTS)
     ++g_counters.launches;
+#endif
     if (! deviceAccess)
     {
         return S_FALSE;
@@ -847,7 +859,9 @@ void CancelPendingSequence() noexcept
     {
         request.directory[0] = L'\0';
     }
+#if defined(ENABLE_TESTS)
     ++g_counters.processes;
+#endif
     if (! deviceAccess)
     {
         return S_FALSE;
@@ -883,7 +897,9 @@ void CancelPendingSequence() noexcept
     {
         return E_INVALIDARG;
     }
+#if defined(ENABLE_TESTS)
     ++g_counters.powerRequests;
+#endif
     if (! deviceAccess)
     {
         return S_OK;
@@ -967,7 +983,9 @@ void CancelPendingSequence() noexcept
     {
         return E_INVALIDARG;
     }
+#if defined(ENABLE_TESTS)
     ++g_counters.powerRequests;
+#endif
     if (! deviceAccess)
     {
         return S_OK;
@@ -1034,7 +1052,9 @@ void CancelPendingSequence() noexcept
     {
         return E_FAIL;
     }
+#if defined(ENABLE_TESTS)
     ++g_counters.launches;
+#endif
     if (! deviceAccess)
     {
         return S_FALSE;
@@ -1356,12 +1376,16 @@ BOOL CALLBACK EnumerateMonitors(HMONITOR monitor, HDC, LPRECT, LPARAM parameter)
     }
     if (verb == "lock")
     {
+#if defined(ENABLE_TESTS)
         ++g_counters.powerRequests;
+#endif
         return ! deviceAccess || LockWorkStation() ? S_OK : HRESULT_FROM_WIN32(GetLastError());
     }
     if (verb == "sleep" || verb == "hibernate")
     {
+#if defined(ENABLE_TESTS)
         ++g_counters.powerRequests;
+#endif
         if (! deviceAccess)
         {
             return S_OK;
@@ -1370,7 +1394,9 @@ BOOL CALLBACK EnumerateMonitors(HMONITOR monitor, HDC, LPRECT, LPARAM parameter)
     }
     if (verb == "logoff")
     {
+#if defined(ENABLE_TESTS)
         ++g_counters.powerRequests;
+#endif
         return ! deviceAccess || ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
     }
     if (verb == "shutdown" || verb == "restart")
@@ -1379,7 +1405,9 @@ BOOL CALLBACK EnumerateMonitors(HMONITOR monitor, HDC, LPRECT, LPARAM parameter)
     }
     if (verb == "shutdown.cancel")
     {
+#if defined(ENABLE_TESTS)
         ++g_counters.powerRequests;
+#endif
         if (! deviceAccess)
         {
             return S_OK;
@@ -1666,7 +1694,9 @@ HRESULT Execute(const RedXeActionDescriptor& descriptor, std::string_view target
     // Whatever an earlier keys.down / mouse.down left pressed past its deadline (or due for a release retry) is
     // released first, as the timer would. When this execution is that hold's own `up`, it then injects nothing.
     ExpireHeld();
+#if defined(ENABLE_TESTS)
     CountExecution(descriptor);
+#endif
     if (space == "system")
     {
         return ExecuteSystem(verb, target, deviceAccess, launches);
@@ -1682,6 +1712,7 @@ HRESULT Execute(const RedXeActionDescriptor& descriptor, std::string_view target
     return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
 }
 
+#if defined(ENABLE_TESTS)
 Counters CopyCounters() noexcept
 {
     return g_counters;
@@ -1694,8 +1725,9 @@ void ResetCounters() noexcept
     g_injectionLog = InjectionLog{};
 #endif
 }
+#endif
 
-#if defined(REDXE_HOST_PLUGIN_TESTS)
+#if defined(ENABLE_TESTS) && defined(REDXE_HOST_PLUGIN_TESTS)
 void FailInjectionForTesting(HRESULT failure) noexcept
 {
     g_injectionFailure = failure;

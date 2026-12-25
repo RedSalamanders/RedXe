@@ -64,9 +64,11 @@ public:
 
     // Production entry point: create the window, then run the frame loop until the window closes.
     int Run(int showCommand, std::wstring_view settingsPath = {}) noexcept;
+#if defined(ENABLE_TESTS)
     // Hidden startup validation for `--self-test`. It shares this class's startup steps but never enters the
     // frame loop, so Run itself carries no test branches.
     int RunSelfTest(std::wstring_view settingsPath = {}) noexcept;
+#endif
 
     // Documentation capture for `--screenshot` and the `redxe.screenshot` action: the frame loop jumps to pageId
     // (empty = the start page) once the renderer is live, waits delayMilliseconds for widgets and services to settle,
@@ -179,11 +181,13 @@ private:
     // missing-display prompt: Release fullscreen on the XENEON's rcMonitor; the titled window at the XENEON origin;
     // without a XENEON, the titled window at the work-area origin of `fallbackMonitor`. Idempotent.
     HRESULT PlaceStandardWindow(bool fullscreen, HMONITOR fallbackMonitor) noexcept;
+#if defined(ENABLE_TESTS)
     // RunSelfTest's window-kind check: the window is hidden and has the kind's styles, app-bar registration, and
     // swap-chain scaling over its canvas. The standard kind is the mode table's row (fullscreen on a XENEON in Release,
     // else the titled window with its exact canvas), never topmost. The bar's topmost bit is left to the live switch
     // check: Windows did not reliably report HWND_TOPMOST on the self-test's window, which is never shown.
     [[nodiscard]] bool SelfTestWindowKindIs(bool dock) const noexcept;
+#endif
     // The canvas the dashboard and the swap chain use: the client, or the full bar for a dock (which may be its
     // strip at the moment), at the matching DPI (DockPlacement.h DockDashboardCanvas).
     HRESULT PresentationCanvas(UINT& width, UINT& height, UINT& dpi) const noexcept;
@@ -455,10 +459,12 @@ private:
     bool _pageEdgeApplyValid = false;
     // ReachableClientRect is also queried by hit testing. All accesses and invalidations remain on the UI thread.
     mutable RECT _reachableClientCache{};
-    mutable bool _reachableClientCacheValid       = false;
+    mutable bool _reachableClientCacheValid = false;
+#if defined(ENABLE_TESTS)
     mutable uint32_t _reachableClientDisplayWalks = 0;
-    HWND _settingsErrorDialog                     = nullptr;
-    HWND _actionNoticeDialog                      = nullptr;
+#endif
+    HWND _settingsErrorDialog = nullptr;
+    HWND _actionNoticeDialog  = nullptr;
     wil::unique_hpowernotify _displayPowerNotification;
     wil::unique_any<HWINEVENTHOOK, decltype(&::UnhookWinEvent), ::UnhookWinEvent> _windowCloakNotification;
     wil::unique_any<HWND, decltype(&::WTSUnRegisterSessionNotification), ::WTSUnRegisterSessionNotification> _sessionNotification;

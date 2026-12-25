@@ -102,6 +102,7 @@ enum class PinMode : uint32_t
     Override,
 };
 
+#if defined(ENABLE_TESTS)
 std::atomic<uint32_t> gLiveWidgets{0};
 std::atomic<uint64_t> gExtractCalls{0};
 std::atomic<uint64_t> gTextureUploads{0};
@@ -126,6 +127,8 @@ std::atomic<uint32_t> gPageIndex{0};
 std::atomic<int32_t> gPageSlidePx{0};
 std::atomic<uint32_t> gPageSettling{0};
 std::atomic<uint32_t> gIconHalfExtentPx{0};
+#endif
+#if defined(ENABLE_TESTS)
 SRWLOCK gPinLock = SRWLOCK_INIT;
 PinMode gPinMode = PinMode::Live;
 wchar_t gPinOverride[1024]{};
@@ -136,6 +139,12 @@ wchar_t gPinOverride[1024]{};
     const DWORD length = GetEnvironmentVariableW(L"REDXE_AUTOMATED_HOST", value.data(), static_cast<DWORD>(value.size()));
     return length == 1 && value[0] == L'1';
 }
+#else
+[[nodiscard]] constexpr bool IsAutomatedHost() noexcept
+{
+    return false;
+}
+#endif
 
 [[nodiscard]] int ClassifyTarget(std::string_view target) noexcept
 {
@@ -309,10 +318,12 @@ static_assert(sizeof(LauncherIconInstance) == 32);
         return FAILED(result) ? result : E_UNEXPECTED;
     }
     record.sourceEdge = std::max(width, height);
+#if defined(ENABLE_TESTS)
     if (record.sourceEdge > gLargestIconEdge.load(std::memory_order_relaxed))
     {
         gLargestIconEdge.store(record.sourceEdge, std::memory_order_relaxed);
     }
+#endif
 
     wil::com_ptr_nothrow<IWICImagingFactory> factory;
     result = CoCreateInstance(CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.put()));
@@ -1069,7 +1080,9 @@ private:
                                        LauncherShellTimings* timings = nullptr,
                                        ShellIconBatch* batch         = nullptr) noexcept
 {
+#if defined(ENABLE_TESTS)
     gExtractCalls.fetch_add(1, std::memory_order_relaxed);
+#endif
     wil::com_ptr_nothrow<IExtractIconW> extractIcon;
     const bool bound = batch && SUCCEEDED(batch->Bind(target, timings, extractIcon)) && extractIcon;
     if (bound && ExtractFromShellHandler(extractIcon.get(), record, timings, target) == S_OK)
@@ -1258,6 +1271,7 @@ void EnumerateLnks(const wchar_t* directory, LauncherConfiguration& configuratio
 void ResolvePinDirectory(wchar_t* directory, size_t capacity) noexcept
 {
     directory[0] = L'\0';
+#if defined(ENABLE_TESTS)
     AcquireSRWLockShared(&gPinLock);
     const PinMode mode = gPinMode;
     std::array<wchar_t, 1024> overridePath{};
@@ -1272,6 +1286,7 @@ void ResolvePinDirectory(wchar_t* directory, size_t capacity) noexcept
         CopyWide(overridePath.data(), directory, capacity);
         return;
     }
+#endif
     PWSTR folder = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_UserPinned, 0, nullptr, &folder)) && folder)
     {
@@ -1494,9 +1509,11 @@ public:
         wil::com_ptr_nothrow<ID3D11ShaderResourceView> replacementView;
         if (_slices != display.count)
         {
+#if defined(ENABLE_TESTS)
             uint32_t failurePhase = 1;
             if (gTestIconFailurePhase.compare_exchange_strong(failurePhase, 0, std::memory_order_relaxed))
                 return E_OUTOFMEMORY;
+#endif
             D3D11_TEXTURE2D_DESC description{};
             description.Width            = kIconEdge;
             description.Height           = kIconEdge;
@@ -1509,9 +1526,11 @@ public:
             HRESULT result               = _deviceIdentity->CreateTexture2D(&description, nullptr, replacement.put());
             if (FAILED(result))
                 return result;
+#if defined(ENABLE_TESTS)
             failurePhase = 2;
             if (gTestIconFailurePhase.compare_exchange_strong(failurePhase, 0, std::memory_order_relaxed))
                 return E_OUTOFMEMORY;
+#endif
             D3D11_SHADER_RESOURCE_VIEW_DESC viewDescription{};
             viewDescription.Format                   = description.Format;
             viewDescription.ViewDimension            = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
@@ -1536,7 +1555,9 @@ public:
             _view    = std::move(replacementView);
             _slices  = display.count;
         }
+#if defined(ENABLE_TESTS)
         gTextureUploads.fetch_add(1, std::memory_order_relaxed);
+#endif
         return S_OK;
     }
 
@@ -1730,9 +1751,11 @@ public:
             context->VSSetShaderResources(1, 1, unbound);
             ++draws;
         }
+#if defined(ENABLE_TESTS)
         gDrawCalls.fetch_add(draws, std::memory_order_relaxed);
         gLastDrawCount.store(draws, std::memory_order_relaxed);
         gLastInstanceCount.store(constants.iconCount, std::memory_order_relaxed);
+#endif
         return S_OK;
     }
 
@@ -1975,7 +1998,9 @@ public:
         {
             _qpcFrequency = static_cast<uint64_t>(frequency.QuadPart);
         }
+#if defined(ENABLE_TESTS)
         gLiveWidgets.fetch_add(1, std::memory_order_relaxed);
+#endif
         PublishCounts();
     }
 
@@ -1984,7 +2009,9 @@ public:
         CancelConstruction();
         if (_constructionLifetime)
             _constructionLifetime->owner = nullptr;
+#if defined(ENABLE_TESTS)
         gLiveWidgets.fetch_sub(1, std::memory_order_relaxed);
+#endif
     }
 
     HRESULT STDMETHODCALLTYPE SetVisible(BOOL visible) noexcept override
@@ -2641,6 +2668,7 @@ private:
     }
     void PublishCounts() noexcept
     {
+#if defined(ENABLE_TESTS)
         gAuthoredCount.store(_authored.count, std::memory_order_relaxed);
         gDisplayCount.store(_display.count, std::memory_order_relaxed);
         gUsingPins.store(_usingPins ? 1U : 0U, std::memory_order_relaxed);
@@ -2654,6 +2682,7 @@ private:
         const uint32_t packed = grid.pageCount > 1 ? grid.visibleCount : grid.count;
         const uint32_t half   = packed > 0 ? static_cast<uint32_t>(grid.cells[0][2] + 0.5f) : 0U;
         gIconHalfExtentPx.store(half, std::memory_order_relaxed);
+#endif
     }
 
     void StopPageSettle(bool snapToTarget) noexcept
@@ -2924,11 +2953,13 @@ private:
         {
             return;
         }
+#if defined(ENABLE_TESTS)
         gLaunchCount.fetch_add(1, std::memory_order_relaxed);
         gLastLaunchKind.store(static_cast<uint32_t>(item.kind), std::memory_order_relaxed);
         gLastShellMask.store(SEE_MASK_FLAG_NO_UI, std::memory_order_relaxed);
         gLastVerbWasNull.store(1, std::memory_order_relaxed);
         gLastShow.store(SW_SHOWNORMAL, std::memory_order_relaxed);
+#endif
         if (_host)
         {
             // Every shortcut is a named action the host performs now; system.launch keeps the file's directory as
@@ -2941,10 +2972,12 @@ private:
             const HRESULT executed = _host->ExecuteAction(&request);
             if (SUCCEEDED(executed))
             {
+#if defined(ENABLE_TESTS)
                 if (item.kind != 3 && ! IsAutomatedHost())
                 {
                     gShellExecuteCount.fetch_add(1, std::memory_order_relaxed);
                 }
+#endif
             }
             else
             {
@@ -3174,6 +3207,7 @@ constexpr std::array kFactoryEntries{
     RedXeFactoryEntry{&kMetadata[0], CreateLauncherProvider},
 };
 
+#if defined(ENABLE_TESTS)
 [[nodiscard]] HRESULT InspectShellIcon(
     const wchar_t* target, IExtractIconW* extractor, LauncherShellTimings& timings, ShellIconBatch* batch = nullptr, bool cachedHandler = false) noexcept
 {
@@ -3199,6 +3233,7 @@ constexpr std::array kFactoryEntries{
     }
     return result;
 }
+#endif
 } // namespace
 
 extern "C" HRESULT __stdcall RedXeCreate(REFIID interfaceId, const RedXeFactoryOptions* options, IRedXeHost* host, const char* pluginId, void** result) noexcept
@@ -3222,6 +3257,7 @@ extern "C" void __stdcall RedXePluginShutdown() noexcept
     gIconCache.Clear();
 }
 
+#if defined(ENABLE_TESTS)
 extern "C" HRESULT __stdcall RedXeLauncherTestCanceledShellHandler(IExtractIconW* extractor,
                                                                    HANDLE cancellation,
                                                                    uint32_t budgetMilliseconds,
@@ -3459,3 +3495,4 @@ extern "C" void __stdcall RedXeLauncherResetTestDiagnostics() noexcept
     gPageSettling.store(0, std::memory_order_relaxed);
     gIconHalfExtentPx.store(0, std::memory_order_relaxed);
 }
+#endif

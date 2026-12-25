@@ -32,9 +32,11 @@ namespace
 constexpr wchar_t kCrashDirectorySuffix[]      = L"RedXe\\Crashes";
 constexpr wchar_t kMarkerFileName[]            = L"last_crash.txt";
 constexpr std::wstring_view kOwnedReportPrefix = L"RedXe-report-";
-constexpr DWORD kCrashExceptionCode            = 0xE000CAFEU;
-constexpr size_t kPathCapacity                 = 1024;
-constexpr ULONG kFatalPathStackGuaranteeBytes  = 128U * 1024U;
+#if defined(ENABLE_TESTS)
+constexpr DWORD kCrashExceptionCode = 0xE000CAFEU;
+#endif
+constexpr size_t kPathCapacity                = 1024;
+constexpr ULONG kFatalPathStackGuaranteeBytes = 128U * 1024U;
 
 std::atomic<bool> g_installed{false};
 std::atomic<bool> g_pathsReady{false};
@@ -44,7 +46,9 @@ wchar_t g_crashDirectory[kPathCapacity]{};
 wchar_t g_markerPath[kPathCapacity]{};
 wchar_t g_dumpPath[kPathCapacity]{};
 wchar_t g_markerTemporaryPath[kPathCapacity]{};
+#if defined(ENABLE_TESTS)
 volatile LONG g_stackConsumptionDepth = 0;
+#endif
 
 wil::unique_hmodule g_dbgHelp;
 decltype(&MiniDumpWriteDump) g_miniDumpWriteDump = nullptr;
@@ -334,6 +338,7 @@ HRESULT WriteDumpAndMarker(EXCEPTION_POINTERS* exceptionPointers) noexcept
     return S_OK;
 }
 
+#if defined(ENABLE_TESTS)
 // The recursion is deliberate: this exists only behind --crash-test-stack-overflow.
 // Its volatile stack touches intentionally use the selected ARM64 volatile model.
 // Owner: RedXe crash-test maintainers; review: 2027-01-31.
@@ -352,6 +357,7 @@ __declspec(noinline) ULONG_PTR ConsumeStackUntilOverflow() noexcept
     return child + stackBlock[index];
 }
 #pragma warning(pop)
+#endif
 
 LONG WINAPI UnhandledExceptionFilterThunk(EXCEPTION_POINTERS* exceptionPointers) noexcept
 {
@@ -531,7 +537,7 @@ void EnableReports() noexcept
     ConfigureDefaultCrashDirectory();
 }
 
-#if defined(REDXE_HOST_PLUGIN_TESTS)
+#if defined(ENABLE_TESTS) && defined(REDXE_HOST_PLUGIN_TESTS)
 void WritePendingMarkerForTesting(const wchar_t* dumpPath) noexcept
 {
     WriteMarkerFile(dumpPath);
@@ -590,6 +596,7 @@ void ShowPreviousCrashUiIfPresent(HWND ownerWindow) noexcept
     }
 }
 
+#if defined(ENABLE_TESTS)
 HRESULT SetCrashDirectoryForTesting(const wchar_t* directory) noexcept
 {
     g_pathsReady.store(false, std::memory_order_release);
@@ -657,4 +664,5 @@ HRESULT TriggerWorkerCrashTest() noexcept
         return HRESULT_FROM_WIN32(GetLastError());
     return WaitForSingleObject(worker.get(), 30000) == WAIT_OBJECT_0 ? E_UNEXPECTED : HRESULT_FROM_WIN32(ERROR_TIMEOUT);
 }
+#endif
 } // namespace CrashHandler

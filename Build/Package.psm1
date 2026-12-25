@@ -150,7 +150,7 @@ function Get-RedXePackageRequiredEntries {
 }
 
 function Get-RedXePackageForbiddenPatterns {
-    return @($script:PackageBuildArtifactExtensions | ForEach-Object { "*$_" }) + @('Plugins/ZoomSdk/*', '*Tests.exe', 'SystemDataPhase0.exe', 'Settings/RedXe.settings.schema.json')
+    return @($script:PackageBuildArtifactExtensions | ForEach-Object { "*$_" }) + @('Plugins/ZoomSdk/*', 'Plugins/LogiconProbe.exe', 'LogiconProbe.exe', '*Tests.exe', 'SystemDataPhase0.exe', 'Settings/RedXe.settings.schema.json')
 }
 
 <#
@@ -375,6 +375,7 @@ function New-RedXePortablePackage {
             $relative = $file.FullName.Substring($pluginsSource.Length).TrimStart('\', '/')
             $topDirectory = ($relative -split '[\\/]')[0]
             if ($relative -match '[\\/]' -and $script:PackageExcludedPluginDirectories -contains $topDirectory) { continue }
+            if ($relative -ieq 'LogiconProbe.exe') { continue }
             if ($script:PackageBuildArtifactExtensions -contains $file.Extension.ToLowerInvariant()) { continue }
             Copy-RedXePackageFile $file.FullName (Join-Path $staging "Plugins\$relative")
         }
@@ -437,10 +438,114 @@ function Assert-RedXePackageEntries {
     }
 }
 
+function Get-RedXePeExports {
+    param([Parameter(Mandatory)][string] $Path)
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -lt 0x40 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+        throw "Not a valid PE image (missing MZ header): $Path"
+    }
+    $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+    if ($peOffset -lt 0 -or ($peOffset + 24) -gt $bytes.Length -or
+        $bytes[$peOffset] -ne 0x50 -or $bytes[$peOffset + 1] -ne 0x45 -or $bytes[$peOffset + 2] -ne 0 -or $bytes[$peOffset + 3] -ne 0) {
+        throw "Not a valid PE image (missing PE signature): $Path"
+    }
+    $numberOfSections = [BitConverter]::ToUInt16($bytes, $peOffset + 6)
+    $sizeOfOptionalHeader = [BitConverter]::ToUInt16($bytes, $peOffset + 20)
+    $optionalOffset = $peOffset + 24
+    if (($optionalOffset + $sizeOfOptionalHeader) -gt $bytes.Length -or $sizeOfOptionalHeader -lt 116) {
+        throw "Not a valid PE32+ optional header: $Path"
+    }
+    $magic = [BitConverter]::ToUInt16($bytes, $optionalOffset)
+    if ($magic -ne 0x20B) {
+        throw "Expected PE32+ image (magic 0x20B), found 0x$($magic.ToString('X4')): $Path"
+    }
+    $dataDirectoryCount = [BitConverter]::ToUInt32($bytes, $optionalOffset + 108)
+    if ($dataDirectoryCount -lt 1) { return @() }
+    $exportRva = [BitConverter]::ToUInt32($bytes, $optionalOffset + 112)
+    $exportSize = [BitConverter]::ToUInt32($bytes, $optionalOffset + 116)
+    if ($exportRva -eq 0 -or $exportSize -eq 0) { return @() }
+
+    $sectionsOffset = $optionalOffset + $sizeOfOptionalHeader
+    $sections = [Collections.Generic.List[object]]::new($numberOfSections)
+    for ($index = 0; $index -lt $numberOfSections; ++$index) {
+        $section = $sectionsOffset + ($index * 40)
+        if (($section + 40) -gt $bytes.Length) { throw "Truncated section table in PE image: $Path" }
+        $virtualSize = [BitConverter]::ToUInt32($bytes, $section + 8)
+        $virtualAddress = [BitConverter]::ToUInt32($bytes, $section + 12)
+        $rawSize = [BitConverter]::ToUInt32($bytes, $section + 16)
+        $rawPointer = [BitConverter]::ToUInt32($bytes, $section + 20)
+        $span = [Math]::Max($virtualSize, $rawSize)
+        $sections.Add([pscustomobject]@{
+            VirtualAddress = $virtualAddress
+            Span = $span
+            RawPointer = $rawPointer
+            RawSize = $rawSize
+        })
+    }
+    $resolveRva = {
+        param([uint32] $Rva)
+        foreach ($section in $sections) {
+            if ($Rva -ge $section.VirtualAddress -and $Rva -lt ([uint64]$section.VirtualAddress + $section.Span)) {
+                $offset = [uint64]$section.RawPointer + ($Rva - $section.VirtualAddress)
+                if ($offset -lt [uint64]$bytes.Length) { return [int]$offset }
+            }
+        }
+        throw "PE export RVA 0x$($Rva.ToString('X8')) is outside all sections in: $Path"
+    }
+
+    $exportOffset = & $resolveRva $exportRva
+    if (($exportOffset + 40) -gt $bytes.Length) { throw "Truncated export directory in: $Path" }
+    $numberOfNames = [BitConverter]::ToUInt32($bytes, $exportOffset + 24)
+    $addressOfNamesRva = [BitConverter]::ToUInt32($bytes, $exportOffset + 32)
+    if ($numberOfNames -eq 0) { return @() }
+    $namesOffset = & $resolveRva $addressOfNamesRva
+    $exports = [Collections.Generic.List[string]]::new([int]$numberOfNames)
+    for ($index = 0; $index -lt $numberOfNames; ++$index) {
+        $entryOffset = $namesOffset + ($index * 4)
+        if (($entryOffset + 4) -gt $bytes.Length) { throw "Truncated export name table in: $Path" }
+        $nameRva = [BitConverter]::ToUInt32($bytes, $entryOffset)
+        $nameOffset = & $resolveRva $nameRva
+        $nameEnd = $nameOffset
+        while ($nameEnd -lt $bytes.Length -and $bytes[$nameEnd] -ne 0) { ++$nameEnd }
+        $exports.Add([Text.Encoding]::ASCII.GetString($bytes, $nameOffset, $nameEnd - $nameOffset))
+    }
+    return @($exports | Sort-Object -Unique)
+}
+
+$script:ProductionPluginExportAllowlist = @(
+    'RedXeCreate',
+    'RedXeEnumeratePlugins',
+    'RedXeGetPluginSettingsContract',
+    'RedXeGetActionContract',
+    'RedXePluginShutdown',
+    'RedXeAttachDxUi',
+    'RedXeDetachDxUi',
+    'RedXeAVControlQueryProbeStatistics'
+)
+
+function Assert-RedXeProductionPluginExports {
+    param(
+        [Parameter(Mandatory)][string] $RepoRoot,
+        [Parameter(Mandatory)][string] $PluginDirectory
+    )
+    $allowlist = [Collections.Generic.HashSet[string]]::new([string[]]$script:ProductionPluginExportAllowlist, [StringComparer]::Ordinal)
+    foreach ($moduleName in Get-RedXeBundledPluginModules -RepoRoot $RepoRoot) {
+        $modulePath = Join-Path $PluginDirectory $moduleName
+        if (-not (Test-Path -LiteralPath $modulePath -PathType Leaf)) {
+            throw "Bundled plugin DLL missing for export inspection: $modulePath"
+        }
+        $exports = @(Get-RedXePeExports -Path $modulePath)
+        $unexpected = @($exports | Where-Object { -not $allowlist.Contains($_) })
+        if ($unexpected.Count) {
+            throw "Production plugin '$moduleName' exports forbidden/non-production symbol(s): $($unexpected -join ', ')"
+        }
+    }
+}
+
 <#
 .SYNOPSIS
-Expands a portable ZIP into a fresh directory, checks its contents, and (when the host can run the platform) starts
-the packaged RedXe.exe --self-test --warp and RedXeLauncher.exe --help from that extraction.
+Expands a portable ZIP into a fresh directory, checks its contents and production plugin exports, and (when the host
+can run the platform) verifies --help, test-switch refusals, launcher forwarding, and Weather WARP capture/probe.
 #>
 function Test-RedXePortablePackage {
     param(
@@ -475,40 +580,40 @@ function Test-RedXePortablePackage {
         # The RedMonitor notice is the client's MIT section alone, never the vendored file's third-party notices.
         Assert-RedXeRedMonitorLicenseNotice -Path (Join-Path $extraction 'RedMonitor-LICENSE.txt')
         Assert-RedXeDxUiNotices (Join-Path $extraction 'DxUi-licenses') $ExpectedDxUiNoticeHashes
+        # Every bundled plugin DLL in a production package exports only the production ABI surface (no ENABLE_TESTS exports).
+        Assert-RedXeProductionPluginExports -RepoRoot $RepoRoot -PluginDirectory (Join-Path $extraction 'Plugins')
         $hostArchitecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
         $canExecute = ($Platform -eq 'x64' -and $hostArchitecture -in @('X64', 'Arm64')) -or ($Platform -eq 'ARM64' -and $hostArchitecture -eq 'Arm64')
         if ($SkipExecution -or -not $canExecute) {
             return [pscustomobject]@{ Entries = $entries; ExecutionSkipped = $true }
         }
-        # Bounded and logged like test.ps1's runs, so a packaged self-test that hangs fails here with its log instead of
+        # Bounded and logged like test.ps1's runs, so a packaged smoke that hangs fails here with its log instead of
         # holding package.ps1 or the release job until the workflow's timeout. The logs outlive the extraction. As in
         # test.ps1, both streams are decoded as UTF-8, which RedXe writes to them (Common/FailureReports.h on stderr,
         # the command-line text on stdout).
         $smokeLogStem = Join-Path $RepoRoot ('.build\logs\package-smoke-' + [guid]::NewGuid().ToString('N'))
         $utf8 = [Text.UTF8Encoding]::new($false)
         $systemEnvironment = @{ Path = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\Wbem" }
-        $selfTestLog = "$smokeLogStem-self-test.log"
-        $selfTestExit = Invoke-RedXeStreamingProcess -FilePath (Join-Path $extraction 'RedXe.exe') -Arguments @('--self-test', '--warp') `
-            -WorkingDirectory $extraction -EnvironmentOverrides $systemEnvironment -TimeoutSeconds 900 -LogPath $selfTestLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 `
-            -OutputLineCallback { param([string] $Line, [bool] $IsError) }
-        if ($selfTestExit -ne 0) { throw "The packaged RedXe.exe --self-test --warp exited with $selfTestExit (log: $selfTestLog)." }
 
-        # Weather is on a secondary page of the deployed template. Make its draw part of the extraction pass.
-        $weatherSettings = Join-Path $extraction 'weather-smoke.json'
-        '{"version":{"major":5},"pages":[{"widgets":[{"plugin":"builtin.weather","locationMode":"manual","location":"48.86,2.35"}]}]}' |
-            Set-Content -LiteralPath $weatherSettings -Encoding utf8NoBOM
-        $weatherLog = "$smokeLogStem-weather.log"
-        $weatherExit = Invoke-RedXeStreamingProcess -FilePath (Join-Path $extraction 'RedXe.exe') -Arguments @('--self-test', '--warp', '--settings', $weatherSettings) `
-            -WorkingDirectory $extraction -EnvironmentOverrides $systemEnvironment -TimeoutSeconds 900 -LogPath $weatherLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 `
-            -OutputLineCallback { param([string] $Line, [bool] $IsError) }
-        if ($weatherExit -ne 0) { throw "The packaged Weather widget startup exited with $weatherExit (log: $weatherLog)." }
         $helpLog = "$smokeLogStem-launcher-help.log"
         $helpExit = Invoke-RedXeStreamingProcess -FilePath (Join-Path $extraction 'RedXeLauncher.exe') -Arguments @('--help') `
             -WorkingDirectory $extraction -EnvironmentOverrides $systemEnvironment -TimeoutSeconds 120 -LogPath $helpLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 `
             -OutputLineCallback { param([string] $Line, [bool] $IsError) }
-        if ($helpExit -ne 0 -or (Get-Content -LiteralPath $helpLog -Raw) -notmatch '--self-test') {
-            throw "The packaged RedXeLauncher.exe --help exited with $helpExit or printed no help (log: $helpLog)."
+        $helpText = if (Test-Path -LiteralPath $helpLog -PathType Leaf) { Get-Content -LiteralPath $helpLog -Raw } else { '' }
+        if ($helpExit -ne 0) {
+            throw "The packaged RedXeLauncher.exe --help exited with $helpExit (log: $helpLog)."
         }
+        foreach ($requiredSwitch in @('--capture', '--probe', '--redmonitor-probe', '--dock', '--settings')) {
+            if (-not $helpText.Contains($requiredSwitch, [StringComparison]::Ordinal)) {
+                throw "The packaged RedXeLauncher.exe --help is missing required switch '$requiredSwitch' (log: $helpLog)."
+            }
+        }
+        foreach ($forbiddenSwitch in @('--self-test', '--crash-probe', '--crash-test', '--crash-test-stack-overflow', '--crash-test-worker', '--crash-test-directory')) {
+            if ($helpText.Contains($forbiddenSwitch, [StringComparison]::Ordinal)) {
+                throw "The packaged RedXeLauncher.exe --help must not advertise test-only switch '$forbiddenSwitch' (log: $helpLog)."
+            }
+        }
+
         foreach ($case in @(
             @{ name = 'missing-value'; arguments = @('--settings'); expected = '--settings followed by' },
             @{ name = 'switch-operand'; arguments = @('--settings', '--help', '--dock'); expected = '--dock takes' }
@@ -520,6 +625,60 @@ function Test-RedXePortablePackage {
             if ($exitCode -ne 2 -or !(Select-String -LiteralPath $log -SimpleMatch $case.expected -Quiet)) {
                 throw "The packaged launcher did not forward the child result for $($case.name) (exit $exitCode, log: $log)."
             }
+        }
+
+        # Production Release must refuse every ENABLE_TESTS-only switch with exit code 2 naming the rejected switch.
+        $refusalCases = @(
+            @{ exe = 'RedXe.exe'; name = 'self-test'; arguments = @('--self-test'); expected = '--self-test' },
+            @{ exe = 'RedXe.exe'; name = 'self-test-warp'; arguments = @('--self-test', '--warp'); expected = '--self-test' },
+            @{ exe = 'RedXe.exe'; name = 'crash-probe'; arguments = @('--crash-probe', $extraction); expected = '--crash-probe' },
+            @{ exe = 'RedXe.exe'; name = 'crash-test'; arguments = @('--crash-test'); expected = '--crash-test' },
+            @{ exe = 'RedXe.exe'; name = 'crash-test-stack-overflow'; arguments = @('--crash-test-stack-overflow'); expected = '--crash-test-stack-overflow' },
+            @{ exe = 'RedXe.exe'; name = 'crash-test-worker'; arguments = @('--crash-test-worker'); expected = '--crash-test-worker' },
+            @{ exe = 'RedXe.exe'; name = 'crash-test-directory'; arguments = @("--crash-test-directory=$extraction"); expected = "--crash-test-directory=$extraction" },
+            @{ exe = 'RedXeLauncher.exe'; name = 'launcher-self-test'; arguments = @('--self-test'); expected = '--self-test' },
+            @{ exe = 'RedXeLauncher.exe'; name = 'launcher-crash-probe'; arguments = @('--crash-probe', $extraction); expected = '--crash-probe' }
+        )
+        foreach ($case in $refusalCases) {
+            $log = "$smokeLogStem-refuse-$($case.name).log"
+            $exitCode = Invoke-RedXeStreamingProcess -FilePath (Join-Path $extraction $case.exe) -Arguments $case.arguments `
+                -WorkingDirectory $extraction -EnvironmentOverrides $systemEnvironment -TimeoutSeconds 60 -LogPath $log -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 `
+                -OutputLineCallback { param([string] $Line, [bool] $IsError) }
+            if ($exitCode -ne 2 -or !(Select-String -LiteralPath $log -SimpleMatch $case.expected -Quiet)) {
+                throw "Production $($case.exe) $($case.arguments -join ' ') did not refuse with exit 2 naming '$($case.expected)' (got exit $exitCode, log: $log)."
+            }
+        }
+
+        # Weather is on a secondary page of the deployed template. Exercise production WARP startup, Weather loading,
+        # --probe=1 JSONL logging, and --capture exit semantics from the clean extraction.
+        $weatherRunDir = Join-Path $extraction 'weather-smoke'
+        $weatherSettingsDir = Join-Path $weatherRunDir 'Settings'
+        [void](New-Item -ItemType Directory -Path $weatherSettingsDir -Force)
+        $weatherSettings = Join-Path $weatherSettingsDir 'weather-smoke.json'
+        $weatherPng = Join-Path $weatherRunDir 'capture.png'
+        '{"version":{"major":5},"trayIcon":false,"pages":[{"widgets":[{"plugin":"builtin.weather","locationMode":"manual","location":"48.86,2.35"}]}]}' |
+            Set-Content -LiteralPath $weatherSettings -Encoding utf8NoBOM
+        $weatherLog = "$smokeLogStem-weather.log"
+        $weatherExit = Invoke-RedXeStreamingProcess -FilePath (Join-Path $extraction 'RedXe.exe') `
+            -Arguments @('--warp', '--settings', $weatherSettings, '--dock', 'bottom@primary', '--dock-mode', 'fixed', '--dock-reserve', 'off', '--dock-thickness', '32', '--capture', $weatherPng, '--after', '1250', '--probe=1') `
+            -WorkingDirectory $extraction -EnvironmentOverrides $systemEnvironment -TimeoutSeconds 120 -LogPath $weatherLog -StandardOutputEncoding $utf8 -StandardErrorEncoding $utf8 `
+            -OutputLineCallback { param([string] $Line, [bool] $IsError) }
+        $weatherJsonl = (@(Get-ChildItem -LiteralPath $weatherRunDir -Recurse -Filter '*.jsonl' -File -ErrorAction SilentlyContinue) |
+            ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join ''
+        if ($weatherExit -eq 0) {
+            if (-not (Test-Path -LiteralPath $weatherPng -PathType Leaf) -or (Get-Item -LiteralPath $weatherPng).Length -eq 0) {
+                throw "The packaged Weather capture exited 0 without writing a non-empty PNG (log: $weatherLog)."
+            }
+        } elseif ($weatherExit -eq 8 -and $weatherJsonl -match '"event":"screenshot-failed","message":"[^"]*","hr":"0x(80004001|887A0004|80070057)"') {
+            # GPU-less or capture-restricted host accepted when screenshot-failed reports a known capture HRESULT.
+        } else {
+            throw "The packaged Weather WARP capture exited with $weatherExit (log: $weatherLog, jsonl: $weatherJsonl)."
+        }
+        if ($weatherJsonl -notmatch '"event":"probe"') {
+            throw "The packaged Weather WARP smoke wrote no --probe record (log: $weatherLog, jsonl: $weatherJsonl)."
+        }
+        if ($weatherJsonl -match '"event":"module-map-failed"|"event":"settings-fallback-notice"') {
+            throw "The packaged Weather WARP smoke logged a module-map or settings-fallback error (log: $weatherLog, jsonl: $weatherJsonl)."
         }
         return [pscustomobject]@{ Entries = $entries; ExecutionSkipped = $false }
     } finally {
@@ -533,7 +692,7 @@ The executables and DLLs a complete package must contain that this repository bu
 .DESCRIPTION
 The required .exe/.dll entries (Get-RedXePackageRequiredEntries) without the vcpkg DLLs and the Visual C++ runtime that
 the build copies in. Each has a PDB beside it in the Release output, so a missing one is an error. Any other shipped
-executable (for example Plugins/LogiconProbe.exe) contributes its PDB when it has one.
+executable contributes its PDB when it has one.
 #>
 function Get-RedXePackageFirstPartyBinaries {
     param([Parameter(Mandatory)][string] $RepoRoot)
@@ -658,4 +817,4 @@ function New-RedXeSymbolArchive {
 Export-ModuleMember -Function Get-RedXePackageName, Get-RedXeSymbolArchiveName, Write-RedXePackageChecksum, Get-RedXeBundledPluginModules,
     Get-RedXePackageRequiredEntries, Get-RedXePackageForbiddenPatterns, Get-RedXeVcRuntimeDirectory, New-RedXePortablePackage,
     Test-RedXePortablePackage, Assert-RedXePackageEntries, Get-RedXeRedMonitorLicenseNotice, Assert-RedXeRedMonitorLicenseNotice,
-    Get-RedXeSymbolFiles, New-RedXeSymbolArchive
+    Get-RedXeSymbolFiles, New-RedXeSymbolArchive, Get-RedXePeExports, Assert-RedXeProductionPluginExports

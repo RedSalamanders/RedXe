@@ -128,6 +128,7 @@ enum ConfigurationMember : uint32_t
 
 inline constexpr uint32_t kAllConfigurationMembers = (1U << 8U) - 1U;
 
+#if defined(ENABLE_TESTS)
 std::atomic<uint32_t> gLiveProviderCount{0};
 std::atomic<uint32_t> gLiveWidgetCount{0};
 std::atomic<uint32_t> gLiveSharedDeviceResourceSetCount{0};
@@ -138,6 +139,7 @@ std::atomic<uint32_t> gLastInstanceCount{0};
 std::atomic<uint64_t> gTimeSampleCount{0};
 std::atomic<uint64_t> gTestTimePacked{0};
 std::atomic<uint64_t> gTestTimeRevision{0};
+#endif
 
 [[nodiscard]] constexpr uint32_t ConfigurationMemberForKey(std::string_view key) noexcept
 {
@@ -369,6 +371,7 @@ static_assert(SettingsMatchCatalog());
     };
 }
 
+#if defined(ENABLE_TESTS)
 [[nodiscard]] uint64_t PackTime(const SYSTEMTIME& time) noexcept
 {
     return static_cast<uint64_t>(time.wYear) | (static_cast<uint64_t>(time.wMonth) << 14U) | (static_cast<uint64_t>(time.wDay) << 18U) |
@@ -388,14 +391,17 @@ static_assert(SettingsMatchCatalog());
     time.wMilliseconds = static_cast<WORD>((packed >> 40U) & 0x3FFU);
     return time;
 }
+#endif
 
 [[nodiscard]] SYSTEMTIME ReadClockTime() noexcept
 {
+#if defined(ENABLE_TESTS)
     const uint64_t packed = gTestTimePacked.load(std::memory_order_acquire);
     if (packed != 0)
     {
         return UnpackTime(packed);
     }
+#endif
     SYSTEMTIME time{};
     GetLocalTime(&time);
     return time;
@@ -526,7 +532,9 @@ public:
         _opaqueBlend            = std::move(opaqueBlend);
         _alphaBlend             = std::move(alphaBlend);
         _users                  = 1;
+#if defined(ENABLE_TESTS)
         gLiveSharedDeviceResourceSetCount.fetch_add(1, std::memory_order_relaxed);
+#endif
         return S_OK;
     }
 
@@ -594,19 +602,23 @@ public:
         context->OMSetBlendState(_alphaBlend.get(), blendFactor.data(), UINT_MAX);
         context->DrawInstanced(4, instanceCount, 0, 0);
 
+#if defined(ENABLE_TESTS)
         gLastMapCount.store(mapCount, std::memory_order_relaxed);
         gLastDrawCount.store(2, std::memory_order_relaxed);
         gLastInstanceCount.store(instanceCount, std::memory_order_relaxed);
+#endif
         return S_OK;
     }
 
 private:
     void Reset() noexcept
     {
+#if defined(ENABLE_TESTS)
         if (_deviceIdentity)
         {
             gLiveSharedDeviceResourceSetCount.fetch_sub(1, std::memory_order_relaxed);
         }
+#endif
         _alphaBlend.reset();
         _opaqueBlend.reset();
         _depthState.reset();
@@ -655,13 +667,17 @@ public:
           _glowStrength(kFullGlowStrength * static_cast<float>(configuration.glowPercent) / static_cast<float>(kMaximumGlowPercent)),
           _glowExtent(configuration.glowPercent != 0 ? kGlowExtentRadii : 0.0f)
     {
+#if defined(ENABLE_TESTS)
         gLiveWidgetCount.fetch_add(1, std::memory_order_relaxed);
+#endif
     }
 
     ~StudioClockWidget()
     {
         OnDeviceLost();
+#if defined(ENABLE_TESTS)
         gLiveWidgetCount.fetch_sub(1, std::memory_order_relaxed);
+#endif
     }
 
     HRESULT STDMETHODCALLTYPE SetVisible(BOOL) noexcept override
@@ -737,7 +753,9 @@ public:
         _constantBuffer = std::move(constantBuffer);
         _deviceAttached = true;
         _constantsDirty = true;
+#if defined(ENABLE_TESTS)
         gLiveConstantBufferCount.fetch_add(1, std::memory_order_relaxed);
+#endif
         return S_OK;
     }
 
@@ -748,7 +766,9 @@ public:
             return;
         }
         _constantBuffer.reset();
+#if defined(ENABLE_TESTS)
         gLiveConstantBufferCount.fetch_sub(1, std::memory_order_relaxed);
+#endif
         _resources->Release();
         _deviceAttached = false;
         _constantsDirty = true;
@@ -854,23 +874,31 @@ private:
 
     void SampleTime(ULONGLONG now, bool forceSample) noexcept
     {
+#if defined(ENABLE_TESTS)
         const uint64_t testTimeRevision = gTestTimeRevision.load(std::memory_order_acquire);
         const bool testTimeChanged      = testTimeRevision != _lastTestTimeRevision;
-        const bool sampleDue            = forceSample || ! _hasTime || now >= _nextSampleTick;
+#else
+        constexpr bool testTimeChanged = false;
+#endif
+        const bool sampleDue = forceSample || ! _hasTime || now >= _nextSampleTick;
         if (! testTimeChanged && ! sampleDue)
         {
             return;
         }
 
         const SYSTEMTIME sampled = ReadClockTime();
+#if defined(ENABLE_TESTS)
         gTimeSampleCount.fetch_add(1, std::memory_order_relaxed);
+#endif
         if (VisualTimeChanged(sampled))
         {
             _constantsDirty = true;
         }
-        _time                         = sampled;
-        _hasTime                      = true;
-        _lastTestTimeRevision         = testTimeRevision;
+        _time    = sampled;
+        _hasTime = true;
+#if defined(ENABLE_TESTS)
+        _lastTestTimeRevision = testTimeRevision;
+#endif
         const uint32_t boundary       = DelayToNextBoundary(sampled, ShowsSecondDetail());
         const uint32_t sampleInterval = boundary > 1 ? boundary - 1 : 1;
         _nextSampleTick               = now + std::min(sampleInterval, static_cast<uint32_t>(kMaximumClockSampleIntervalMilliseconds));
@@ -956,16 +984,18 @@ private:
     wil::com_ptr_nothrow<ID3D11Buffer> _constantBuffer;
     StudioClockConstants _constants{};
     SYSTEMTIME _time{};
-    ULONGLONG _nextSampleTick      = 0;
-    ULONGLONG _lastRenderTick      = 0;
+    ULONGLONG _nextSampleTick = 0;
+    ULONGLONG _lastRenderTick = 0;
+#if defined(ENABLE_TESTS)
     uint64_t _lastTestTimeRevision = 0;
-    uint32_t _width                = 0;
-    uint32_t _height               = 0;
-    uint32_t _dpi                  = 0;
-    uint32_t _instanceCount        = 0;
-    bool _hasTime                  = false;
-    bool _deviceAttached           = false;
-    bool _constantsDirty           = true;
+#endif
+    uint32_t _width         = 0;
+    uint32_t _height        = 0;
+    uint32_t _dpi           = 0;
+    uint32_t _instanceCount = 0;
+    bool _hasTime           = false;
+    bool _deviceAttached    = false;
+    bool _constantsDirty    = true;
 };
 #pragma warning(pop)
 
@@ -980,12 +1010,16 @@ class StudioClockProvider final : public RedXeComObject<StudioClockProvider, IRe
 public:
     explicit StudioClockProvider(const StudioClockConfiguration& configuration) noexcept : _configuration(configuration)
     {
+#if defined(ENABLE_TESTS)
         gLiveProviderCount.fetch_add(1, std::memory_order_relaxed);
+#endif
     }
 
     ~StudioClockProvider()
     {
+#if defined(ENABLE_TESTS)
         gLiveProviderCount.fetch_sub(1, std::memory_order_relaxed);
+#endif
     }
 
     HRESULT STDMETHODCALLTYPE GetWidgetTypes(const RedXeWidgetTypeDescriptor** descriptors, uint32_t* count) noexcept override
@@ -1076,10 +1110,13 @@ extern "C" HRESULT __stdcall RedXeGetPluginSettingsContract(const char* pluginId
 
 extern "C" void __stdcall RedXePluginShutdown() noexcept
 {
+#if defined(ENABLE_TESTS)
     gTestTimePacked.store(0, std::memory_order_release);
     gTestTimeRevision.fetch_add(1, std::memory_order_release);
+#endif
 }
 
+#if defined(ENABLE_TESTS)
 extern "C" HRESULT __stdcall RedXeStudioClockSetTestTime(const StudioClockTestTime* testTime) noexcept
 {
     if (! testTime)
@@ -1130,3 +1167,4 @@ extern "C" HRESULT __stdcall RedXeStudioClockGetTestDiagnostics(StudioClockTestD
     diagnostics->timeSampleCount                  = gTimeSampleCount.load(std::memory_order_relaxed);
     return S_OK;
 }
+#endif

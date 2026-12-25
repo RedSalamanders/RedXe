@@ -111,9 +111,11 @@ enum ConfigurationMember : uint32_t
 
 inline constexpr uint32_t kAllConfigurationMembers = (1U << 9U) - 1U;
 
+#if defined(ENABLE_TESTS)
 std::atomic<uint32_t> gLiveProviderCount{0};
 std::atomic<uint32_t> gLiveWidgetCount{0};
 std::atomic<uint32_t> gLiveDeviceResourceSetCount{0};
+#endif
 
 [[nodiscard]] uint32_t ConfigurationMemberForKey(std::string_view key) noexcept
 {
@@ -626,7 +628,9 @@ public:
         _alphaBlend                     = std::move(alphaBlend);
         _additiveBlend                  = std::move(additiveBlend);
         _constantBuffer                 = std::move(constantBuffer);
+#if defined(ENABLE_TESTS)
         gLiveDeviceResourceSetCount.fetch_add(1, std::memory_order_relaxed);
+#endif
         // A device recreated after a size notification rebuilds the bloom targets for that size.
         return _bloomRequestedWidth != 0 ? EnsureBloomTargets(_bloomRequestedWidth, _bloomRequestedHeight) : S_OK;
     }
@@ -688,10 +692,12 @@ public:
 
     void Reset() noexcept
     {
+#if defined(ENABLE_TESTS)
         if (_deviceIdentity)
         {
             gLiveDeviceResourceSetCount.fetch_sub(1, std::memory_order_relaxed);
         }
+#endif
         for (size_t index = 0; index < _bloomTextures.size(); ++index)
         {
             _bloomViews[index].reset();
@@ -967,13 +973,17 @@ public:
           _resources(&resources),
           _widgetClaim(&widgetClaim)
     {
+#if defined(ENABLE_TESTS)
         gLiveWidgetCount.fetch_add(1, std::memory_order_relaxed);
+#endif
     }
 
     ~MatrixRainWidget()
     {
         _widgetClaim->store(false, std::memory_order_release);
+#if defined(ENABLE_TESTS)
         gLiveWidgetCount.fetch_sub(1, std::memory_order_relaxed);
+#endif
     }
 
     HRESULT STDMETHODCALLTYPE SetVisible(BOOL) noexcept override
@@ -1090,12 +1100,16 @@ class MatrixRainProvider final : public RedXeComObject<MatrixRainProvider, IRedX
 public:
     explicit MatrixRainProvider(const MatrixRainConfiguration& configuration) noexcept : _resources(configuration)
     {
+#if defined(ENABLE_TESTS)
         gLiveProviderCount.fetch_add(1, std::memory_order_relaxed);
+#endif
     }
 
     ~MatrixRainProvider()
     {
+#if defined(ENABLE_TESTS)
         gLiveProviderCount.fetch_sub(1, std::memory_order_relaxed);
+#endif
     }
 
     HRESULT STDMETHODCALLTYPE GetWidgetTypes(const RedXeWidgetTypeDescriptor** descriptors, uint32_t* count) noexcept override
@@ -1217,6 +1231,7 @@ extern "C" void __stdcall RedXePluginShutdown() noexcept
 {
 }
 
+#if defined(ENABLE_TESTS)
 extern "C" HRESULT __stdcall RedXeMatrixRainGetTestDiagnostics(MatrixRainTestDiagnostics* diagnostics) noexcept
 {
     if (! diagnostics)
@@ -1233,3 +1248,4 @@ extern "C" HRESULT __stdcall RedXeMatrixRainGetTestDiagnostics(MatrixRainTestDia
     diagnostics->liveDeviceResourceSetCount = gLiveDeviceResourceSetCount.load(std::memory_order_relaxed);
     return S_OK;
 }
+#endif

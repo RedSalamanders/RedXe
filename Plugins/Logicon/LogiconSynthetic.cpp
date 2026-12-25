@@ -1,5 +1,6 @@
 #include "LogiconSynthetic.h"
 
+#if defined(ENABLE_TESTS)
 #include <algorithm>
 #include <cstring>
 
@@ -498,3 +499,4 @@ bool SyntheticHidPort::Disconnected() const noexcept
     return false;
 }
 } // namespace Logicon
+#endif
