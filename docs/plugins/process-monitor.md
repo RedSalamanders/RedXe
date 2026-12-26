@@ -20,7 +20,7 @@ Displays all running processes in a legible multi-column list using **dynamic wi
 - **Click-to-expand**: clicking or tapping an expandable group row (`▸`) expands its children (`▾`) indented beneath it.
 - **Viewport-scoped appear & exit highlights**: newly launched processes flash green and exited processes fade red in their sorted rank **only when inside the active visible viewport**, keeping off-screen churn quiet with zero wasted fade frames.
 - **Subtle child counter & trend**: grouped processes show `·<count>` alongside the name with a subtle mint `▲` or coral `▼` indicator that fades back to neutral as children spawn or exit.
-- **Page-switch display restoration**: caches up to 128 display rows, 1,024 live baseline keys, expanded groups, active sort, and page index within the module's capped telemetry cache so returning to a page restores the list immediately.
+- **Page-switch display restoration**: caches up to 128 display rows, 1,024 live baseline keys, expanded groups, active sort, and page index within the module's capped telemetry cache so returning to a page restores the list immediately. You can collapse and re-expand saved children before the next process update.
 
 Single-click/tap on a group toggles expansion; double-click/double-tap on non-row chrome raises Process Monitor to full window width/height.
 

@@ -25,13 +25,19 @@ struct LogGraphCacheSlot final
 struct ClassicWidgetCacheSlot final
 {
     std::array<uint8_t, kClassicSampleMaxBytes> sampleBytes{};
-    uintptr_t hostKey     = 0;
-    uint64_t instanceHash = 0;
-    uint64_t configHash   = 0;
-    int64_t lastSampleQpc = 0;
-    uint32_t overflowPage = 0;
-    bool populated        = false;
-    uint8_t reserved[3]{};
+    uintptr_t hostKey        = 0;
+    uint64_t instanceHash    = 0;
+    uint64_t configHash      = 0;
+    int64_t lastSampleQpc    = 0;
+    uint32_t overflowPage    = 0;
+    uint32_t viewerKindIndex = 0;
+    uint32_t sampleSize      = 0;
+    bool populated           = false;
+
+    [[nodiscard]] bool Matches(uint32_t kind, uintptr_t host, uint64_t instance, uint64_t config) const noexcept
+    {
+        return populated && viewerKindIndex == kind && hostKey == host && instanceHash == instance && configHash == config;
+    }
 };
 
 struct ProcessMonitorCacheSlot final
@@ -49,6 +55,7 @@ struct TelemetryHistoryCacheStore final
     std::array<LogGraphCacheSlot, kLogGraphCount> logGraphs{};
     std::array<ClassicWidgetCacheSlot, kClassicWidgetKindCount> classicWidgets{};
     ProcessMonitorCacheSlot processMonitor{};
+    size_t nextClassicSlot = 0;
 };
 
 static_assert(sizeof(TelemetryHistoryCacheStore::logGraphs) <= kLogGraphCapBytes, "LogGraph page-switch cache exceeds compile-time byte budget");
@@ -358,29 +365,8 @@ bool ReadRecentSharedMetricSamples(LogGraphKind kind,
     return true;
 }
 
-void SaveLogGraph(LogGraphKind kind, uintptr_t hostKey, uint64_t instanceHash, const CachedLogGraphSnapshot& snapshot) noexcept
+bool ReadSharedMetricHistory(LogGraphKind kind, uintptr_t hostKey, CachedLogGraphSnapshot& snapshot) noexcept
 {
-    (void)instanceHash;
-    const uint32_t idx = static_cast<uint32_t>(kind);
-    if (idx >= kLogGraphCount || snapshot.count == 0)
-    {
-        return;
-    }
-    AcquireSRWLockExclusive(&g_cacheLock);
-    LogGraphCacheSlot& slot = g_cacheStore.logGraphs[idx];
-    slot.snapshot           = snapshot;
-    slot.hostKey            = hostKey;
-    slot.lastSequence       = 0;
-    slot.hasSequence        = false;
-    slot.lastPriority       = kMetricPriorityDirect;
-    slot.lastQpcTicks       = snapshot.edgeStartQpc;
-    slot.populated          = true;
-    ReleaseSRWLockExclusive(&g_cacheLock);
-}
-
-bool LoadLogGraph(LogGraphKind kind, uintptr_t hostKey, uint64_t instanceHash, CachedLogGraphSnapshot& snapshot) noexcept
-{
-    (void)instanceHash;
     const uint32_t idx = static_cast<uint32_t>(kind);
     if (idx >= kLogGraphCount)
     {
@@ -411,14 +397,24 @@ void SaveClassicWidget(uint32_t viewerKindIndex,
         return;
     }
     AcquireSRWLockExclusive(&g_cacheLock);
-    ClassicWidgetCacheSlot& slot = g_cacheStore.classicWidgets[viewerKindIndex];
-    std::memcpy(slot.sampleBytes.data(), sampleBytes, sampleSize);
-    slot.hostKey       = hostKey;
-    slot.instanceHash  = instanceHash;
-    slot.configHash    = configHash;
-    slot.lastSampleQpc = lastSampleQpc;
-    slot.overflowPage  = overflowPage;
-    slot.populated     = true;
+    auto& slots = g_cacheStore.classicWidgets;
+    auto slot   = std::find_if(slots.begin(), slots.end(), [&](const ClassicWidgetCacheSlot& entry) noexcept {
+        return entry.Matches(viewerKindIndex, hostKey, instanceHash, configHash);
+    });
+    if (slot == slots.end())
+    {
+        slot                         = slots.begin() + static_cast<std::ptrdiff_t>(g_cacheStore.nextClassicSlot);
+        g_cacheStore.nextClassicSlot = (g_cacheStore.nextClassicSlot + 1U) % slots.size();
+    }
+    std::memcpy(slot->sampleBytes.data(), sampleBytes, sampleSize);
+    slot->viewerKindIndex = viewerKindIndex;
+    slot->sampleSize      = static_cast<uint32_t>(sampleSize);
+    slot->hostKey         = hostKey;
+    slot->instanceHash    = instanceHash;
+    slot->configHash      = configHash;
+    slot->lastSampleQpc   = lastSampleQpc;
+    slot->overflowPage    = overflowPage;
+    slot->populated       = true;
     ReleaseSRWLockExclusive(&g_cacheLock);
 }
 
@@ -436,15 +432,18 @@ bool LoadClassicWidget(uint32_t viewerKindIndex,
         return false;
     }
     AcquireSRWLockShared(&g_cacheLock);
-    const ClassicWidgetCacheSlot& slot = g_cacheStore.classicWidgets[viewerKindIndex];
-    const bool hit                     = slot.populated && slot.hostKey == hostKey && slot.instanceHash == instanceHash && slot.configHash == configHash;
+    const auto& slots = g_cacheStore.classicWidgets;
+    const auto slot   = std::find_if(slots.begin(), slots.end(), [&](const ClassicWidgetCacheSlot& entry) noexcept {
+        return entry.Matches(viewerKindIndex, hostKey, instanceHash, configHash) && entry.sampleSize == sampleSize;
+    });
+    const bool hit    = slot != slots.end();
     if (hit)
     {
-        std::memcpy(sampleBytes, slot.sampleBytes.data(), sampleSize);
-        overflowPageOut = slot.overflowPage;
+        std::memcpy(sampleBytes, slot->sampleBytes.data(), sampleSize);
+        overflowPageOut = slot->overflowPage;
         if (lastSampleQpcOut)
         {
-            *lastSampleQpcOut = slot.lastSampleQpc;
+            *lastSampleQpcOut = slot->lastSampleQpc;
         }
     }
     ReleaseSRWLockShared(&g_cacheLock);

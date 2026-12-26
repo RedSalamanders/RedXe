@@ -122,7 +122,14 @@ struct DirectWriteSession final
     return result;
 }
 
-[[nodiscard]] bool RasterizeTriangleGlyph(wchar_t character, uint32_t atlasX, uint32_t atlasY, uint8_t* atlasPixels, float& advance) noexcept
+void ClearGlyphCell(uint8_t* atlasPixels, uint32_t atlasX, uint32_t atlasY) noexcept
+{
+    for (uint32_t row = 0; row < kViewerGlyphCell; ++row)
+        std::memset(atlasPixels + static_cast<size_t>(atlasY + row) * kViewerAtlasSize + atlasX, 0, kViewerGlyphCell);
+}
+
+[[nodiscard]] bool RasterizeTriangleGlyph(
+    wchar_t character, uint32_t atlasX, uint32_t atlasY, uint8_t* atlasPixels, float& advance, bool replaceExisting) noexcept
 {
     int direction = -1;
     switch (character)
@@ -133,6 +140,8 @@ struct DirectWriteSession final
         case 0x25BE: direction = 3; break; // ▾ small down
         default: return false;
     }
+    if (replaceExisting)
+        ClearGlyphCell(atlasPixels, atlasX, atlasY);
     const float halfCell = static_cast<float>(kViewerGlyphCell) * 0.5f;
     const float size     = (direction == 3) ? 8.5f : 10.5f;
     for (uint32_t y = 0; y < kViewerGlyphCell; ++y)
@@ -180,10 +189,16 @@ struct DirectWriteSession final
     return true;
 }
 
-[[nodiscard]] HRESULT RasterizeIntoAtlas(
-    IDWriteFactory& factory, IDWriteFontFace& face, wchar_t character, uint32_t atlasX, uint32_t atlasY, uint8_t* atlasPixels, float& advance) noexcept
+[[nodiscard]] HRESULT RasterizeIntoAtlas(IDWriteFactory& factory,
+                                         IDWriteFontFace& face,
+                                         wchar_t character,
+                                         uint32_t atlasX,
+                                         uint32_t atlasY,
+                                         uint8_t* atlasPixels,
+                                         float& advance,
+                                         bool replaceExisting = false) noexcept
 {
-    if (RasterizeTriangleGlyph(character, atlasX, atlasY, atlasPixels, advance))
+    if (RasterizeTriangleGlyph(character, atlasX, atlasY, atlasPixels, advance, replaceExisting))
     {
         return S_OK;
     }
@@ -196,6 +211,8 @@ struct DirectWriteSession final
     }
     if (glyphIndex == 0)
     {
+        if (replaceExisting)
+            ClearGlyphCell(atlasPixels, atlasX, atlasY);
         advance = 0.35f;
         return S_OK;
     }
@@ -238,6 +255,8 @@ struct DirectWriteSession final
     bounds.bottom = std::min(bounds.bottom, static_cast<LONG>(kViewerGlyphCell));
     if (bounds.right <= bounds.left || bounds.bottom <= bounds.top)
     {
+        if (replaceExisting)
+            ClearGlyphCell(atlasPixels, atlasX, atlasY);
         return S_OK;
     }
     const uint32_t width  = static_cast<uint32_t>(bounds.right - bounds.left);
@@ -249,6 +268,9 @@ struct DirectWriteSession final
     {
         return result;
     }
+    // Every fallible font operation has finished. The old cell remains valid on failure.
+    if (replaceExisting)
+        ClearGlyphCell(atlasPixels, atlasX, atlasY);
     for (uint32_t y = 0; y < height; ++y)
     {
         for (uint32_t x = 0; x < width; ++x)
@@ -597,11 +619,6 @@ HRESULT ViewerGpuResources::EnsureGlyphs(const wchar_t* text, uint32_t character
         g_livePreparationFonts.fetch_add(1, std::memory_order_relaxed);
 #endif
     }
-#if defined(ENABLE_TESTS)
-    // Inject after acquiring the real font owners so callers' failure cleanup is exercised too.
-    if (g_failNextGlyphPreparationForTest.exchange(false, std::memory_order_relaxed))
-        return E_OUTOFMEMORY;
-#endif
     for (uint32_t index = 0; index < characters; ++index)
     {
         const wchar_t character = text[index];
@@ -613,25 +630,22 @@ HRESULT ViewerGpuResources::EnsureGlyphs(const wchar_t* text, uint32_t character
         {
             continue;
         }
-        if (_dynamicCursor >= kViewerGlyphCapacity)
-        {
-            _dynamicCursor = kStaticReservedCount;
-        }
-        const uint32_t slot   = _dynamicCursor++;
+        const uint32_t slot   = _dynamicCursor < kViewerGlyphCapacity ? _dynamicCursor : kStaticReservedCount;
         const uint32_t atlasX = (slot % kViewerGlyphColumns) * kViewerGlyphCell;
         const uint32_t atlasY = (slot / kViewerGlyphColumns) * kViewerGlyphCell;
         float advance         = 0.5f;
-        // Fresh cells are already zeroed. Reused cells must also be blank before missing/empty glyph returns.
-        if (slot < _glyphCount)
-        {
-            for (uint32_t row = 0; row < kViewerGlyphCell; ++row)
-                std::memset(_atlasPixels.get() + static_cast<size_t>(atlasY + row) * kViewerAtlasSize + atlasX, 0, kViewerGlyphCell);
-        }
-        result = RasterizeIntoAtlas(*_preparationFontFactory, *_preparationFontFace, character, atlasX, atlasY, _atlasPixels.get(), advance);
+#if defined(ENABLE_TESTS)
+        // Fail after selecting a cell and acquiring the font owners, before committing any replacement.
+        if (g_failNextGlyphPreparationForTest.exchange(false, std::memory_order_relaxed))
+            return E_OUTOFMEMORY;
+#endif
+        result =
+            RasterizeIntoAtlas(*_preparationFontFactory, *_preparationFontFace, character, atlasX, atlasY, _atlasPixels.get(), advance, slot < _glyphCount);
         if (FAILED(result))
         {
             return result;
         }
+        _dynamicCursor         = slot + 1U;
         _glyphCharacters[slot] = character;
         _glyphAdvances[slot]   = advance;
         if (slot >= _glyphCount)

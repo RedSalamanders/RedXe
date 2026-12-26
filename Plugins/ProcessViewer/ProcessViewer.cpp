@@ -1331,7 +1331,9 @@ public:
     HRESULT Publish(uint32_t dataSetIndex, const RedXeDataSnapshot* snapshot) noexcept
     {
         const int64_t nowQpc = QueryViewerQpcNow();
-        AcquireSRWLockExclusive(&_lock);
+        const auto guard     = wil::AcquireSRWLockExclusive(&_lock);
+        if (! _visible.load(std::memory_order_acquire))
+            return S_FALSE;
         if (! _samplePending)
             _pendingSample = _sample;
         const HRESULT result = Ingest(dataSetIndex, snapshot, nowQpc);
@@ -1346,53 +1348,47 @@ public:
             g_sampleCount.fetch_add(1, std::memory_order_relaxed);
 #endif
         }
-        ReleaseSRWLockExclusive(&_lock);
         return result;
     }
 
     HRESULT STDMETHODCALLTYPE SetVisible(BOOL visible) noexcept override
     {
-        const bool show     = visible != FALSE;
-        const bool previous = _visible.exchange(show, std::memory_order_acq_rel);
-        if (previous == show)
-        {
+        const bool show = visible != FALSE;
+        if (_visible.load(std::memory_order_acquire) == show)
             return S_OK;
-        }
-        // Scheduling is UI-thread only. The worker publishes pending state under _lock; it never owns a deadline.
-        _animationScheduled = false;
-        _snapNextFrame      = true;
-        for (uint32_t index = 0; index < _subscriptionCount; ++index)
-        {
-            if (_subscriptions[index])
-            {
-                const HRESULT result = _subscriptions[index]->SetActive(show ? TRUE : FALSE);
-                if (FAILED(result))
-                {
-                    return result;
-                }
-            }
-        }
+
         if (show)
         {
-            AcquireSRWLockExclusive(&_lock);
-            MergeSharedHistoryLocked(true);
-            ReleaseSRWLockExclusive(&_lock);
-        }
-        else
-        {
-            AcquireSRWLockExclusive(&_lock);
-            _easing       = false;
-            _pulse        = 0.0f;
-            _pulsePending = false;
-            _pendingPulse = false;
-            SnapDisplayed();
-            if (_hasSample)
+            HRESULT result = S_OK;
             {
-                SaveCacheLocked();
+                // Activation wakes the acquisition worker. Commit visibility before allowing it to publish.
+                const auto guard = wil::AcquireSRWLockExclusive(&_lock);
+                result           = ProcessViewerData::SetSubscriptionsActive(_subscriptions, TRUE);
+                if (SUCCEEDED(result))
+                {
+                    MergeSharedHistoryLocked(true);
+                    _visible.store(true, std::memory_order_release);
+                    _snapNextFrame = true;
+                }
             }
-            ReleaseSRWLockExclusive(&_lock);
+            if (FAILED(result))
+                (void)ProcessViewerData::SetSubscriptionsActive(_subscriptions, FALSE);
+            return result;
         }
-        return S_OK;
+
+        _visible.store(false, std::memory_order_release);
+        const HRESULT result = ProcessViewerData::SetSubscriptionsActive(_subscriptions, FALSE);
+        _animationScheduled  = false;
+        _snapNextFrame       = true;
+        const auto guard     = wil::AcquireSRWLockExclusive(&_lock);
+        _easing              = false;
+        _pulse               = 0.0f;
+        _pulsePending        = false;
+        _pendingPulse        = false;
+        SnapDisplayed();
+        if (_hasSample)
+            SaveCacheLocked();
+        return result;
     }
 
     HRESULT STDMETHODCALLTYPE CollectPersistentSettings(char* jsonUtf8, uint32_t capacityBytes, uint32_t* writtenBytes) noexcept override
@@ -1412,7 +1408,10 @@ public:
 
     HRESULT STDMETHODCALLTYPE SetRaised(BOOL raised) noexcept override
     {
-        _raised = raised != FALSE;
+        const bool showRaised = raised != FALSE;
+        if (showRaised && ! _raised && _kind == ViewerKind::SystemPulse)
+            _snapNextFrame = true;
+        _raised = showRaised;
         return S_OK;
     }
 
@@ -2958,15 +2957,16 @@ private:
         {
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
+        // Keep only names confirmed by this snapshot for the current GPU rows. Old PIDs must not fill the cache
+        // or supply a stale name if Windows reuses an identifier.
+        _pidNameCount = 0;
         for (uint32_t rowIndex = 0; rowIndex < snapshot->rowCount; ++rowIndex)
         {
             const RedXeDataValue* values = RowValues(snapshot->rows[rowIndex], 2);
-            if (! values || values[0].valueType != RedXeDataValueTypeUInt64)
-            {
+            uint64_t pid                 = 0;
+            if (! values || ! TakeU64(values[0], pid))
                 continue;
-            }
-            const uint64_t pid = values[0].uint64Value;
-            bool needed        = false;
+            bool needed = false;
             for (uint32_t gpuIndex = 0; gpuIndex < _pendingSample.rowCount; ++gpuIndex)
             {
                 if (_pendingSample.rows[gpuIndex].pid == pid)
@@ -3018,20 +3018,17 @@ private:
                 return;
             }
         }
-        if (row.nameCharacters == 0)
+        if (row.pid == 0)
         {
-            if (row.pid == 0)
-            {
-                constexpr wchar_t kIdle[] = L"System Idle Process";
-                row.nameCharacters        = static_cast<uint32_t>(wcsnlen(kIdle, row.name.size() - 1));
-                std::wmemcpy(row.name.data(), kIdle, row.nameCharacters);
-                row.name[row.nameCharacters] = L'\0';
-            }
-            else
-            {
-                FormatPid(row.name.data(), static_cast<uint32_t>(row.name.size()), row.pid);
-                row.nameCharacters = static_cast<uint32_t>(wcsnlen(row.name.data(), row.name.size()));
-            }
+            constexpr wchar_t kIdle[] = L"System Idle Process";
+            row.nameCharacters        = static_cast<uint32_t>(wcsnlen(kIdle, row.name.size() - 1));
+            std::wmemcpy(row.name.data(), kIdle, row.nameCharacters);
+            row.name[row.nameCharacters] = L'\0';
+        }
+        else
+        {
+            FormatPid(row.name.data(), static_cast<uint32_t>(row.name.size()), row.pid);
+            row.nameCharacters = static_cast<uint32_t>(wcsnlen(row.name.data(), row.name.size()));
         }
     }
 
@@ -5168,27 +5165,31 @@ extern "C" HRESULT __stdcall RedXeProcessViewerRunTelemetryUnitTests() noexcept
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
 
-        auto logSnap = std::make_unique<ProcessViewerCache::CachedLogGraphSnapshot>();
-        if (! logSnap)
-        {
-            return E_OUTOFMEMORY;
-        }
-        logSnap->count        = 1;
-        logSnap->primaryCurr  = 42.5;
-        logSnap->primaryValid = true;
-        logSnap->ring[0]      = ProcessViewerCache::CachedTracePoint{12345LL, 42.5f};
-        ProcessViewerCache::SaveLogGraph(LogGraphKind::CpuGraph, 0x1234ULL, 0xABCDULL, *logSnap);
-
-        auto loadedLog = std::make_unique<ProcessViewerCache::CachedLogGraphSnapshot>();
-        if (! loadedLog || ! ProcessViewerCache::LoadLogGraph(LogGraphKind::CpuGraph, 0x1234ULL, 0xABCDULL, *loadedLog) || loadedLog->count != 1 ||
-            std::fabs(loadedLog->primaryCurr - 42.5) > 1e-6 || ProcessViewerCache::QueryMetrics().populatedSlots != 1)
+        constexpr uintptr_t kClassicHost = 0x1234;
+        constexpr uint32_t kViewerKind   = 3;
+        const uint32_t firstState        = 17;
+        const uint32_t secondState       = 42;
+        ProcessViewerCache::SaveClassicWidget(kViewerKind, kClassicHost, 10, 1, &firstState, sizeof(firstState), 2, 1000);
+        ProcessViewerCache::SaveClassicWidget(kViewerKind, kClassicHost, 20, 1, &secondState, sizeof(secondState), 4, 2000);
+        uint32_t restoredState = 0;
+        uint32_t restoredPage  = 0;
+        int64_t restoredQpc    = 0;
+        if (! ProcessViewerCache::LoadClassicWidget(kViewerKind, kClassicHost, 10, 1, &restoredState, sizeof(restoredState), restoredPage, &restoredQpc) ||
+            restoredState != 17 || restoredPage != 2 || restoredQpc != 1000 ||
+            ! ProcessViewerCache::LoadClassicWidget(kViewerKind, kClassicHost, 20, 1, &restoredState, sizeof(restoredState), restoredPage, &restoredQpc) ||
+            restoredState != 42 || restoredPage != 4 || restoredQpc != 2000 ||
+            ProcessViewerCache::LoadClassicWidget(kViewerKind, kClassicHost, 10, 2, &restoredState, sizeof(restoredState), restoredPage, &restoredQpc))
         {
             ProcessViewerCache::ResetAll();
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
-
-        // Shared host-scoped ring: classic thermal carry-forward, sequence deduplication, priority coalescing, and chronological tail queries.
         ProcessViewerCache::ResetAll();
+
+        const auto loadedLog = std::unique_ptr<ProcessViewerCache::CachedLogGraphSnapshot>{new (std::nothrow) ProcessViewerCache::CachedLogGraphSnapshot};
+        if (! loadedLog)
+            return E_OUTOFMEMORY;
+
+        // Shared host-scoped ring: thermal carry-forward, sequence deduplication and priority coalescing.
         constexpr uintptr_t kHostA = 0x1111ULL;
         constexpr uintptr_t kHostB = 0x2222ULL;
         ProcessViewerCache::UpdateSharedCpuThermal(kHostA, 67.5);
@@ -5228,10 +5229,10 @@ extern "C" HRESULT __stdcall RedXeProcessViewerRunTelemetryUnitTests() noexcept
         sumCpu.primary  = 99.0;
         ProcessViewerCache::AppendSharedMetricSample(LogGraphKind::CpuGraph, kHostA, sumCpu);
 
-        if (! ProcessViewerCache::LoadLogGraph(LogGraphKind::CpuGraph, kHostA, 0x9999ULL, *loadedLog) || loadedLog->count != 1 ||
+        if (! ProcessViewerCache::ReadSharedMetricHistory(LogGraphKind::CpuGraph, kHostA, *loadedLog) || loadedLog->count != 1 ||
             std::fabs(loadedLog->primaryCurr - 35.0) > 1e-6 || std::fabs(loadedLog->secondaryCurr - 9.0) > 1e-6 || ! loadedLog->tertiaryValid ||
             std::fabs(loadedLog->tertiaryCurr - 67.5) > 1e-6 || loadedLog->logicalCores != 32 || loadedLog->freqMhz != 4900 ||
-            ProcessViewerCache::LoadLogGraph(LogGraphKind::CpuGraph, kHostB, 0x9999ULL, *loadedLog))
+            ProcessViewerCache::ReadSharedMetricHistory(LogGraphKind::CpuGraph, kHostB, *loadedLog))
         {
             ProcessViewerCache::ResetAll();
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);

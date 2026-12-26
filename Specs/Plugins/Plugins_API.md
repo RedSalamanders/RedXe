@@ -1102,11 +1102,15 @@ rows parse GPU Engine counter instance names with a strict `pid_/luid_/phys_/eng
 per-adapter utilization, machine-wide dedicated and shared memory use, adapter temperature, and `integrated` come from
 `DXCoreAdapterState`, which the accelerator families require because the performance-counter set that NPU engines
 appear in is not published by Microsoft. Those state items are documented but flagged prerelease, so each is
-capability-probed per item per adapter and a failure leaves the column `Unavailable` rather than zero. Adapter
+capability-probed per item per adapter. An unavailable rate leaves the column `Unavailable`. A measured idle engine
+publishes a good-quality zero. Engine rates match the prior counter by adapter LUID, physical adapter index, and engine
+ordinal before advancing the baseline. A standalone process sample refreshes adapter classification when it sees an
+unknown LUID. Adapter
 `software` is the DXGI software flag combined with the `D3DKMT_ADAPTERTYPE` software bit and does not require a
 dedicated WARP-only host. A batch that requests both a `gpu.*` and the matching `npu.*` dataset performs one node walk
 and one counter query, not two. The source may retain a DXGI factory, D3DKMT adapter handles, one `IDXCoreAdapter1` per
-enumerated adapter, and one PDH GPU Engine query, all released when the source is destroyed. Power uses `GetSystemPowerStatus` and cached `GetPwrCapabilities`; unknown sentinels
+enumerated adapter, and one PDH GPU Engine query. Source teardown releases the DXCore adapter and factory references
+before unloading their module. Power uses `GetSystemPowerStatus` and cached `GetPwrCapabilities`. Unknown sentinels
 (`255`, `0xFFFFFFFF`) stay unavailable. An AC-only host publishes `batteryPresent` 0 and a zero-row `battery.list`.
 Battery rows use SetupAPI `GUID_DEVICE_BATTERY` plus read-only overlapped IOCTLs and never publish serial numbers. Thermal rows re-project GPU,
 storage, and battery temperatures and publish ACPI zones only when tenths-Kelvin converts to a plausible Celsius
@@ -1209,10 +1213,13 @@ pagination. None of these widgets expose `IRedXeWindowWidget`;
 | `builtin.thermal-meter` | `thermal-meter` | `{}` | `thermal.sensor` + `fan.sensor` (10 s) |
 
 Do not ship dashboard viewers for `source.status`, `thread.list`, or `gpu.engine`. Each widget asks the host for
-`builtin.system-data` and subscribes only while visible. Unique datasets on a fully visible System page stay at 15,
-under the host cap of 32. Widgets MAY share one host provider; identical datasets coalesce. GPU Processes also
-subscribes to `process.activity` so image names can join on PID; that subscription coalesces with Process Viewer and does
-not raise the unique-dataset count. Process Viewer keeps the leading activity columns, ranks available CPU
+`builtin.system-data` and activates its subscriptions while visible. Classic viewers, Process Monitor and LogGraph
+commit visibility after all subscriptions activate. If any activation fails, the widget stays hidden and drains the
+subscriptions outside its state lock so a later show can retry. Unique datasets on a fully visible System page stay at
+15, under the host cap of 32. Widgets MAY share one host provider, and identical datasets coalesce. GPU Processes also
+subscribes to `process.activity` to join image names on PID. Each name snapshot replaces the bounded lookup for current
+GPU rows, which show their PID when the name is unavailable. The subscription coalesces with Process Viewer and
+preserves the unique-dataset count. Process Viewer keeps the leading activity columns, ranks available CPU
 percentage descending with working-set and PID tie-breakers, and caches at most `topN` rows with bounded process-name
 storage. PID 0 (the System Idle Process) is left out while `hideIdle` is `true` (the default); when listed, its CPU
 percent and bar read in the OK colour whatever the value, never the warning or high band, because that figure is the
@@ -1240,7 +1247,7 @@ widget rectangle is wide enough for two packed columns, ranked process, GPU proc
 lists MUST split into a two-column grid instead of stretching a single row across empty width. A process or GPU-process
 grid MUST drop back to one column when name plus right-aligned stats no longer fit at the grown type size. System
 Pulse places the CPU numeral on the left and packs RAM, process, thread, handle, core, uptime, and commit chips into
-two columns when width allows. Storage volumes are listed in drive-letter order under their Explorer names, render as
+two columns when width allows. Its first raised frame uses the latest accepted RAM sample. Storage volumes are listed in drive-letter order under their Explorer names, render as
 cards with used/total bytes, an OK/HIGH/FULL band, and a thick horizontal capacity track that MUST sit below that text. Thermal cards lead
 with the `°C` numeral, label COOL / OK / WARM / HOT from the 25 / 70 / 85 °C bands, draw a horizontal level with ticks
 at 70 °C and 85 °C, and keep the sensor name above that level with a gap. CPU Meter places a recency-faded,

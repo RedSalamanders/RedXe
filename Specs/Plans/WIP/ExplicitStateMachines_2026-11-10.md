@@ -2,7 +2,7 @@
 
 ## Metadata
 
-- **Status** `ACTIVE`. Slices 1 and 2 are implemented (`RX-SM-01` through `RX-SM-05` and `RX-SM-25` through `RX-SM-27`). Slices 3–6 remain pending.
+- **Status** `ACTIVE`. Slices 1–3 are implemented. Slices 4–6 remain pending.
 - **Date**: 2026-11-10
 - **Last audited / re-baselined**: 2026-12-08
 - **Baseline commit**: `0a8f0c4461f0e07cd67e1a7b2e5266b2c4a76c0f` (`origin/main`; originally authored at `cde3877c88a4fb25cc42014aeee41ac2469f1dac`)
@@ -170,21 +170,18 @@ stateDiagram-v2
 - **Deliverables**: Gate `DeskClockWidget::OnTargetSizeChanged` on `_deviceAttached` so startup 4K tiles immediately build Tier-2 `2048x2048` atlases, invalidate constant-buffer `AtlasEdgePixels` and cached date advances on atlas tier changes, refcount `DeskClockDeviceResources` across sibling instances (`max` requested scale) and call `OnDeviceLost()` from `~DeskClockWidget()`, make `DeskClockWidget::GetNextFrameDelayMilliseconds` and `StudioClockWidget::GetNextFrameDelayMilliseconds` pure (non-mutating), and reset `gTestTime` in `DeskClock` `RedXePluginShutdown`.
 - [The plugin contract](../../Plugins/Plugins_API.md) records tier selection, the last-owner release, and clock-change refresh. A surviving Desk Clock can reduce the atlas tier at the next size notification after a larger sibling detaches.
 
-### Slice 3 — `SystemData` COM/rate-rollback/IOCTL safety & `ProcessViewer`/`ProcessMonitor`/`LogGraph` hardening (`RX-SM-06`..`RX-SM-09`, `RX-SM-28`..`RX-SM-30`)
+### Slice 3 — `SystemData` COM/rate-rollback/IOCTL safety & `ProcessViewer`/`ProcessMonitor`/`LogGraph` hardening (`RX-SM-06`..`RX-SM-09`, `RX-SM-28`..`RX-SM-30`) — *Implemented*
 
 - **Files**: [GpuQuery.h](../../../Plugins/SystemData/GpuQuery.h), [GpuQuery.cpp](../../../Plugins/SystemData/GpuQuery.cpp), [NetStorage.h](../../../Plugins/SystemData/NetStorage.h), [NetStorage.cpp](../../../Plugins/SystemData/NetStorage.cpp), [PowerSensors.h](../../../Plugins/SystemData/PowerSensors.h), [PowerSensors.cpp](../../../Plugins/SystemData/PowerSensors.cpp), [SystemData.cpp](../../../Plugins/SystemData/SystemData.cpp), [ProcessViewer.cpp](../../../Plugins/ProcessViewer/ProcessViewer.cpp), [ViewerGpu.h](../../../Plugins/ProcessViewer/ViewerGpu.h), [ViewerGpu.cpp](../../../Plugins/ProcessViewer/ViewerGpu.cpp), [ProcessMonitorWidget.h](../../../Plugins/ProcessViewer/ProcessMonitorWidget.h), [ProcessMonitorWidget.cpp](../../../Plugins/ProcessViewer/ProcessMonitorWidget.cpp), [ProcessMonitorModel.h](../../../Plugins/ProcessViewer/ProcessMonitorModel.h), [ProcessMonitorModel.cpp](../../../Plugins/ProcessViewer/ProcessMonitorModel.cpp), [LogGraphWidget.h](../../../Plugins/ProcessViewer/LogGraphWidget.h), [LogGraphWidget.cpp](../../../Plugins/ProcessViewer/LogGraphWidget.cpp), [LogTraceGpu.h](../../../Plugins/ProcessViewer/LogTraceGpu.h), [LogTraceGpu.cpp](../../../Plugins/ProcessViewer/LogTraceGpu.cpp), [ProcessViewerHistoryCache.h](../../../Plugins/ProcessViewer/ProcessViewerHistoryCache.h), [ProcessViewerHistoryCache.cpp](../../../Plugins/ProcessViewer/ProcessViewerHistoryCache.cpp), [SystemData.Tests.Runner.cpp](../../../Tests/SystemDataTests/SystemData.Tests.Runner.cpp), [HostPlugin.Tests.Runner.cpp](../../../Tests/HostPluginTests/HostPlugin.Tests.Runner.cpp), [HostPlugin.Tests.ProcessViewerScheduling.cpp](../../../Tests/HostPluginTests/HostPlugin.Tests.ProcessViewerScheduling.cpp).
-- **Remaining deliverables** in Slice 3
-  - Release all `IDXCoreAdapter1` pointers before unloading `dxcoreModule` in `~RedXeGpuState()`. Publish GPU
-    engine utilization and filter NPU adapters in `CollectGpuEngines` and `CollectGpuProcesses`.
-  - Refresh `SystemPulse` RAM on raise and evict exited entries from `_pidNames`. Preserve valid atlas content
-    when rasterization fails. Make `SetVisible(TRUE)` transactional across classic ProcessViewer,
-    ProcessMonitor and LogGraph when data-subscription activation fails.
-  - Verify cached group expansion before the first live sample and key any remaining widget-owned cache
-    records by instance and compatible configuration. Preserve the shared raw metric history from PR #221.
-- **Shared regressions** The [remediation plan](TenDayCodeReviewRemediation_2026-12-08.md#execution-evidence) covers
-  retained driver I/O, rate-baseline rollback, balanced GPU creation/loss, allocation failure, glyph invalidation,
-  prepared paging and hit testing, Memory sort precedence, and visible graph peaks. Use the existing tests
-  and rerun them when this slice changes the behavior they exercise.
+- DXCore adapters release before module unload. The GPU and NPU datasets use consistent classification and publish
+  available engine utilization. Samples retain their prior counters through engine-order changes.
+- System Pulse refreshes RAM on raise, GPU Processes retires stale names, and glyph replacement preserves usable
+  cells on failure. The three telemetry viewers roll back failed visibility activation.
+- Process Monitor can collapse and re-expand cached children. The bounded classic cache retains separate records for
+  compatible instances, and LogGraph reads the host-scoped raw metric history from PR #221.
+- The [remediation plan](TenDayCodeReviewRemediation_2026-12-08.md#execution-evidence) records retained driver I/O,
+  rate-baseline rollback, balanced GPU creation/loss, allocation failure, glyph invalidation, prepared paging and
+  hit testing, Memory sort precedence, and visible graph peaks. Slice 3 reuses those regressions.
 
 ### Slice 4 — `AVControl` coordinator, broker backends, profile rollback, & MF virtual camera state machines (`RX-SM-10`..`RX-SM-15`, `RX-SM-31`..`RX-SM-33`)
 

@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
 #include <string_view>
 
 enum class ProcessGroupingMode : uint32_t
@@ -96,7 +97,7 @@ public:
     {
         return _hasBaseline;
     }
-    void SetViewportWindow(uint32_t visibleStart, uint32_t visibleCapacity) noexcept;
+    void SetViewportWindow(uint32_t visibleStart, uint32_t visibleCapacity, std::span<const uint32_t> cachedOrder = {}) noexcept;
     void IngestSnapshot(const ProcessSampleInput* inputs, uint32_t inputCount, uint64_t nowMs) noexcept;
     void Resort(uint64_t nowMs) noexcept;
     [[nodiscard]] bool Tick(uint64_t nowMs) noexcept;
@@ -123,6 +124,11 @@ public:
     [[nodiscard]] bool HasActiveAnimations() const noexcept
     {
         return _hasActiveAnimations;
+    }
+
+    [[nodiscard]] bool UsesCachedDisplay() const noexcept
+    {
+        return _cachedDisplay;
     }
 
     [[nodiscard]] uint32_t RowCount() const noexcept
@@ -233,6 +239,7 @@ private:
     ProcessMonitorOptions _options{};
     bool _hasBaseline            = false;
     bool _hasActiveAnimations    = false;
+    bool _cachedDisplay          = false;
     uint32_t _rawCount           = 0;
     uint32_t _bucketCount        = 0;
     uint32_t _displayCount       = 0;

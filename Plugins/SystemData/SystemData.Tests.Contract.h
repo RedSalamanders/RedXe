@@ -6,6 +6,16 @@
 
 struct RedXeNativeWalkSample;
 
+struct SystemDataTestGpuRow final
+{
+    uint64_t adapterLuid;
+    uint64_t deviceClass;
+    double utilizationPercent;
+    uint32_t processId;
+    BOOL hasUtilization;
+};
+static_assert(sizeof(SystemDataTestGpuRow) == 32);
+
 // Test-only sibling interface. It is not part of the published plugin ABI or a host dependency.
 struct SystemDataTestDiagnostics final
 {
@@ -73,5 +83,6 @@ interface __declspec(uuid("1D56CC3A-AB5C-4ED5-8877-AD2D0FD01858")) __declspec(no
     virtual HRESULT STDMETHODCALLTYPE SetNextProcessWalkForTest(const RedXeNativeWalkSample* sample, uint64_t systemTotal100ns) noexcept = 0;
     // Fails one actual first-use commitment after the requested number of successful new commits.
     // Reusing an already committed family neither consumes the countdown nor performs a commit.
-    virtual HRESULT STDMETHODCALLTYPE FailArenaCommitForTest(uint32_t successfulNewCommitsBeforeFailure) noexcept = 0;
+    virtual HRESULT STDMETHODCALLTYPE FailArenaCommitForTest(uint32_t successfulNewCommitsBeforeFailure) noexcept        = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetNextGpuSampleForTest(const SystemDataTestGpuRow* rows, uint32_t count) noexcept = 0;
 };
