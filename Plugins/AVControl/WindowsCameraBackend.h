@@ -23,6 +23,7 @@ public:
     [[nodiscard]] HANDLE ProgressEvent() const noexcept;
     [[nodiscard]] HANDLE NotificationEvent() const noexcept;
     HRESULT ProcessNotifications() noexcept;
+    void ProcessProgress() noexcept;
     [[nodiscard]] DWORD WatchdogTimeout() const noexcept;
 
 private:

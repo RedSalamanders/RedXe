@@ -137,11 +137,10 @@ HRESULT VirtualCameraRoute::Open() noexcept
 }
 HRESULT VirtualCameraRoute::Remove() noexcept
 {
+    const auto cleanup = wil::scope_exit([&] { Close(); });
     if (! _state->camera)
         RETURN_IF_FAILED(_state->Create());
-    const HRESULT result = _state->camera->Remove();
-    Close();
-    return result;
+    return _state->camera->Remove();
 }
 void VirtualCameraRoute::Close() noexcept
 {

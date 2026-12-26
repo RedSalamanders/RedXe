@@ -31,6 +31,8 @@ public:
     HRESULT Enable(bool enabled, uint64_t expectedRevision) noexcept;
     [[nodiscard]] CameraState Snapshot() noexcept;
     [[nodiscard]] bool RequiresHelper() noexcept;
+    [[nodiscard]] bool HasPendingChange() noexcept;
+    void ProcessProgress() noexcept;
     // Broker MTA: a physical removal/replacement invalidates even an already-off source's older intents.
     void InvalidateSourceRevision() noexcept;
     [[nodiscard]] HANDLE ProgressEvent() const noexcept
@@ -48,6 +50,7 @@ private:
     wil::unique_event _completed;
     wil::unique_event _progress;
     std::atomic<ULONGLONG> _driverDeadline{0};
+    std::atomic<bool> _retireRequested{false};
     SRWLOCK _lock = SRWLOCK_INIT;
     CameraState _confirmed;
     DeviceId _desiredId;

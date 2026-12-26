@@ -21,6 +21,8 @@ public:
     AVControl::Broker broker;
     AVControl::SafetyState* safety = nullptr;
     uint32_t mutations = 0, failAt = 0, safetyAt = 0;
+    uint32_t failRollbackAt     = 0;
+    HRESULT rollbackFailure     = S_OK;
     bool removeCameraCapability = false, externalLevelChange = false;
     HRESULT Execute(const AVControl::BrokerCommand& command, AVControl::BrokerReply& reply, HANDLE cancel, uint32_t timeout) noexcept override
     {
@@ -37,6 +39,8 @@ public:
             }
             return E_FAIL;
         }
+        if (command.operation != BrokerOperation::Observe && mutations == failRollbackAt)
+            return rollbackFailure;
         const HRESULT hr = broker.Execute(command, reply, cancel, timeout);
         if (SUCCEEDED(hr) && removeCameraCapability)
             reply.inventory.capabilities &= ~CapabilityCameraRoute;
@@ -69,6 +73,8 @@ uint32_t RunProfileTransactionTests()
     auto start = [&]
     {
         backend.mutations = backend.failAt = backend.safetyAt = 0;
+        backend.failRollbackAt                                = 0;
+        backend.rollbackFailure                               = S_OK;
         backend.removeCameraCapability = backend.externalLevelChange = false;
         backend.safety                                               = nullptr;
         Check(SUCCEEDED(backend.broker.Start(helper.native(), true)), "profile synthetic broker starts");
@@ -104,8 +110,22 @@ uint32_t RunProfileTransactionTests()
               "failed profile never enables camera");
     }
     start();
+    backend.failAt          = 10;
+    backend.failRollbackAt  = 11;
+    backend.rollbackFailure = E_ACCESSDENIED;
+    auto result             = ApplyProfile(profile, backend, *reply, safety, cancel.get(), 3000);
+    Check(result.result == E_FAIL && ! result.rollbackComplete && result.stateKnown && reply->inventory.state.inputDefaults[2] == profile.microphoneId &&
+              reply->inventory.inputs[1].muted,
+          "a rejected communications-route rollback keeps the still-active destination muted");
+    start();
+    backend.failAt          = 10;
+    backend.failRollbackAt  = 11;
+    backend.rollbackFailure = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    result                  = ApplyProfile(profile, backend, *reply, safety, cancel.get(), 3000);
+    Check(! result.stateKnown && ! result.rollbackComplete && backend.mutations == 11, "lost broker state stops all subsequent compensation calls");
+    start();
     backend.removeCameraCapability = true;
-    auto result                    = ApplyProfile(profile, backend, *reply, safety, cancel.get(), 3000);
+    result                         = ApplyProfile(profile, backend, *reply, safety, cancel.get(), 3000);
     Check(! result.applied && result.result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) && backend.mutations == 0,
           "unsupported camera fails preflight without audio side effects");
     start();

@@ -2,7 +2,7 @@
 
 ## Metadata
 
-- **Status** `ACTIVE`. Slices 1–3 are implemented. Slices 4–6 remain pending.
+- **Status** `ACTIVE`. Slices 1–4 are implemented. Slices 5–6 remain pending.
 - **Date**: 2026-11-10
 - **Last audited / re-baselined**: 2026-12-08
 - **Baseline commit**: `0a8f0c4461f0e07cd67e1a7b2e5266b2c4a76c0f` (`origin/main`; originally authored at `cde3877c88a4fb25cc42014aeee41ac2469f1dac`)
@@ -183,7 +183,11 @@ stateDiagram-v2
   rate-baseline rollback, balanced GPU creation/loss, allocation failure, glyph invalidation, prepared paging and
   hit testing, Memory sort precedence, and visible graph peaks. Slice 3 reuses those regressions.
 
-### Slice 4 — `AVControl` coordinator, broker backends, profile rollback, & MF virtual camera state machines (`RX-SM-10`..`RX-SM-15`, `RX-SM-31`..`RX-SM-33`)
+### Slice 4 — `AVControl` coordinator, broker backends, profile rollback, & MF virtual camera state machines (`RX-SM-10`..`RX-SM-15`, `RX-SM-31`..`RX-SM-33`) — *Implemented*
+
+The [AV Control contract](../../Plugins/Plugins_AVControl.md) owns the observation and widget lifetimes,
+conservative profile compensation, latched camera privacy work and virtual-camera recovery. The
+`AVControlTests` suites exercise these transitions with synthetic endpoints and camera frames.
 
 - **Files**: [Coordinator.h](../../../Plugins/AVControl/Coordinator.h), [Coordinator.cpp](../../../Plugins/AVControl/Coordinator.cpp), [BrokerMain.cpp](../../../Plugins/AVControl/BrokerMain.cpp), [WindowsAudioBackend.cpp](../../../Plugins/AVControl/WindowsAudioBackend.cpp), [WindowsCameraBackend.cpp](../../../Plugins/AVControl/WindowsCameraBackend.cpp), [AVControlBroker.cpp](../../../Plugins/AVControl/AVControlBroker.cpp), [ProfileTransaction.h](../../../Plugins/AVControl/ProfileTransaction.h), [ProfileTransaction.cpp](../../../Plugins/AVControl/ProfileTransaction.cpp), [ProfileControls.cpp](../../../Plugins/AVControl/ProfileControls.cpp), [AVControl.cpp](../../../Plugins/AVControl/AVControl.cpp), [AVControlView.h](../../../Plugins/AVControl/AVControlView.h), [AVControlView.cpp](../../../Plugins/AVControl/AVControlView.cpp), [CameraController.h](../../../Plugins/AVControl/Camera/CameraController.h), [CameraController.cpp](../../../Plugins/AVControl/Camera/CameraController.cpp), [CameraRegistration.cpp](../../../Plugins/AVControl/Camera/CameraRegistration.cpp), [CameraSetup.cpp](../../../Plugins/AVControl/Camera/CameraSetup.cpp), [CameraMediaSource.cpp](../../../Plugins/AVControl/Camera/CameraMediaSource.cpp), [CameraBridge.h](../../../Plugins/AVControl/Camera/CameraBridge.h), [CameraBridge.cpp](../../../Plugins/AVControl/Camera/CameraBridge.cpp), [CameraBridgeServer.h](../../../Plugins/AVControl/Camera/CameraBridgeServer.h), [CameraBridgeServer.cpp](../../../Plugins/AVControl/Camera/CameraBridgeServer.cpp), [CameraFrameChannel.cpp](../../../Plugins/AVControl/Camera/CameraFrameChannel.cpp), [AVControl.Tests.Runner.cpp](../../../Tests/AVControlTests/AVControl.Tests.Runner.cpp).
 - **Deliverables**: Replace `_observeRequested`/`_stopRequested` with `ObservationIntent`, make `InitializeWithEnumerator` transactional and preserve monotonic `AudioRevisionState`/generation/role revisions across `SuspendObservation`, preserve hotplug camera privacy auto-disable across `E_PENDING`, fix `Transaction::Rollback` never to unmute an active default device when route rollback fails or after `!_outcome.stateKnown`, move `_bridge.Stop()` onto worker disable completion and use `_desiredEnabled` rather than stale local `desiredEnabled`, fix `CameraBridgeServer::Accept` `Listen(false)` error handling so `_accepted` cannot busy-spin at 100% CPU, emit `MEStreamStarted` on `RUNNING -> RUNNING` `Start()` with rollback on partial failure, scrub/bump `FrameChannel` on `WAIT_ABANDONED`, defer `CloseProfiles()` until `SubmitProfile` succeeds while clearing unaccepted `_openProfilesOnRaise`/`_action` and nulling `LiveView::Detach()` cached pointers + `CancelTextInput()` on hide, and replace `catch (...)` across `CameraSetup.cpp` and the 5 remaining `Plugins/AVControl/` sites with explicit error/allocation handling.

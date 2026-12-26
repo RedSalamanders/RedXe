@@ -85,6 +85,9 @@ HRESULT FrameChannel::Lock(wil::mutex_release_scope_exit& lease) noexcept
         _view->enabled   = 0;
         _view->ready     = 0;
         _view->timestamp = 0;
+        _view->image.fill(0);
+        if (_view->revision != UINT64_MAX)
+            ++_view->revision;
         return HRESULT_FROM_WIN32(ERROR_ABANDONED_WAIT_0);
     }
     return S_OK;

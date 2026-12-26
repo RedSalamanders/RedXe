@@ -149,7 +149,7 @@ HRESULT LiveView::Attach(std::shared_ptr<DxUi::GraphicsDevice> graphics, ViewCal
         _modelDirty = true;
         return S_OK;
     }
-    catch (...)
+    catch (const std::bad_alloc&)
     {
         Detach();
         return E_OUTOFMEMORY;
@@ -285,6 +285,18 @@ void LiveView::Detach() noexcept
     _ready = false;
     _profileControls.reset();
     _view.Detach();
+    _livePanel      = nullptr;
+    _heading        = nullptr;
+    _profile        = nullptr;
+    _profileCaption = nullptr;
+    _toggles        = {};
+    _toggleIcons    = {};
+    _toggleNames    = {};
+    _levelCards     = {};
+    _levelMutes     = {};
+    _levelIcons     = {};
+    _levelValues    = {};
+    _sliders        = {};
     _width = _height = 0;
 }
 void LiveView::SetVisible(bool visible) noexcept
@@ -292,6 +304,7 @@ void LiveView::SetVisible(bool visible) noexcept
     if (! visible)
     {
         DisconnectAccessibility();
+        _view.CancelTextInput();
         Cancel();
     }
     _visible = visible;
@@ -458,6 +471,8 @@ HRESULT LiveView::Prepare(uint32_t width, uint32_t height, float dpi) noexcept
         return E_INVALIDARG;
     if (! _visible)
         return S_FALSE;
+    if (! _livePanel)
+        return E_UNEXPECTED;
     if (! width || ! height)
     {
         _ready = false;
@@ -490,7 +505,6 @@ HRESULT LiveView::Prepare(uint32_t width, uint32_t height, float dpi) noexcept
                                                                        [](void* context, uint32_t index) noexcept
                 {
                     auto& self = *static_cast<LiveView*>(context);
-                    self.CloseProfiles();
                     self.Emit({ViewCommandKind::ApplyProfile, {}, {}, 0, 0, index});
                 },
                                                                        [](void* context, const Configuration& configuration) noexcept
@@ -538,7 +552,7 @@ HRESULT LiveView::Prepare(uint32_t width, uint32_t height, float dpi) noexcept
         _ready           = SUCCEEDED(hr) && width && height;
         return hr;
     }
-    catch (...)
+    catch (const std::bad_alloc&)
     {
         _ready = false;
         return E_OUTOFMEMORY;

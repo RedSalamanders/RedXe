@@ -107,7 +107,7 @@ HRESULT Broker::Start(std::wstring_view executable, bool synthetic) noexcept
         successful = true;
         return S_OK;
     }
-    catch (...)
+    catch (const std::bad_alloc&)
     {
         Stop();
         return E_OUTOFMEMORY;

@@ -79,6 +79,21 @@ bool CameraController::RequiresHelper() noexcept
     const auto lock = wil::AcquireSRWLockShared(&_lock);
     return _desiredEnabled || _confirmed.enabled || _request != _done;
 }
+bool CameraController::HasPendingChange() noexcept
+{
+    const auto lock = wil::AcquireSRWLockShared(&_lock);
+    return _request != _done || _retireRequested.load(std::memory_order_acquire);
+}
+void CameraController::ProcessProgress() noexcept
+{
+    // The bridge worker requests retirement on completion. Its owning broker thread joins it, including
+    // when the original command's wait expired before the worker got out of a driver call.
+    if (_retireRequested.exchange(false, std::memory_order_acq_rel) && _running)
+    {
+        _bridge.Stop();
+        _running = false;
+    }
+}
 void CameraController::InvalidateSourceRevision() noexcept
 {
     const auto lock = wil::AcquireSRWLockExclusive(&_lock);
@@ -100,12 +115,13 @@ HRESULT CameraController::Change(const DeviceId* source, bool enabled, uint64_t 
 {
     if (! _completed || ! _changed)
         return E_UNEXPECTED;
+    ProcessProgress();
     uint64_t serial     = 0;
     bool desiredEnabled = false;
     DeviceId id;
     {
         const auto lock = wil::AcquireSRWLockExclusive(&_lock);
-        if (_request != _done)
+        if (_request != _done || _retireRequested.load(std::memory_order_acquire))
             return E_PENDING;
         if (expectedRevision != _confirmed.revision)
             return HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
@@ -153,22 +169,29 @@ HRESULT CameraController::Change(const DeviceId* source, bool enabled, uint64_t 
         }
         if (done)
         {
-            if (! desiredEnabled)
-            {
-                _bridge.Stop();
-                _running = false;
-            }
+            ProcessProgress();
             return result;
         }
-        const auto now = GetTickCount64();
-        if (now >= deadline)
-            return HRESULT_FROM_WIN32(ERROR_TIMEOUT); // Parent contains a stalled driver by terminating only this helper.
-        (void)WaitForSingleObject(_completed.get(), static_cast<DWORD>(deadline - now));
+        const auto now   = GetTickCount64();
+        const DWORD wait = now < deadline ? WaitForSingleObject(_completed.get(), static_cast<DWORD>(deadline - now)) : WAIT_TIMEOUT;
+        if (wait == WAIT_OBJECT_0)
+            continue;
+        const HRESULT failure = HRESULT_FROM_WIN32(wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError());
+        {
+            const auto lock = wil::AcquireSRWLockExclusive(&_lock);
+            if (_done == serial)
+                continue;
+            _desiredEnabled = false;
+        }
+        _bridge.Wake();
+        return failure;
     }
 }
 void CameraController::Finish(uint64_t serial, const DeviceId& id, bool enabled, HRESULT result) noexcept
 {
-    const auto lock         = wil::AcquireSRWLockExclusive(&_lock);
+    const auto lock = wil::AcquireSRWLockExclusive(&_lock);
+    if (serial != _request || (enabled && ! _desiredEnabled))
+        return;
     const auto availability = FailureState(result);
     if (_confirmed.sourceId != id || _confirmed.enabled != enabled || _confirmed.availability != availability)
     {
@@ -178,16 +201,21 @@ void CameraController::Finish(uint64_t serial, const DeviceId& id, bool enabled,
         ++_confirmed.revision;
         SetEvent(_changed.get());
     }
-    if (serial == _request && _done != serial)
+    if (! _desiredEnabled)
+        _retireRequested.store(true, std::memory_order_release);
+    if (_done != serial)
     {
         _done   = serial;
         _result = result;
         SetEvent(_completed.get());
+        SetEvent(_progress.get());
     }
+    else if (! _desiredEnabled)
+        SetEvent(_progress.get());
 }
 void CameraController::Fail(uint64_t serial, const DeviceId& id, HRESULT result) noexcept
 {
-    (void)_bridge.SetGate(++_gate, false);
+    const HRESULT gated = _bridge.SetGate(++_gate, false);
     CloseCapture();
     _capturing = false;
     _published = false;
@@ -197,7 +225,7 @@ void CameraController::Fail(uint64_t serial, const DeviceId& id, HRESULT result)
         if (serial == _request)
             _desiredEnabled = false;
     }
-    Finish(serial, id, false, result);
+    Finish(serial, id, false, FAILED(gated) ? gated : result);
 }
 void CameraController::OnBridgeWork() noexcept
 {
@@ -274,6 +302,12 @@ void CameraController::OnBridgeWork() noexcept
         Fail(serial, id, frame);
         return;
     }
+    if (pending)
+    {
+        const auto lock = wil::AcquireSRWLockShared(&_lock);
+        if (! _desiredEnabled)
+            return; // A timed-out enable has already woken the worker to finish in the off state.
+    }
     if (frame == S_OK)
     {
         if (! _published)
@@ -299,15 +333,31 @@ void CameraController::OnBridgeWork() noexcept
 }
 void CameraController::OnBridgeStopping() noexcept
 {
-    (void)_bridge.SetGate(++_gate, false);
-    CloseCapture();
+    const HRESULT gated = _bridge.SetGate(++_gate, false);
+    if (_capturing)
+        CloseCapture();
     _capturing = false;
     _published = false;
     _frame.reset();
     _capturedId = {};
+    DeviceId id;
+    uint64_t serial = 0;
+    {
+        const auto lock = wil::AcquireSRWLockExclusive(&_lock);
+        if (! _desiredEnabled && _request == _done)
+            return;
+        _desiredEnabled = false;
+        id              = _desiredId;
+        serial          = _request;
+    }
+    Finish(serial, id, false, FAILED(gated) ? gated : HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE));
 }
 void CameraController::Shutdown() noexcept
 {
+    {
+        const auto lock = wil::AcquireSRWLockExclusive(&_lock);
+        _desiredEnabled = false;
+    }
     _bridge.Stop();
     _running = false;
     _changed.reset();

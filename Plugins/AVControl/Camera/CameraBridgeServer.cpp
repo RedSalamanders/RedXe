@@ -101,6 +101,7 @@ void BridgeServer::Stop() noexcept
 }
 HRESULT BridgeServer::Listen(bool first) noexcept
 {
+    RETURN_IF_WIN32_BOOL_FALSE(ResetEvent(_accepted.get()));
     SECURITY_ATTRIBUTES attributes{sizeof(attributes), _security.get(), FALSE};
     _listener.reset(CreateNamedPipeW(_identity.pipeName.c_str(),
                                      PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : DWORD{0}),
@@ -112,7 +113,6 @@ HRESULT BridgeServer::Listen(bool first) noexcept
                                      &attributes));
     if (! _listener)
         return HRESULT_FROM_WIN32(GetLastError());
-    ResetEvent(_accepted.get());
     _connect             = {};
     _connect.hEvent      = _accepted.get();
     const BOOL connected = ConnectNamedPipe(_listener.get(), &_connect);
@@ -170,7 +170,11 @@ void BridgeServer::Run() noexcept
             // the lease is gone, the next wait is infinite unless a new consumer requests another sample.
         }
         if (wait == WAIT_OBJECT_0 + 2)
+        {
             Accept();
+            if (WaitForSingleObject(_stop.get(), 0) == WAIT_OBJECT_0)
+                break;
+        }
         else if (wait >= WAIT_OBJECT_0 + 3 && wait < WAIT_OBJECT_0 + count)
         {
             const auto lock = wil::AcquireSRWLockExclusive(&_lock);
@@ -205,8 +209,14 @@ void BridgeServer::Accept() noexcept
         DWORD ignored = 0;
         if (! GetOverlappedResult(_listener.get(), &_connect, &ignored, FALSE))
         {
-            _connecting = false;
-            (void)Listen(false);
+            if (GetLastError() == ERROR_IO_INCOMPLETE)
+                SetEvent(_stop.get()); // Leave the outstanding operation for Stop to cancel and drain.
+            else
+            {
+                _connecting = false;
+                if (FAILED(Listen(false)))
+                    SetEvent(_stop.get());
+            }
             return;
         }
     }

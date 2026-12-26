@@ -256,7 +256,10 @@ int RunBroker(int argc, wchar_t** argv)
         const DWORD timeout = cameras ? cameras->WatchdogTimeout() : INFINITE;
         const DWORD wait    = WaitForMultipleObjects(count, events, FALSE, timeout);
         if (progressIndex < count && wait == WAIT_OBJECT_0 + progressIndex)
+        {
+            cameras->ProcessProgress();
             continue;
+        }
         if (notificationIndex < count && wait == WAIT_OBJECT_0 + notificationIndex)
         {
             // Maintain camera hotplug safety even while display observation is suspended. Async work updates
@@ -293,21 +296,18 @@ int RunBroker(int argc, wchar_t** argv)
         {
             // Detach display-only audio subscriptions while retaining an armed/consumed camera route.
             // A later observation reconstructs subscriptions and reads current Windows state before input.
-            windows.reset();
+            windows->SuspendObservation();
+            backendResult                                = E_PENDING;
             shared->reply.inventory.cameraRequiresHelper = cameras && cameras->RequiresHelper();
             shared->reply.result                         = S_OK;
         }
         else
         {
-            if (! windows)
-            {
-                windows       = std::make_unique<WindowsAudioBackend>();
+            if (FAILED(backendResult))
                 backendResult = windows->Initialize(changed.get());
-            }
-            const bool cameraCommand = command.operation == BrokerOperation::SetCameraSource || command.operation == BrokerOperation::SetCameraEnabled;
-            const HRESULT audio      = FAILED(backendResult)
-                                           ? backendResult
-                                           : windows->Execute(cameraCommand ? BrokerCommand{} : command, shared->preferences, shared->reply.inventory);
+            const bool cameraCommand    = command.operation == BrokerOperation::SetCameraSource || command.operation == BrokerOperation::SetCameraEnabled;
+            const HRESULT observedAudio = windows->Execute(cameraCommand ? BrokerCommand{} : command, shared->preferences, shared->reply.inventory);
+            const HRESULT audio         = FAILED(backendResult) ? backendResult : observedAudio;
             if (cameras)
                 cameras->SetPreferences(shared->preferences.cameras);
             const HRESULT camera =
@@ -336,7 +336,7 @@ int wmain(int argc, wchar_t** argv)
     {
         return AVControl::RunBroker(argc, argv);
     }
-    catch (...)
+    catch (const std::bad_alloc&)
     {
         return 8;
     }

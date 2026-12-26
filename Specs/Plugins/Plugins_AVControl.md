@@ -89,6 +89,9 @@ level command; a later mute/off remains accepted and resolves the resulting cont
 Communications-only profiles select the communications endpoints for the subsequent live controls. Displayed state
 changes only after helper readback. Failure is visible and never presented as a confirmed mute or successful profile.
 Device revision changes rebuild selector options; volume notifications do not rebuild the profile form.
+The profile picker stays open when submission is refused and closes when the coordinator accepts the request.
+Hiding the view cancels text input and clears an outstanding profile raise request. Detaching retires the
+view's control references before they can be used again.
 
 The coordinator cache and shared graphics weak cache MUST release after the last widget-provider reference goes
 away, without waiting for module shutdown. Each widget retains its provider, so releasing caller references or one
@@ -267,9 +270,17 @@ Reader callbacks own an inactive-able mailbox and duplicate event, never an AV b
 
 Private broker protocol supports display-observation suspension and a camera-helper lifetime flag. Hiding the
 last AV view removes audio observation subscriptions while retaining an armed camera helper; showing a view rebuilds
-subscriptions from Windows state. Camera hotplug processing remains event-driven and independent from display
+subscriptions from Windows state. A renewed visible subscription supersedes queued suspension. Audio observation
+admission commits only after endpoint registration succeeds. Reinitialization within the same helper session advances
+the endpoint, role and inventory revisions across suspension. Camera hotplug processing remains event-driven and independent from display
 observation. Removal/replacement of the selected camera invalidates prior intents and turns capture off; a device
 returning with the same identifier never automatically turns the route back on.
+The broker retains this privacy action until the controller acknowledges it, with pending changes retried on worker
+progress. The broker joins the bridge after capture shuts down, including after a timed-out request or a failed enable.
+A failure to close a publication gate is reported as a failed camera action. A listener replacement failure exits the
+bridge's wait loop. Abandoned frame publication scrubs the frame and invalidates the old gate revision.
+Each accepted virtual-camera start emits `MEStreamStarted`, including a start on a running stream. If publication
+fails while starting a new session, the session releases its sample allocator and transport before accepting a retry.
 
 Potentially blocking physical-reader calls publish a 2250-ms deadline to the helper's existing broker MTA. It waits on
 request, media-progress and inventory events, with an absolute timeout only while a driver call is active. A stalled
@@ -314,10 +325,14 @@ audio defaults, levels or mute.
 revisions, and applies the requested roles and optional levels while preserving mute/off. It reserves one third of
 the control budget for rollback. At most eleven owned mutations are retained in a fixed undo array. Rollback uses
 revision checks on the backend and skips fields affected by newer safety intent or external changes. A failed call
-whose observed revision changed cannot be claimed fully rolled back. Unknown connection state is reported separately
-from an ordinary rejected operation. Later safety intent supersedes a transaction; the coordinator must prioritize
+whose observed revision changed cannot be claimed fully rolled back. Rollback retains a protective mute while its
+destination remains a new default and stops issuing commands as soon as the connection state is unknown.
+Later safety intent supersedes a transaction; the coordinator must prioritize
 that intent against its final observed route before permitting any subsequent profile operation.
 
 Synthetic transaction tests inject failure before each of ten exercised mutation stages, verify original roles and
 levels after compensation, preserve externally changed values, keep a newly muted destination muted, reject missing
 or unsupported bindings without side effects, and verify communications-only application and idempotent reapplication.
+Failure recovery tests cover an active default whose route rollback fails, connection loss during compensation,
+visibility changes while a request is queued, audio notification registration retry, and monotonic audio resume.
+Camera tests cover retiring the bridge after failed capture, repeated stream starts and an abandoned frame gate.

@@ -60,6 +60,12 @@ public:
     void STDMETHODCALLTYPE Complete(HRESULT result) noexcept override;
 
 private:
+    enum class ObservationIntent
+    {
+        None,
+        Observe,
+        Suspend,
+    };
     struct Command final
     {
         ViewCommand value;
@@ -88,7 +94,8 @@ private:
     std::atomic<bool> _observing{false};
     uint32_t _visible     = 0;
     uint32_t _runningMask = 0;
-    bool _inFlight = false, _profilePending = false, _observeRequested = false, _stopRequested = false;
+    bool _inFlight = false, _profilePending = false;
+    ObservationIntent _observationIntent = ObservationIntent::None;
     uint64_t _revision = 1, _deviceRevision = 1;
     HRESULT _lastResult = S_OK;
     ApplyOutcome _lastApply;

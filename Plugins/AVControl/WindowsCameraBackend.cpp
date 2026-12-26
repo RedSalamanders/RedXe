@@ -86,6 +86,7 @@ struct WindowsCameraBackend::State final
     std::atomic<bool> dirty{true};
     std::atomic<uint64_t> selectedChanges{0};
     uint64_t observedSelectedChanges = 0;
+    bool privacyRetry                = false;
     SRWLOCK selectedLock             = SRWLOCK_INIT;
     std::array<wchar_t, MaximumDeviceIdBytes + 1> selectedName{};
     wil::unique_any<HCMNOTIFICATION, decltype(&CM_Unregister_Notification), CM_Unregister_Notification> notification;
@@ -207,10 +208,12 @@ struct WindowsCameraBackend::State final
         {
             auto state               = controller->Snapshot();
             const auto notifications = selectedChanges.load();
-            if (notifications != observedSelectedChanges || (! state.sourceId.View().empty() && ! Present(state.sourceId)))
+            if (privacyRetry || notifications != observedSelectedChanges || (! state.sourceId.View().empty() && ! Present(state.sourceId)))
             {
-                observedSelectedChanges = notifications;
+                privacyRetry = true;
                 RETURN_IF_FAILED(controller->Enable(false, state.revision));
+                observedSelectedChanges = notifications;
+                privacyRetry            = false;
                 controller->InvalidateSourceRevision();
                 state = controller->Snapshot();
                 // A camera that was removed/replaced never resumes capture automatically, including a quick
@@ -340,6 +343,14 @@ HANDLE WindowsCameraBackend::NotificationEvent() const noexcept
 HRESULT WindowsCameraBackend::ProcessNotifications() noexcept
 {
     return _state->Refresh();
+}
+void WindowsCameraBackend::ProcessProgress() noexcept
+{
+    if (! _state->controller)
+        return;
+    _state->controller->ProcessProgress();
+    if (_state->privacyRetry && ! _state->controller->HasPendingChange())
+        (void)_state->Refresh();
 }
 DWORD WindowsCameraBackend::WatchdogTimeout() const noexcept
 {

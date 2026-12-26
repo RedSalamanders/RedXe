@@ -164,7 +164,7 @@ private:
 class VolumeNotifications final : public RedXeComObject<VolumeNotifications, IAudioEndpointVolumeCallback>
 {
 public:
-    explicit VolumeNotifications(HANDLE event) noexcept : _event(event)
+    VolumeNotifications(HANDLE event, uint64_t revisionFloor) noexcept : revisions(revisionFloor), _event(event)
     {
     }
     AudioRevisionState revisions;
@@ -222,14 +222,36 @@ struct WindowsAudioBackend::State final
     std::array<uint64_t, 6> observedRoleChanges{};
     Inventory current;
     Inventory scratch;
-    uint64_t generation          = 0;
-    bool notificationsRegistered = false;
+    uint64_t generation    = 0;
+    uint64_t revisionFloor = 0;
+    void SuspendObservation() noexcept
+    {
+        if (! enumerator)
+            return;
+        for (auto& watch : watched)
+        {
+            const auto prior = watch.callback;
+            watch.Reset();
+            if (prior)
+            {
+                const auto revisions = prior->revisions.Current();
+                revisionFloor        = (std::max)({revisionFloor, revisions.level, revisions.mute});
+            }
+        }
+        (void)enumerator->UnregisterEndpointNotificationCallback(callbacks.get());
+        callbacks.reset();
+        enumerator.reset();
+        changedEvent        = nullptr;
+        observedRoleChanges = {};
+        for (auto& revision : current.outputRoleRevisions)
+            ++revision;
+        for (auto& revision : current.inputRoleRevisions)
+            ++revision;
+        current.capabilities = 0;
+    }
     ~State()
     {
-        for (auto& watch : watched)
-            watch.Reset();
-        if (enumerator && notificationsRegistered)
-            (void)enumerator->UnregisterEndpointNotificationCallback(callbacks.get());
+        SuspendObservation();
     }
     HRESULT WatchEndpoint(const DeviceId& id, IAudioEndpointVolume* volume, Watch*& output) noexcept
     {
@@ -249,7 +271,7 @@ struct WindowsAudioBackend::State final
             if (watch.deviceToken == Notifications::NoDevice)
                 return HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA);
             watch.notifications = callbacks;
-            watch.callback.attach(new (std::nothrow) VolumeNotifications(changedEvent));
+            watch.callback.attach(new (std::nothrow) VolumeNotifications(changedEvent, revisionFloor));
             if (! watch.callback)
             {
                 watch.Reset();
@@ -496,26 +518,29 @@ HRESULT WindowsAudioBackend::InitializeWithEnumerator(HANDLE changedEvent, IMMDe
         return E_INVALIDARG;
     if (_state->enumerator)
         return HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED);
-    _state->changedEvent = changedEvent;
-    _state->enumerator   = enumerator;
-    _state->callbacks.attach(new (std::nothrow) Notifications(changedEvent));
-    if (! _state->callbacks)
+    wil::com_ptr_nothrow<Notifications> callbacks;
+    callbacks.attach(new (std::nothrow) Notifications(changedEvent));
+    if (! callbacks)
         return E_OUTOFMEMORY;
-    RETURN_IF_FAILED(_state->enumerator->RegisterEndpointNotificationCallback(_state->callbacks.get()));
-    _state->notificationsRegistered           = true;
+    RETURN_IF_FAILED(enumerator->RegisterEndpointNotificationCallback(callbacks.get()));
+    _state->changedEvent                      = changedEvent;
+    _state->enumerator                        = enumerator;
+    _state->callbacks                         = std::move(callbacks);
     _state->current.capabilities              = CapabilityAudioLevels;
     _state->current.state.camera.availability = Availability::Unsupported;
     return S_OK;
 }
+void WindowsAudioBackend::SuspendObservation() noexcept
+{
+    _state->SuspendObservation();
+}
 HRESULT WindowsAudioBackend::Execute(const BrokerCommand& command, const InventoryPreferences& preferences, Inventory& inventory) noexcept
 {
-    if (! _state->enumerator)
-        return E_UNEXPECTED;
-    HRESULT result = _state->Refresh(preferences);
+    HRESULT result = _state->enumerator ? _state->Refresh(preferences) : E_UNEXPECTED;
     bool observed  = SUCCEEDED(result);
     if (SUCCEEDED(result))
         result = _state->Mutate(command);
-    if (command.operation != BrokerOperation::Observe)
+    if (_state->enumerator && command.operation != BrokerOperation::Observe)
     {
         const HRESULT refreshed = _state->Refresh(preferences);
         observed                = SUCCEEDED(refreshed);
