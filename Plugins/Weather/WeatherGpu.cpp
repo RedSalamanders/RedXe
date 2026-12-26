@@ -194,6 +194,12 @@ struct DirectWriteSession final
     return S_OK;
 }
 
+void ClearAtlasCell(uint8_t* pixels, uint32_t atlasX, uint32_t atlasY, uint32_t cell) noexcept
+{
+    for (uint32_t row = 0; row < cell; ++row)
+        std::memset(pixels + static_cast<size_t>(atlasY + row) * kWeatherAtlasSize + atlasX, 0, cell);
+}
+
 [[nodiscard]] HRESULT BlitGlyphAnalysis(IDWriteGlyphRunAnalysis& analysis, uint32_t atlasX, uint32_t atlasY, uint32_t cell, uint8_t* atlasPixels) noexcept
 {
     RECT bounds{};
@@ -207,6 +213,7 @@ struct DirectWriteSession final
         return E_BOUNDS;
     if (bounds.right <= bounds.left || bounds.bottom <= bounds.top)
     {
+        ClearAtlasCell(atlasPixels, atlasX, atlasY, cell);
         return S_OK;
     }
     const uint32_t width  = static_cast<uint32_t>(bounds.right - bounds.left);
@@ -218,6 +225,7 @@ struct DirectWriteSession final
     {
         return result;
     }
+    ClearAtlasCell(atlasPixels, atlasX, atlasY, cell);
     for (uint32_t y = 0; y < height; ++y)
     {
         for (uint32_t x = 0; x < width; ++x)
@@ -243,13 +251,11 @@ struct DirectWriteSession final
                                          bool centerInCell,
                                          WeatherGlyphInk& ink) noexcept
 {
-    ink                 = {};
-    const float cellF   = static_cast<float>(cell);
-    const float maxInk  = cellF - 4.0f;
-    const float fitInk  = cellF - 6.0f;
-    const LONG cellEdge = static_cast<LONG>(cell) - 1;
-    for (uint32_t row = 0; row < cell; ++row)
-        std::memset(atlasPixels + static_cast<size_t>(atlasY + row) * kWeatherAtlasSize + atlasX, 0, cell);
+    ink                    = {};
+    const float cellF      = static_cast<float>(cell);
+    const float maxInk     = cellF - 4.0f;
+    const float fitInk     = cellF - 6.0f;
+    const LONG cellEdge    = static_cast<LONG>(cell) - 1;
     const UINT32 codePoint = static_cast<UINT32>(character);
     UINT16 glyphIndex      = 0;
     HRESULT result         = face.GetGlyphIndices(&codePoint, 1, &glyphIndex);
@@ -259,6 +265,7 @@ struct DirectWriteSession final
     }
     if (glyphIndex == 0)
     {
+        ClearAtlasCell(atlasPixels, atlasX, atlasY, cell);
         advance = centerInCell ? 1.0f : 0.35f;
         return centerInCell ? S_FALSE : S_OK;
     }
@@ -311,7 +318,10 @@ struct DirectWriteSession final
         const float inkWidth  = static_cast<float>(bounds.right - bounds.left);
         const float inkHeight = static_cast<float>(bounds.bottom - bounds.top);
         if (inkWidth <= 0.0f || inkHeight <= 0.0f)
+        {
+            ClearAtlasCell(atlasPixels, atlasX, atlasY, cell);
             return S_OK;
+        }
         if (inkWidth <= maxInk && inkHeight <= maxInk && bounds.left >= 1 && bounds.top >= 1 && bounds.right <= cellEdge && bounds.bottom <= cellEdge &&
             (! centerInCell || attempt != 0))
         {
@@ -366,15 +376,18 @@ HRESULT WeatherGpuResources::Initialize(ID3D11Device* device) noexcept
         return S_OK;
     }
 
+    // Replacement can reuse the complete CPU atlas. The old GPU set stays usable until commit.
     const auto cleanup = wil::scope_exit([this]() noexcept
     {
         if (! _instanceBuffer)
             Reset();
     });
-    HRESULT result     = BuildStaticAtlas();
-    if (FAILED(result))
+    HRESULT result     = S_OK;
+    if (! _atlasPixels)
     {
-        return result;
+        result = BuildStaticAtlas();
+        if (FAILED(result))
+            return result;
     }
 
 #if defined(ENABLE_TESTS)
@@ -536,6 +549,7 @@ void WeatherGpuResources::Reset() noexcept
     ResetGpuResources();
     _atlasPixels.reset();
     _glyphCount = 0;
+    ++_evictionEpoch;
     _dirtyGlyphs.reset();
 }
 
@@ -840,28 +854,31 @@ HRESULT WeatherGpuResources::EnsureGlyphs(const wchar_t* text, uint32_t characte
             continue;
         }
         // Slot indices for 96 px twins are reserved too; only complete 48 px rows above them can be reused.
-        if (_dynamicCursor >= kSmallGlyphCapacity)
-        {
-            _dynamicCursor = _staticGlyphCount == 0 ? kStaticReservedCount : _staticGlyphCount;
-        }
-        const uint32_t slot   = _dynamicCursor++;
+        const uint32_t slot   = _dynamicCursor < kSmallGlyphCapacity ? _dynamicCursor : _staticGlyphCount;
         const uint32_t atlasX = (slot % kWeatherGlyphColumns) * kWeatherGlyphCell;
         const uint32_t atlasY = (slot / kWeatherGlyphColumns) * kWeatherGlyphCell;
         float advance         = 0.5f;
-        result                = RasterizeIntoAtlas(
-            *_preparationFontFactory, *_preparationFontFace, character, atlasX, atlasY, kWeatherGlyphCell, _atlasPixels.get(), advance, false, _glyphInk[slot]);
+        WeatherGlyphInk ink{};
+        result = RasterizeIntoAtlas(
+            *_preparationFontFactory, *_preparationFontFace, character, atlasX, atlasY, kWeatherGlyphCell, _atlasPixels.get(), advance, false, ink);
         if (FAILED(result))
         {
             return result;
         }
+        _dynamicCursor         = slot + 1U;
         _glyphCharacters[slot] = character;
         _glyphAdvances[slot]   = advance;
+        _glyphInk[slot]        = ink;
         _glyphAtlasX[slot]     = static_cast<uint16_t>(atlasX);
         _glyphAtlasY[slot]     = static_cast<uint16_t>(atlasY);
         _glyphCell[slot]       = static_cast<uint16_t>(kWeatherGlyphCell);
         if (slot >= _glyphCount)
         {
             _glyphCount = slot + 1;
+        }
+        else
+        {
+            ++_evictionEpoch;
         }
         _dirtyGlyphs.set(slot);
     }
@@ -1098,15 +1115,16 @@ HRESULT WeatherGpuResources::Render(ID3D11DeviceContext* context, float width, f
     return S_OK;
 }
 
-HRESULT WeatherGpuAcquire(ID3D11Device* device) noexcept
+HRESULT WeatherGpuAcquire(ID3D11Device* device, bool alreadyHeld) noexcept
 {
-    AcquireSRWLockExclusive(&g_gpuLock);
+    const auto lock = wil::AcquireSRWLockExclusive(&g_gpuLock);
+    if (! g_resources.UsesDevice(device) && g_users > (alreadyHeld ? 1U : 0U))
+        return E_UNEXPECTED;
     const HRESULT result = g_resources.Initialize(device);
-    if (SUCCEEDED(result))
+    if (SUCCEEDED(result) && ! alreadyHeld)
     {
         ++g_users;
     }
-    ReleaseSRWLockExclusive(&g_gpuLock);
     return result;
 }
 

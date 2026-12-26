@@ -764,7 +764,7 @@ struct RenderTexture final
 constexpr float kTapSlopDips = 24.0f;
 
 // Immutable device resources every widget of a provider shares: the shader objects, samplers, pipeline states, and
-// the Heartfelt background. Built by the first OnDeviceCreated for a device, released by any OnDeviceLost.
+// the Heartfelt background. The first widget acquires them and the last attached widget releases them.
 class SharedDeviceResources final
 {
 public:
@@ -776,14 +776,17 @@ public:
     SharedDeviceResources(const SharedDeviceResources&)            = delete;
     SharedDeviceResources& operator=(const SharedDeviceResources&) = delete;
 
-    [[nodiscard]] HRESULT Initialize(ID3D11Device* device, ShadersSetupTimings* timings = nullptr) noexcept
+    [[nodiscard]] HRESULT Acquire(ID3D11Device* device, ShadersSetupTimings* timings = nullptr) noexcept
     {
         if (! device)
         {
             return E_POINTER;
         }
-        if (_deviceIdentity == device && _vertexShader)
+        if (_deviceIdentity)
         {
+            if (_deviceIdentity != device)
+                return E_UNEXPECTED;
+            ++_users;
             return S_OK;
         }
 
@@ -914,7 +917,6 @@ public:
             return result;
         }
 
-        Reset();
         _deviceIdentity = device;
         _vertexShader   = std::move(vertexShader);
         _blitShader     = std::move(blitShader);
@@ -928,10 +930,18 @@ public:
         _opaqueBlend    = std::move(opaqueBlend);
         _background     = std::move(background);
         _lookupTables   = std::move(lookupTables);
+        _users          = 1;
         gLiveSharedResourceSetCount.fetch_add(1, std::memory_order_relaxed);
         return S_OK;
     }
 
+    void Release() noexcept
+    {
+        if (_users && --_users == 0)
+            Reset();
+    }
+
+private:
     void Reset() noexcept
     {
         if (_deviceIdentity)
@@ -962,6 +972,7 @@ public:
         _deviceIdentity = nullptr;
     }
 
+public:
     [[nodiscard]] bool IsReady(ID3D11Device* device) const noexcept
     {
         return _deviceIdentity == device && _vertexShader;
@@ -1037,6 +1048,7 @@ public:
 
 private:
     ID3D11Device* _deviceIdentity = nullptr;
+    uint32_t _users               = 0;
     wil::com_ptr_nothrow<ID3D11VertexShader> _vertexShader;
     wil::com_ptr_nothrow<ID3D11PixelShader> _blitShader;
     std::array<wil::com_ptr_nothrow<ID3D11PixelShader>, kShaderCount> _imageShaders;
@@ -1086,8 +1098,7 @@ public:
 
     ~ShadersWidget()
     {
-        ReleaseSizedResources();
-        _constantBuffer.reset();
+        OnDeviceLost();
         gLiveWidgetCount.fetch_sub(1, std::memory_order_relaxed);
     }
 
@@ -1200,12 +1211,17 @@ public:
         {
             return DXGI_ERROR_UNSUPPORTED;
         }
-        HRESULT result = _shared->Initialize(context->device, timings);
+        if (_device == context->device && _targetFormat == context->targetFormat)
+            return S_OK;
+        OnDeviceLost();
+        HRESULT result = _shared->Acquire(context->device, timings);
         if (FAILED(result))
         {
             return result;
         }
 
+        _device       = context->device;
+        auto rollback = wil::scope_exit([&] { OnDeviceLost(); });
         D3D11_BUFFER_DESC constantDescription{};
         constantDescription.ByteWidth      = sizeof(ShadersConstants);
         constantDescription.Usage          = D3D11_USAGE_DYNAMIC;
@@ -1220,21 +1236,17 @@ public:
             return result;
         }
 
-        ReleaseSizedResources();
         _constantBuffer = std::move(constantBuffer);
-        _device         = context->device;
         _targetFormat   = context->targetFormat;
-        _shaderFrame    = 0;
         // The lookup tables depend on neither the target size nor the frame, so they are drawn here, once per device,
         // where a failure fails the device setup instead of leaving them undrawn behind a working tile.
         SetupPhaseTimer lookup(timings, ShadersSetupPhase::LookupTableBake);
         result = BakeLookupTables();
         lookup.Finish(result);
-        if (FAILED(result))
-        {
-            _constantBuffer.reset();
-            _device = nullptr;
-        }
+        if (SUCCEEDED(result) && _sizedWidth && _sizedHeight)
+            result = PrepareSizedResources(_sizedWidth, _sizedHeight);
+        if (SUCCEEDED(result))
+            rollback.release();
         return result;
     }
 
@@ -1242,8 +1254,9 @@ public:
     {
         ReleaseSizedResources();
         _constantBuffer.reset();
-        _device = nullptr;
-        _shared->Reset();
+        if (std::exchange(_device, nullptr))
+            _shared->Release();
+        _targetFormat = DXGI_FORMAT_UNKNOWN;
     }
 
     HRESULT STDMETHODCALLTYPE OnTargetSizeChanged(const RedXeGpuTargetSizeContext* context) noexcept override
@@ -1252,12 +1265,24 @@ public:
         {
             return E_INVALIDARG;
         }
-        if (! _device || context->widthPixels == 0 || context->heightPixels == 0)
+        if (context->widthPixels == 0 || context->heightPixels == 0)
         {
             return S_OK;
         }
-        const uint32_t width     = ScaledExtent(context->widthPixels);
-        const uint32_t height    = ScaledExtent(context->heightPixels);
+        const uint32_t width  = ScaledExtent(context->widthPixels);
+        const uint32_t height = ScaledExtent(context->heightPixels);
+        if (! _device)
+        {
+            _sizedWidth  = width;
+            _sizedHeight = height;
+            return S_OK;
+        }
+        return PrepareSizedResources(width, height);
+    }
+
+private:
+    [[nodiscard]] HRESULT PrepareSizedResources(uint32_t width, uint32_t height) noexcept
+    {
         const bool wantOffscreen = _configuration.renderScalePercent < Shaders::kMaximumRenderScalePercent;
         const bool sizeUnchanged = width == _sizedWidth && height == _sizedHeight;
         if (sizeUnchanged && (wantOffscreen == static_cast<bool>(_offscreen.texture)) && (_mayUseFeedbackBuffers == static_cast<bool>(_feedback[0].texture)))
@@ -1290,11 +1315,10 @@ public:
         _feedback    = std::move(feedback);
         _sizedWidth  = width;
         _sizedHeight = height;
-        // New buffers hold no simulation state: restart the shader's frame count so it re-initializes.
-        _shaderFrame = 0;
         return S_OK;
     }
 
+public:
     HRESULT STDMETHODCALLTYPE Render(const RedXeGpuFrameContext* context) noexcept override
     {
         if (! context)
@@ -1336,8 +1360,11 @@ public:
         {
             _shownCycle       = show.cycle;
             _shownShaderIndex = show.shaderIndex;
-            _shaderFrame      = 0;
+            ResetSimulation();
         }
+        const uint32_t shaderFrame      = _lastShaderFrameElapsed >= 0.0f && _lastShaderFrameElapsed != widget.elapsedSeconds && _shaderFrame < 0x7FFFFFFFU
+                                              ? _shaderFrame + 1U
+                                              : _shaderFrame;
         const ShaderProgram& program    = kPrograms[show.shaderIndex];
         const Shaders::ShaderInfo& info = kShaders[show.shaderIndex];
 
@@ -1363,7 +1390,7 @@ public:
         ShadersConstants constants{};
         constants.timeDelta = widget.deltaSeconds;
         constants.frameRate = widget.deltaSeconds > 0.0f ? 1.0f / widget.deltaSeconds : 0.0f;
-        constants.frame     = static_cast<int32_t>(std::min<uint32_t>(_shaderFrame, 0x7FFFFFFFU));
+        constants.frame     = static_cast<int32_t>(shaderFrame);
         constants.time      = show.shaderTime;
         constants.fade      = show.fade;
         std::memcpy(constants.background, _background.data(), sizeof(constants.background));
@@ -1374,6 +1401,12 @@ public:
         HRESULT result          = S_OK;
         if (feedbackPass && _lastSimulatedElapsed != widget.elapsedSeconds)
         {
+            if (_lastSimulatedElapsed < 0.0f)
+            {
+                constexpr float clear[4]{};
+                deviceContext->ClearRenderTargetView(_feedback[0].target.get(), clear);
+                deviceContext->ClearRenderTargetView(_feedback[1].target.get(), clear);
+            }
             const RenderTexture& read   = _feedback[_feedbackRead];
             const RenderTexture& write  = _feedback[_feedbackRead ^ 1U];
             constants.resolution[0]     = static_cast<float>(write.width);
@@ -1492,9 +1525,10 @@ public:
             UnbindShaderResource(deviceContext);
         }
 
-        ++_shaderFrame;
+        _shaderFrame            = shaderFrame;
+        _lastShaderFrameElapsed = widget.elapsedSeconds;
         gLastShaderIndex.store(show.shaderIndex, std::memory_order_relaxed);
-        gLastShaderFrame.store(_shaderFrame, std::memory_order_relaxed);
+        gLastShaderFrame.store(_shaderFrame + 1U, std::memory_order_relaxed);
         return S_OK;
     }
 
@@ -1591,10 +1625,15 @@ private:
         _offscreen.Reset();
         _feedback[0].Reset();
         _feedback[1].Reset();
-        _sizedWidth           = 0;
-        _sizedHeight          = 0;
-        _feedbackRead         = 0;
-        _lastSimulatedElapsed = -1.0f;
+        ResetSimulation();
+    }
+
+    void ResetSimulation() noexcept
+    {
+        _feedbackRead           = 0;
+        _lastSimulatedElapsed   = -1.0f;
+        _lastShaderFrameElapsed = -1.0f;
+        _shaderFrame            = 0;
     }
 
     // Slideshow order for one round of `kShaderCount` slides when shuffling: a Fisher-Yates permutation seeded by
@@ -1735,18 +1774,19 @@ private:
     wil::com_ptr_nothrow<ID3D11Buffer> _constantBuffer;
     RenderTexture _offscreen;
     std::array<RenderTexture, 2> _feedback;
-    uint32_t _sizedWidth        = 0;
-    uint32_t _sizedHeight       = 0;
-    uint32_t _feedbackRead      = 0;
-    float _lastSimulatedElapsed = -1.0f;
-    uint32_t _shownCycle        = std::numeric_limits<uint32_t>::max();
-    uint32_t _shownShaderIndex  = std::numeric_limits<uint32_t>::max();
-    uint32_t _shaderFrame       = 0;
-    float _lastElapsedSeconds   = 0.0f;
-    double _clockOffsetSeconds  = 0.0;
-    bool _pointerDown           = false;
-    float _pointerStartX        = 0.0f;
-    float _pointerStartY        = 0.0f;
+    uint32_t _sizedWidth          = 0;
+    uint32_t _sizedHeight         = 0;
+    uint32_t _feedbackRead        = 0;
+    float _lastSimulatedElapsed   = -1.0f;
+    uint32_t _shownCycle          = std::numeric_limits<uint32_t>::max();
+    uint32_t _shownShaderIndex    = std::numeric_limits<uint32_t>::max();
+    uint32_t _shaderFrame         = 0;
+    float _lastShaderFrameElapsed = -1.0f;
+    float _lastElapsedSeconds     = 0.0f;
+    double _clockOffsetSeconds    = 0.0;
+    bool _pointerDown             = false;
+    float _pointerStartX          = 0.0f;
+    float _pointerStartY          = 0.0f;
 };
 #pragma warning(pop)
 

@@ -56,8 +56,12 @@ HRESULT RunWeatherLocationPolicyTests() noexcept
             CHECK(static_cast<size_t>(sources.calls[call]) == call);
     }
     Sources unavailable;
+    unavailable.results[1] = HRESULT_FROM_WIN32(ERROR_NO_DATA);
     CHECK(WeatherResolveLocation(Sources::Read, &unavailable, kNow, found) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
     CHECK(unavailable.count == 4 && std::isnan(found.latitude) && std::isnan(found.longitude));
+    Sources transient;
+    CHECK(WeatherResolveLocation(Sources::Read, &transient, kNow, found) == HRESULT_FROM_WIN32(ERROR_RETRY));
+    CHECK(transient.count == 4 && std::isnan(found.latitude) && std::isnan(found.longitude));
 
     std::array<WeatherLocationPosition, 12> invalid{};
     invalid.fill(kParis);

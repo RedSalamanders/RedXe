@@ -33,6 +33,7 @@ std::string gPlace         = R"({"lat":"48.8566","lon":"2.3522","address":{"city
 uint32_t gGeocodes         = 0;
 uint32_t gForecastRequests = 0;
 bool gFailForecast         = false;
+bool gFailGeocode          = false;
 DWORD gRenderThread        = 0;
 uint32_t gAllocations      = 0;
 
@@ -100,6 +101,8 @@ HRESULT __stdcall Response(const char* url, uint32_t length, const char** body, 
     if (request.find("nominatim") != std::string_view::npos)
     {
         ++gGeocodes;
+        if (gFailGeocode)
+            return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
         text = &gPlace;
     }
     else if (request.find("locationforecast") != std::string_view::npos)
@@ -500,10 +503,20 @@ HRESULT AtlasLifetimeTests(HMODULE module, RedXeCreateFn create)
     failNext();
     CHECK(firstGpu->OnDeviceCreated(&created) == E_OUTOFMEMORY && check(0, 0));
     CHECK(firstGpu->OnDeviceCreated(&created) == S_OK && check(1'048'576, 1));
+    CHECK(firstGpu->OnDeviceCreated(&created) == S_OK && check(1'048'576, 1));
     CHECK(secondGpu->OnDeviceCreated(&created) == S_OK && check(1'048'576, 1));
+    wil::com_ptr_nothrow<ID3D11Device> otherDevice;
+    CHECK(SUCCEEDED(D3D11CreateDevice(
+        nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, otherDevice.put(), &level, nullptr)));
+    const RedXeGpuDeviceContext replacement{sizeof(replacement), otherDevice.get(), DXGI_FORMAT_B8G8R8A8_UNORM, level};
+    CHECK(firstGpu->OnDeviceCreated(&replacement) == E_UNEXPECTED && check(1'048'576, 1));
     secondGpu->OnDeviceLost();
     secondGpu->OnDeviceLost();
     CHECK(check(1'048'576, 1));
+    failNext();
+    CHECK(firstGpu->OnDeviceCreated(&replacement) == E_OUTOFMEMORY && check(1'048'576, 1));
+    CHECK(firstGpu->OnDeviceCreated(&created) == S_OK && check(1'048'576, 1));
+    CHECK(firstGpu->OnDeviceCreated(&replacement) == S_OK && check(1'048'576, 1));
     firstGpu->OnDeviceLost();
     CHECK(check(0, 0));
     CHECK(firstGpu->OnDeviceCreated(&created) == S_OK && check(1'048'576, 1));
@@ -677,6 +690,18 @@ HRESULT PreparedDrawingTests(HMODULE module, RedXeCreateFn create)
     CHECK(gpu->OnDeviceCreated(&created) == S_OK && widget->SetVisible(TRUE) == S_OK && prepared->Prepare(&preparation) == S_OK && draw(late) == S_OK &&
           late == tile);
     CHECK(diagnostics(&info) == S_OK && info.livePreparationFonts == 0 && info.paintSnapshotBytes == sizeof(WeatherSnapshot));
+    wil::com_ptr_nothrow<IRedXeWidget> sibling;
+    wil::com_ptr_nothrow<IRedXeGpuWidget> siblingGpu;
+    wil::com_ptr_nothrow<IRedXeNetworkWidget> siblingNetwork;
+    wil::com_ptr_nothrow<IRedXePreparedGpuWidget> siblingPrepared;
+    CHECK(Create(create, host, R"({"location":"Paris"})", sibling) == S_OK);
+    CHECK(SUCCEEDED(sibling.query_to(siblingGpu.put())) && SUCCEEDED(sibling.query_to(siblingNetwork.put())) &&
+          SUCCEEDED(sibling.query_to(siblingPrepared.put())));
+    // Both widgets start with the resident Straße glyph. The sibling's initial preparation adds no atlas cell.
+    CHECK(siblingGpu->OnDeviceCreated(&created) == S_OK && sibling->SetVisible(TRUE) == S_OK);
+    uint32_t siblingDelay = 0;
+    CHECK(siblingNetwork->RunNetworkWork(cancel.get(), &siblingDelay) == S_OK && siblingPrepared->Prepare(&preparation) == S_OK &&
+          siblingPrepared->Prepare(&preparation) == S_FALSE);
     // Exhaust even the full 21-by-21 cell count using successive labels, then add a new accent. The smaller
     // dynamic area must wrap above the reserved hero/icon rows, and a cold rebuild must produce identical pixels.
     for (uint32_t start = 0; start < kWeatherGlyphCapacity; start += 32)
@@ -700,10 +725,15 @@ HRESULT PreparedDrawingTests(HMODULE module, RedXeCreateFn create)
     CHECK(deliver(accent) == S_OK && prepared->Prepare(&preparation) == S_OK && draw(tile) == S_OK);
     CHECK(diagnostics(&info) == S_OK && info.glyphUploadCells == fullAtlas.glyphUploadCells + 1 && info.glyphUploadBytes == fullAtlas.glyphUploadBytes + 2304 &&
           info.livePreparationFonts == 0 && info.heroTwinCells == initial.heroTwinCells && info.iconCells == initial.iconCells);
+    const uint64_t beforeSibling = info.glyphUploadBytes;
+    CHECK(siblingPrepared->Prepare(&preparation) == S_OK && siblingPrepared->Prepare(&preparation) == S_FALSE);
+    CHECK(diagnostics(&info) == S_OK && info.glyphUploadBytes == beforeSibling + 2304);
+    siblingGpu->OnDeviceLost();
     CHECK(widget->SetVisible(FALSE) == S_OK);
     gpu->OnDeviceLost();
-    CHECK(gpu->OnDeviceCreated(&created) == S_OK && widget->SetVisible(TRUE) == S_OK && prepared->Prepare(&preparation) == S_OK && draw(late) == S_OK &&
-          late == tile);
+    CHECK(gpu->OnDeviceCreated(&created) == S_OK && widget->SetVisible(TRUE) == S_OK);
+    CHECK(prepared->Prepare(&preparation) == S_OK && draw(late) == S_OK);
+    CHECK(late == tile);
     std::printf("Weather prepared_snapshot_bytes=%u glyph_upload_bytes_per_cell=2304\n", info.paintSnapshotBytes);
     return S_OK;
 }
@@ -1004,6 +1034,42 @@ HRESULT LocationTests(HMODULE module, RedXeCreateFn create)
     CHECK(diagnostics(&after) == S_OK && after.locationHelperRuns == before.locationHelperRuns + 1);
     CHECK(after.lastStatus == RedXeWidgetStatusUnavailable); // Nothing was ever drawn, so the host takes the tile.
     CHECK(deniedHost.pendingBytes == 0 && deniedHost.persistCalls == 0);
+
+    // Two different failures can recover on later worker cycles using the same discovered coordinates.
+    for (const bool reverseRecovers : {true, false})
+    {
+        TestHost retryHost;
+        wil::com_ptr_nothrow<IRedXeWidget> retry;
+        wil::com_ptr_nothrow<IRedXeNetworkWidget> retryNetwork;
+        CHECK(Create(create, retryHost, "{}", retry) == S_OK && retry->SetVisible(TRUE) == S_OK && SUCCEEDED(retry.query_to(retryNetwork.put())));
+        CHECK(diagnostics(&before) == S_OK);
+        services(Response, 6);
+        CHECK(retryNetwork->RunNetworkWork(cancel.get(), &delay) == HRESULT_FROM_WIN32(ERROR_RETRY));
+        services(Response, 1);
+        gGeocodes = gForecastRequests = 0;
+        gFailGeocode                  = true;
+        const auto restoreGeocoding   = wil::scope_exit([]() noexcept { gFailGeocode = false; });
+        for (uint32_t attempt = 0; attempt < 2; ++attempt)
+        {
+            CHECK(retryNetwork->RunNetworkWork(cancel.get(), &delay) == S_OK);
+            CHECK(retryHost.pendingBytes == 0 && retryHost.persistCalls == 0 && gGeocodes == attempt + 1 && gForecastRequests == attempt + 1);
+        }
+        gFailGeocode = ! reverseRecovers;
+        CHECK(retryNetwork->RunNetworkWork(cancel.get(), &delay) == S_OK);
+        retryHost.Drain();
+        CHECK(retryHost.persistCalls == 1 && std::strstr(retryHost.persisted.data(), reverseRecovers ? "Paris" : "48.856600,2.352200"));
+        CHECK(retryNetwork->RunNetworkWork(cancel.get(), &delay) == S_OK && gGeocodes == 3 && gForecastRequests == 4);
+        CHECK(diagnostics(&after) == S_OK && after.locationHelperRuns - before.locationHelperRuns == 2);
+    }
+    services(Response, 6);
+    TestHost exhaustedHost;
+    wil::com_ptr_nothrow<IRedXeWidget> exhausted;
+    wil::com_ptr_nothrow<IRedXeNetworkWidget> exhaustedNetwork;
+    CHECK(Create(create, exhaustedHost, "{}", exhausted) == S_OK && SUCCEEDED(exhausted.query_to(exhaustedNetwork.put())));
+    CHECK(diagnostics(&before) == S_OK);
+    for (uint32_t attempt = 0; attempt < 4; ++attempt)
+        CHECK(exhaustedNetwork->RunNetworkWork(cancel.get(), &delay) == HRESULT_FROM_WIN32(ERROR_RETRY));
+    CHECK(diagnostics(&after) == S_OK && after.locationHelperRuns - before.locationHelperRuns == 3 && exhaustedHost.pendingBytes == 0);
     return S_OK;
 }
 } // namespace

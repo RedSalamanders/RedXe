@@ -454,6 +454,7 @@ public:
 
     ~MonitorWidget()
     {
+        (void)ReleaseHeldControl(LogiconService::Current());
         ReleaseFaceCopy();
         if (_attached)
         {
@@ -473,7 +474,10 @@ public:
         }
         _visible = visible != FALSE;
         if (! _visible)
+        {
+            (void)ReleaseHeldControl(LogiconService::Current());
             ReleaseFaceCopy();
+        }
         if (_visible && _host)
         {
             (void)_host->RequestFrame();
@@ -634,17 +638,11 @@ public:
         }
         LogiconService* service = LogiconService::Current();
         if (event->phase == RedXePointerPhaseUp || event->phase == RedXePointerPhaseCancel)
-        {
-            if (_heldKind != 0xFF && service)
-            {
-                (void)service->InjectControl(_heldKind, _heldIndex, false);
-            }
-            const bool consumed = _heldKind != 0xFF;
-            _heldKind           = 0xFF;
-            return consumed ? S_OK : S_FALSE;
-        }
+            return ReleaseHeldControl(service);
         if (! _visible || ! _snapshotValid || ! _gpu.Ready())
             return S_FALSE;
+        if (_heldKind != 0xFF)
+            return S_OK;
         const Layout layout = ComputeLayout(static_cast<float>(event->widthPixels), static_cast<float>(event->heightPixels));
         for (uint32_t slot = 0; slot < kKeyCount; ++slot)
         {
@@ -724,6 +722,16 @@ public:
     }
 
 private:
+    [[nodiscard]] HRESULT ReleaseHeldControl(LogiconService* service) noexcept
+    {
+        const uint8_t kind = std::exchange(_heldKind, uint8_t{0xFF});
+        if (kind == 0xFF)
+            return S_FALSE;
+        if (service)
+            (void)service->InjectControl(kind, _heldIndex, false);
+        return S_OK;
+    }
+
     void ReleaseFaceCopy() noexcept
     {
         if (_faces)

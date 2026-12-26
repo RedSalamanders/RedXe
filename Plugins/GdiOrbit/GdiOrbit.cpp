@@ -4,6 +4,7 @@
 
 #include <array>
 #include <atomic>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <new>
@@ -99,7 +100,7 @@ public:
             return E_POINTER;
         }
         if (context->sizeBytes != sizeof(RedXeWindowWidgetAttachContext) || ! context->container || context->widthPixels == 0 || context->heightPixels == 0 ||
-            context->dpi == 0 || ! IsWindow(context->container))
+            context->dpi == 0 || context->widthPixels > INT_MAX || context->heightPixels > INT_MAX || ! IsWindow(context->container))
         {
             return E_INVALIDARG;
         }
@@ -156,7 +157,8 @@ public:
         {
             return E_POINTER;
         }
-        if (context->sizeBytes != sizeof(RedXeWindowWidgetSizeContext) || context->widthPixels == 0 || context->heightPixels == 0 || context->dpi == 0)
+        if (context->sizeBytes != sizeof(RedXeWindowWidgetSizeContext) || context->widthPixels == 0 || context->heightPixels == 0 || context->dpi == 0 ||
+            context->widthPixels > INT_MAX || context->heightPixels > INT_MAX)
         {
             return E_INVALIDARG;
         }
@@ -243,13 +245,24 @@ public:
 
         (void)SetVisible(FALSE);
         _window.reset();
-        ReleaseDrawingResources();
-        _container          = nullptr;
-        _elapsedBeforePause = 0;
-        _resumeTick         = 0;
     }
 
 private:
+    struct DrawingStyle final
+    {
+        wil::unique_hbrush background;
+        wil::unique_hbrush panel;
+        wil::unique_hbrush red;
+        wil::unique_hbrush cyan;
+        wil::unique_hbrush dim;
+        wil::unique_hpen grid;
+        wil::unique_hpen orbit;
+        wil::unique_hpen accent;
+        wil::unique_hfont title;
+        wil::unique_hfont symbol;
+        wil::unique_hfont detail;
+    };
+
     static LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) noexcept
     {
         auto* widget = reinterpret_cast<GdiOrbitWidget*>(GetWindowLongPtrW(window, GWLP_USERDATA));
@@ -283,6 +296,12 @@ private:
                     (void)widget->_window.release();
                 }
                 SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+                widget->ReleaseDrawingResources();
+                widget->_container          = nullptr;
+                widget->_visible            = false;
+                widget->_timerRunning       = false;
+                widget->_elapsedBeforePause = 0;
+                widget->_resumeTick         = 0;
                 return DefWindowProcW(window, message, wParam, lParam);
             default: break;
         }
@@ -291,24 +310,21 @@ private:
 
     [[nodiscard]] HRESULT RebuildDrawingResources(uint32_t width, uint32_t height, UINT dpi) noexcept
     {
-        if (! _memoryDc)
+        wil::unique_hdc newDc;
+        auto dc = _memoryDc.get();
+        if (! dc)
         {
-            _memoryDc.reset(CreateCompatibleDC(nullptr));
-            if (! _memoryDc)
+            newDc.reset(CreateCompatibleDC(nullptr));
+            dc = newDc.get();
+            if (! dc)
             {
                 return LastErrorOrFailure();
             }
         }
 
+        wil::unique_hbitmap surface;
         if (! _surface || width != _width || height != _height)
         {
-            if (_surface)
-            {
-                SelectObject(_memoryDc.get(), _previousBitmap);
-                _surface.reset();
-                _previousBitmap = nullptr;
-            }
-
             BITMAPINFO information{};
             information.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
             information.bmiHeader.biWidth       = static_cast<LONG>(width);
@@ -317,114 +333,115 @@ private:
             information.bmiHeader.biBitCount    = 32;
             information.bmiHeader.biCompression = BI_RGB;
             void* pixels                        = nullptr;
-            wil::unique_hbitmap surface{CreateDIBSection(_memoryDc.get(), &information, DIB_RGB_COLORS, &pixels, nullptr, 0)};
+            surface.reset(CreateDIBSection(dc, &information, DIB_RGB_COLORS, &pixels, nullptr, 0));
             if (! surface || ! pixels)
             {
                 return LastErrorOrFailure();
             }
-            _previousBitmap = SelectObject(_memoryDc.get(), surface.get());
-            if (! _previousBitmap || _previousBitmap == HGDI_ERROR)
+        }
+
+        DrawingStyle style;
+        const bool replaceStyle = _dpi != dpi || ! _style.background;
+        if (replaceStyle)
+        {
+            style.background.reset(CreateSolidBrush(_background));
+            style.panel.reset(CreateSolidBrush(RGB(15, 18, 28)));
+            style.red.reset(CreateSolidBrush(RGB(222, 42, 54)));
+            style.cyan.reset(CreateSolidBrush(RGB(52, 202, 208)));
+            style.dim.reset(CreateSolidBrush(RGB(78, 86, 105)));
+            style.grid.reset(CreatePen(PS_SOLID, 1, RGB(21, 27, 40)));
+            style.orbit.reset(CreatePen(PS_SOLID, ScaleForDpi(1, dpi), RGB(64, 71, 88)));
+            style.accent.reset(CreatePen(PS_SOLID, ScaleForDpi(2, dpi), RGB(222, 42, 54)));
+            style.title.reset(CreateFontW(-ScaleForDpi(13, dpi),
+                                          0,
+                                          0,
+                                          0,
+                                          FW_SEMIBOLD,
+                                          FALSE,
+                                          FALSE,
+                                          FALSE,
+                                          DEFAULT_CHARSET,
+                                          OUT_DEFAULT_PRECIS,
+                                          CLIP_DEFAULT_PRECIS,
+                                          CLEARTYPE_QUALITY,
+                                          DEFAULT_PITCH | FF_SWISS,
+                                          L"Segoe UI"));
+            style.symbol.reset(CreateFontW(-ScaleForDpi(44, dpi),
+                                           0,
+                                           0,
+                                           0,
+                                           FW_BOLD,
+                                           FALSE,
+                                           FALSE,
+                                           FALSE,
+                                           DEFAULT_CHARSET,
+                                           OUT_DEFAULT_PRECIS,
+                                           CLIP_DEFAULT_PRECIS,
+                                           CLEARTYPE_QUALITY,
+                                           DEFAULT_PITCH | FF_SWISS,
+                                           L"Segoe UI"));
+            style.detail.reset(CreateFontW(-ScaleForDpi(11, dpi),
+                                           0,
+                                           0,
+                                           0,
+                                           FW_NORMAL,
+                                           FALSE,
+                                           FALSE,
+                                           FALSE,
+                                           DEFAULT_CHARSET,
+                                           OUT_DEFAULT_PRECIS,
+                                           CLIP_DEFAULT_PRECIS,
+                                           CLEARTYPE_QUALITY,
+                                           DEFAULT_PITCH | FF_SWISS,
+                                           L"Segoe UI"));
+            if (! style.background || ! style.panel || ! style.red || ! style.cyan || ! style.dim || ! style.grid || ! style.orbit || ! style.accent ||
+                ! style.title || ! style.symbol || ! style.detail)
             {
-                _previousBitmap = nullptr;
                 return LastErrorOrFailure();
             }
+        }
+
+        if (surface)
+        {
+            const auto prior = SelectObject(dc, surface.get());
+            if (! prior || prior == HGDI_ERROR)
+                return LastErrorOrFailure();
+            if (! _surface)
+                _previousBitmap = prior;
             _surface = std::move(surface);
             _width   = width;
             _height  = height;
         }
-
-        if (_dpi != dpi || ! _backgroundBrush)
+        if (newDc)
+            _memoryDc = std::move(newDc);
+        if (replaceStyle)
         {
-            _backgroundBrush.reset(CreateSolidBrush(_background));
-            _panelBrush.reset(CreateSolidBrush(RGB(15, 18, 28)));
-            _redBrush.reset(CreateSolidBrush(RGB(222, 42, 54)));
-            _cyanBrush.reset(CreateSolidBrush(RGB(52, 202, 208)));
-            _dimBrush.reset(CreateSolidBrush(RGB(78, 86, 105)));
-            _gridPen.reset(CreatePen(PS_SOLID, 1, RGB(21, 27, 40)));
-            _orbitPen.reset(CreatePen(PS_SOLID, ScaleForDpi(1, dpi), RGB(64, 71, 88)));
-            _redPen.reset(CreatePen(PS_SOLID, ScaleForDpi(2, dpi), RGB(222, 42, 54)));
-            _titleFont.reset(CreateFontW(-ScaleForDpi(13, dpi),
-                                         0,
-                                         0,
-                                         0,
-                                         FW_SEMIBOLD,
-                                         FALSE,
-                                         FALSE,
-                                         FALSE,
-                                         DEFAULT_CHARSET,
-                                         OUT_DEFAULT_PRECIS,
-                                         CLIP_DEFAULT_PRECIS,
-                                         CLEARTYPE_QUALITY,
-                                         DEFAULT_PITCH | FF_SWISS,
-                                         L"Segoe UI"));
-            _symbolFont.reset(CreateFontW(-ScaleForDpi(44, dpi),
-                                          0,
-                                          0,
-                                          0,
-                                          FW_BOLD,
-                                          FALSE,
-                                          FALSE,
-                                          FALSE,
-                                          DEFAULT_CHARSET,
-                                          OUT_DEFAULT_PRECIS,
-                                          CLIP_DEFAULT_PRECIS,
-                                          CLEARTYPE_QUALITY,
-                                          DEFAULT_PITCH | FF_SWISS,
-                                          L"Segoe UI"));
-            _detailFont.reset(CreateFontW(-ScaleForDpi(11, dpi),
-                                          0,
-                                          0,
-                                          0,
-                                          FW_NORMAL,
-                                          FALSE,
-                                          FALSE,
-                                          FALSE,
-                                          DEFAULT_CHARSET,
-                                          OUT_DEFAULT_PRECIS,
-                                          CLIP_DEFAULT_PRECIS,
-                                          CLEARTYPE_QUALITY,
-                                          DEFAULT_PITCH | FF_SWISS,
-                                          L"Segoe UI"));
-            if (! _backgroundBrush || ! _panelBrush || ! _redBrush || ! _cyanBrush || ! _dimBrush || ! _gridPen || ! _orbitPen || ! _redPen || ! _titleFont ||
-                ! _symbolFont || ! _detailFont)
-            {
-                return LastErrorOrFailure();
-            }
-            _dpi = dpi;
+            _style = std::move(style);
+            _dpi   = dpi;
         }
         return S_OK;
     }
 
     void ReleaseDrawingResources() noexcept
     {
-        _detailFont.reset();
-        _symbolFont.reset();
-        _titleFont.reset();
-        _redPen.reset();
-        _orbitPen.reset();
-        _gridPen.reset();
-        _dimBrush.reset();
-        _cyanBrush.reset();
-        _redBrush.reset();
-        _panelBrush.reset();
-        _backgroundBrush.reset();
         if (_memoryDc && _surface)
         {
             SelectObject(_memoryDc.get(), _previousBitmap);
         }
-        _surface.reset();
-        _previousBitmap = nullptr;
         _memoryDc.reset();
-        _width  = 0;
-        _height = 0;
-        _dpi    = 0;
+        _surface.reset();
+        _style          = {};
+        _previousBitmap = nullptr;
+        _width          = 0;
+        _height         = 0;
+        _dpi            = 0;
     }
 
     void Paint() noexcept
     {
         PAINTSTRUCT paint{};
         auto target = wil::BeginPaint(_window.get(), &paint);
-        if (! target || ! _memoryDc || ! _surface || ! _backgroundBrush)
+        if (! target || ! _memoryDc || ! _surface || ! _style.background)
         {
             return;
         }
@@ -436,10 +453,10 @@ private:
     void DrawScene(HDC dc) noexcept
     {
         const RECT bounds{0, 0, static_cast<LONG>(_width), static_cast<LONG>(_height)};
-        FillRect(dc, &bounds, _backgroundBrush.get());
+        FillRect(dc, &bounds, _style.background.get());
         SetBkMode(dc, TRANSPARENT);
 
-        HGDIOBJ previousPen = SelectObject(dc, _gridPen.get());
+        HGDIOBJ previousPen = SelectObject(dc, _style.grid.get());
         const int grid      = ScaleForDpi(28, _dpi);
         for (int x = grid; x < static_cast<int>(_width); x += grid)
         {
@@ -458,14 +475,14 @@ private:
         const int orbitRadiusX     = minimumDimension * 3 / 7;
         const int orbitRadiusY     = minimumDimension / 4;
 
-        SelectObject(dc, _orbitPen.get());
+        SelectObject(dc, _style.orbit.get());
         SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
         Ellipse(dc, centerX - orbitRadiusX, centerY - orbitRadiusY, centerX + orbitRadiusX, centerY + orbitRadiusY);
         Ellipse(dc, centerX - orbitRadiusY, centerY - orbitRadiusX, centerX + orbitRadiusY, centerY + orbitRadiusX);
 
         const ULONGLONG elapsedMilliseconds = _elapsedBeforePause + (_visible ? GetTickCount64() - _resumeTick : 0ULL);
         const double angle                  = static_cast<double>(elapsedMilliseconds) * 0.00115;
-        HGDIOBJ previousBrush               = SelectObject(dc, _dimBrush.get());
+        HGDIOBJ previousBrush               = SelectObject(dc, _style.dim.get());
         SelectObject(dc, GetStockObject(NULL_PEN));
         for (int trail = 7; trail >= 1; --trail)
         {
@@ -476,13 +493,13 @@ private:
             Ellipse(dc, x - radius, y - radius, x + radius, y + radius);
         }
 
-        SelectObject(dc, _redBrush.get());
+        SelectObject(dc, _style.red.get());
         const int redX      = centerX + static_cast<int>(std::cos(angle) * static_cast<double>(orbitRadiusX));
         const int redY      = centerY + static_cast<int>(std::sin(angle) * static_cast<double>(orbitRadiusY));
         const int redRadius = ScaleForDpi(7, _dpi);
         Ellipse(dc, redX - redRadius, redY - redRadius, redX + redRadius, redY + redRadius);
 
-        SelectObject(dc, _cyanBrush.get());
+        SelectObject(dc, _style.cyan.get());
         const double cyanAngle = -angle * 0.72 + kPi * 0.5;
         const int cyanX        = centerX + static_cast<int>(std::cos(cyanAngle) * static_cast<double>(orbitRadiusY));
         const int cyanY        = centerY + static_cast<int>(std::sin(cyanAngle) * static_cast<double>(orbitRadiusX));
@@ -492,31 +509,31 @@ private:
         const int cardWidth  = ScaleForDpi(112, _dpi);
         const int cardHeight = ScaleForDpi(128, _dpi);
         RECT card{centerX - cardWidth / 2, centerY - cardHeight / 2, centerX + cardWidth / 2, centerY + cardHeight / 2};
-        SelectObject(dc, _panelBrush.get());
-        SelectObject(dc, _redPen.get());
+        SelectObject(dc, _style.panel.get());
+        SelectObject(dc, _style.accent.get());
         RoundRect(dc, card.left, card.top, card.right, card.bottom, ScaleForDpi(10, _dpi), ScaleForDpi(10, _dpi));
 
-        HGDIOBJ previousFont = SelectObject(dc, _detailFont.get());
+        HGDIOBJ previousFont = SelectObject(dc, _style.detail.get());
         SetTextColor(dc, RGB(188, 194, 207));
         RECT numberBounds{card.left + ScaleForDpi(10, _dpi), card.top + ScaleForDpi(7, _dpi), card.right, card.bottom};
         DrawTextW(dc, L"54", -1, &numberBounds, DT_LEFT | DT_TOP | DT_SINGLELINE);
 
-        SelectObject(dc, _symbolFont.get());
+        SelectObject(dc, _style.symbol.get());
         SetTextColor(dc, RGB(232, 50, 61));
         RECT symbolBounds{card.left, card.top + ScaleForDpi(25, _dpi), card.right, card.bottom};
         DrawTextW(dc, L"Xe", -1, &symbolBounds, DT_CENTER | DT_TOP | DT_SINGLELINE);
 
-        SelectObject(dc, _detailFont.get());
+        SelectObject(dc, _style.detail.get());
         SetTextColor(dc, RGB(219, 222, 230));
         RECT xenonBounds{card.left, card.bottom - ScaleForDpi(29, _dpi), card.right, card.bottom};
         DrawTextW(dc, L"XENON", -1, &xenonBounds, DT_CENTER | DT_TOP | DT_SINGLELINE);
 
-        SelectObject(dc, _titleFont.get());
+        SelectObject(dc, _style.title.get());
         SetTextColor(dc, RGB(239, 241, 246));
         RECT titleBounds{ScaleForDpi(18, _dpi), ScaleForDpi(14, _dpi), static_cast<LONG>(_width), ScaleForDpi(42, _dpi)};
         DrawTextW(dc, L"NATIVE WINDOW / GDI", -1, &titleBounds, DT_LEFT | DT_TOP | DT_SINGLELINE);
 
-        SelectObject(dc, _detailFont.get());
+        SelectObject(dc, _style.detail.get());
         SetTextColor(dc, RGB(114, 124, 145));
         RECT statusBounds{ScaleForDpi(18, _dpi),
                           static_cast<LONG>(_height) - ScaleForDpi(35, _dpi),
@@ -537,17 +554,7 @@ private:
     wil::unique_hdc _memoryDc;
     wil::unique_hbitmap _surface;
     HGDIOBJ _previousBitmap = nullptr;
-    wil::unique_hbrush _backgroundBrush;
-    wil::unique_hbrush _panelBrush;
-    wil::unique_hbrush _redBrush;
-    wil::unique_hbrush _cyanBrush;
-    wil::unique_hbrush _dimBrush;
-    wil::unique_hpen _gridPen;
-    wil::unique_hpen _orbitPen;
-    wil::unique_hpen _redPen;
-    wil::unique_hfont _titleFont;
-    wil::unique_hfont _symbolFont;
-    wil::unique_hfont _detailFont;
+    DrawingStyle _style;
     uint32_t _width               = 0;
     uint32_t _height              = 0;
     UINT _dpi                     = 0;

@@ -914,6 +914,11 @@ LRESULT CALLBACK CountingListenerProcedure(HWND window, UINT message, WPARAM wPa
     LOGICON_CHECK(SUCCEEDED(session.AttachPort(std::move(port))), "dialpad port attaches");
     wil::unique_event_nothrow stop;
     LOGICON_CHECK(SUCCEEDED(stop.create(wil::EventOptions::ManualReset)), "stop event");
+    dialpad.FailNextDiversion(kDialpadControls[1]);
+    LOGICON_CHECK(session.ConnectDialpad(stop.get(), 0x03) == E_FAIL && ! session.Connected() && ! dialpad.DialButtonsDiverted() &&
+                      dialpad.CommandsReceived() == 7,
+                  "a failed second reporting write restores both controls before the session can retry");
+    dialpad.Reset();
     LOGICON_CHECK(SUCCEEDED(session.ConnectDialpad(stop.get(), 0x0F)) && session.Connected() && session.Role() == DeviceRole::Dialpad &&
                       session.Features().reprogControls == 0x0A && session.Features().display == 0 && session.DivertedDialButtons() == 0x0F,
                   "dialpad connect resolves 0x1B04 only");
@@ -1100,6 +1105,23 @@ constexpr USHORT kMouseUsage         = 0x02;
                   "the listener starts again once the other owner is gone");
     listener.Stop();
     LOGICON_CHECK(MouseRawInputTarget(target, registered) && ! registered, "stopping the listener removes its own registration");
+
+    LOGICON_CHECK(SUCCEEDED(listener.Start(kVendorId, kDialpadProductId)), "the listener starts for external HWND destruction");
+    const HWND external = FindListenerWindow();
+    LOGICON_CHECK(external && DestroyWindow(external) && ! listener.Running() && MouseRawInputTarget(target, registered) && ! registered,
+                  "WM_NCDESTROY detaches the listener and removes its registration");
+    LOGICON_CHECK(SUCCEEDED(listener.Start(kVendorId, kDialpadProductId)), "the listener restarts after external destruction");
+    const HWND foreign = FindListenerWindow();
+    LOGICON_CHECK(foreign, "the owner thread has the listener window");
+    std::jthread stopOnAnotherThread([&]() noexcept { listener.Stop(); });
+    stopOnAnotherThread.join();
+    LOGICON_CHECK(IsWindow(foreign) && GetWindowLongPtrW(foreign, GWLP_USERDATA) == 0 && ! listener.Running() && MouseRawInputTarget(target, registered) &&
+                      ! registered,
+                  "cross-thread Stop revokes dispatch and registration before returning");
+    MSG message{};
+    while (PeekMessageW(&message, foreign, 0, 0, PM_REMOVE))
+        (void)DispatchMessageW(&message);
+    LOGICON_CHECK(! IsWindow(foreign), "the owner thread destroys the detached window");
     return S_OK;
 }
 
@@ -1490,9 +1512,12 @@ template <typename Predicate> [[nodiscard]] bool WaitUntil(Predicate predicate, 
     const auto cleanup = wil::scope_exit([&]() noexcept
     {
         const RedXePointerEvent cancel{sizeof(cancel), 1, RedXePointerKindMouse, RedXePointerPhaseCancel};
-        (void)interactive->OnPointer(&cancel);
-        (void)widget->SetVisible(FALSE);
-        gpu->OnDeviceLost();
+        if (interactive)
+            (void)interactive->OnPointer(&cancel);
+        if (widget)
+            (void)widget->SetVisible(FALSE);
+        if (gpu)
+            gpu->OnDeviceLost();
         (void)service.OnHostState(&original);
     });
     const RedXeGpuDeviceContext setup{sizeof(setup), device.get(), description.Format, D3D_FEATURE_LEVEL_11_0};
@@ -1735,8 +1760,22 @@ template <typename Predicate> [[nodiscard]] bool WaitUntil(Predicate predicate, 
                   "Cancel did not release the lane's virtual control before the next press");
     LOGICON_CHECK(widget->SetVisible(FALSE) == S_OK, "held monitor hides");
     pointer.phase = RedXePointerPhaseUp;
-    LOGICON_CHECK(interactive->OnPointer(&pointer) == S_OK && interactive->OnPointer(&pointer) == S_FALSE,
-                  "hidden monitor did not release and clear its held control on Up");
+    LOGICON_CHECK(interactive->OnPointer(&pointer) == S_FALSE, "hide released the held control before Up");
+    pointer.phase = RedXePointerPhaseDown;
+    LOGICON_CHECK(widget->SetVisible(TRUE) == S_OK && prepared->Prepare(&preparation) == S_OK && interactive->OnPointer(&pointer) == S_OK &&
+                      WaitUntil([&]() noexcept { return host.actions.load(std::memory_order_relaxed) == actionsBeforePress + 3; }, 2000),
+                  "a new press after hide reaches the lane");
+    interactive.reset();
+    prepared.reset();
+    gpu.reset();
+    widget.reset();
+    LOGICON_CHECK(SUCCEEDED(provider->CreateWidget(Logicon::kMonitorWidgetTypeId, "monitor.draw.recreated", widget.put())) &&
+                      SUCCEEDED(widget.query_to(gpu.put())) && SUCCEEDED(widget.query_to(prepared.put())) && SUCCEEDED(widget.query_to(interactive.put())),
+                  "the monitor can be rebuilt after destruction with a held control");
+    LOGICON_CHECK(gpu->OnDeviceCreated(&setup) == S_OK && widget->SetVisible(TRUE) == S_OK && prepared->Prepare(&preparation) == S_OK &&
+                      interactive->OnPointer(&pointer) == S_OK &&
+                      WaitUntil([&]() noexcept { return host.actions.load(std::memory_order_relaxed) == actionsBeforePress + 4; }, 2000),
+                  "destruction released the virtual control before the new monitor's press");
     LOGICON_CHECK(service.OnHostState(&original) == S_OK &&
                       WaitUntil([&]() noexcept { return diagnostics(&report) == S_OK && report.hostPageIndex == original.pageIndex; }, 2000),
                   "monitor drawing restores the synthetic host state");

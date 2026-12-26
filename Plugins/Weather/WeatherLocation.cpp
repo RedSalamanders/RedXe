@@ -1,4 +1,5 @@
 #include "WeatherLocation.h"
+#include "Plugins/WeatherLocation/LocationPolicy.h"
 #include "WeatherModel.h"
 
 #include <array>
@@ -95,6 +96,8 @@ HRESULT WeatherLocateWithHelper(HANDLE cancelEvent, double& latitude, double& lo
     DWORD exitCode = 0;
     if (! GetExitCodeProcess(process.hProcess, &exitCode))
         return HRESULT_FROM_WIN32(GetLastError());
+    if (exitCode == kWeatherLocationRetryExitCode)
+        return HRESULT_FROM_WIN32(ERROR_RETRY);
     if (exitCode != 0)
         return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
     std::array<char, 128> response{};

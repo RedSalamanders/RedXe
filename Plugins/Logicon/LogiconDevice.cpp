@@ -33,6 +33,8 @@ HRESULT DeviceSession::AttachPort(std::unique_ptr<HidPort> port) noexcept
         return HRESULT_FROM_WIN32(ERROR_TOO_MANY_NAMES);
     }
     _ports[_portCount++] = std::move(port);
+    if (_state == SessionState::Detached)
+        _state = SessionState::Attached;
     return S_OK;
 }
 
@@ -49,8 +51,7 @@ void DeviceSession::Detach() noexcept
     _edges               = ControlEdges{};
     _savedControlCount   = 0;
     _divertedDialButtons = 0;
-    _connected           = false;
-    _restored            = true;
+    _state               = SessionState::Detached;
 }
 
 bool DeviceSession::HasPorts() const noexcept
@@ -60,7 +61,7 @@ bool DeviceSession::HasPorts() const noexcept
 
 bool DeviceSession::Connected() const noexcept
 {
-    return _connected && ! Disconnected();
+    return _state == SessionState::Ready && ! Disconnected();
 }
 
 bool DeviceSession::Disconnected() const noexcept
@@ -397,7 +398,10 @@ HRESULT DeviceSession::Connect(HANDLE stopEvent) noexcept
     {
         return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
     }
-    _connected     = false;
+    if (_state != SessionState::Attached)
+        return E_UNEXPECTED;
+    _state         = SessionState::Negotiating;
+    auto rollback  = wil::scope_exit([this]() noexcept { _state = SessionState::Attached; });
     _role          = DeviceRole::Keypad;
     _features      = DeviceFeatures{};
     _controls      = ControlState{};
@@ -430,8 +434,8 @@ HRESULT DeviceSession::Connect(HANDLE stopEvent) noexcept
     {
         return result;
     }
-    _connected = true;
-    _restored  = false;
+    _state = SessionState::Ready;
+    rollback.release();
     return S_OK;
 }
 
@@ -441,7 +445,10 @@ HRESULT DeviceSession::ConnectDialpad(HANDLE stopEvent, uint32_t buttonMask) noe
     {
         return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
     }
-    _connected           = false;
+    if (_state != SessionState::Attached)
+        return E_UNEXPECTED;
+    _state               = SessionState::Negotiating;
+    auto rollback        = wil::scope_exit([this]() noexcept { _state = SessionState::Attached; });
     _role                = DeviceRole::Dialpad;
     _features            = DeviceFeatures{};
     _controls            = ControlState{};
@@ -450,8 +457,8 @@ HRESULT DeviceSession::ConnectDialpad(HANDLE stopEvent, uint32_t buttonMask) noe
     {
         // Nothing to divert, so no HID++ round trip: the open collection still reports a disconnect.
         _savedControlCount = 0;
-        _connected         = true;
-        _restored          = false;
+        _state             = SessionState::Ready;
+        rollback.release();
         return S_OK;
     }
     HRESULT result = ResolveFeature(kFeatureReprogControls, stopEvent, _features.reprogControls);
@@ -476,8 +483,8 @@ HRESULT DeviceSession::ConnectDialpad(HANDLE stopEvent, uint32_t buttonMask) noe
         return result;
     }
     _divertedDialButtons = buttonMask & ((1U << kDialpadButtonCount) - 1U);
-    _connected           = true;
-    _restored            = false;
+    _state               = SessionState::Ready;
+    rollback.release();
     return S_OK;
 }
 
@@ -488,6 +495,13 @@ HRESULT DeviceSession::DivertControls(const uint16_t* controls, uint32_t count, 
         return E_INVALIDARG;
     }
     _savedControlCount = 0;
+    auto rollback      = wil::scope_exit([this]() noexcept
+    {
+        // A set command can reach the device even if its acknowledgement never reaches us. A signaled stop
+        // event must not skip the attempt to undo it. RestoreControls stops at the first unanswered command.
+        bool answering = ! Disconnected();
+        (void)RestoreControls(nullptr, answering);
+    });
     std::array<uint8_t, kInputBufferBytes> buffer{};
     for (uint32_t index = 0; index < count; ++index)
     {
@@ -519,18 +533,13 @@ HRESULT DeviceSession::DivertControls(const uint16_t* controls, uint32_t count, 
             return result;
         }
     }
+    rollback.release();
     return S_OK;
 }
 
-HRESULT DeviceSession::Restore(HANDLE stopEvent, bool resetToLogo) noexcept
+HRESULT DeviceSession::RestoreControls(HANDLE stopEvent, bool& answering) noexcept
 {
-    if (_restored || _portCount == 0 || Disconnected())
-    {
-        _restored = true;
-        return S_OK;
-    }
-    HRESULT first  = S_OK;
-    bool answering = true;
+    HRESULT first = S_OK;
     std::array<uint8_t, kInputBufferBytes> buffer{};
     for (uint32_t index = 0; answering && index < _savedControlCount; ++index)
     {
@@ -552,6 +561,17 @@ HRESULT DeviceSession::Restore(HANDLE stopEvent, bool resetToLogo) noexcept
         // device gone means the rest would only wait as long again, which would push the lane past its drain budget.
         answering = SUCCEEDED(result) || response.error;
     }
+    _savedControlCount = 0;
+    return first;
+}
+
+HRESULT DeviceSession::Restore(HANDLE stopEvent, bool resetToLogo) noexcept
+{
+    if (_state != SessionState::Ready)
+        return S_OK;
+    _state         = SessionState::Attached;
+    bool answering = ! Disconnected();
+    HRESULT first  = RestoreControls(stopEvent, answering);
     if (resetToLogo && answering)
     {
         HidPort* port = PortForFeature(0x03);
@@ -566,14 +586,13 @@ HRESULT DeviceSession::Restore(HANDLE stopEvent, bool resetToLogo) noexcept
             }
         }
     }
-    _restored  = true;
-    _connected = false;
+    _divertedDialButtons = 0;
     return first;
 }
 
 HRESULT DeviceSession::SetBrightness(uint32_t percent, HANDLE stopEvent) noexcept
 {
-    if (! _connected)
+    if (_state != SessionState::Ready)
     {
         return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
     }
@@ -592,7 +611,7 @@ HRESULT DeviceSession::SetBrightness(uint32_t percent, HANDLE stopEvent) noexcep
 
 HRESULT DeviceSession::WriteImage(const ImageRegion& region, const uint8_t* jpeg, uint32_t bytes, bool deferUpdate, HANDLE stopEvent) noexcept
 {
-    if (! _connected)
+    if (_state != SessionState::Ready)
     {
         return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
     }

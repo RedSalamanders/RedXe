@@ -30,11 +30,15 @@ The native ABI and host services are owned by `Plugins_API.md`. Resource require
 - Weather.dll and RedXe.exe MUST NOT link or activate WinRT geolocation or load LocationAPI. The helper exits after
   one result. The parent blocks on completion/cancellation with a 20-second timeout, terminating and joining only its
   owned helper when cancelled/timed out. No location thread, timer, or continuous subscription remains.
-- Cache only coordinates/city/country per widget; reuse them on forecast refresh. Failed discovery is not repeatedly
-  relaunched during that widget's lifetime. Cancellation permits another visible attempt. Never use a Windows country
-  centroid as a city or infer a city from locale/timezone. Do not call an external IP-geolocation service. Reverse-
-  geocode coordinates; if that fails, retain coordinates rather than inventing a city.
-- Persist `location` (city plus country, or coordinates when reverse lookup fails) and `locationMode: "manual"` through
+- Cache only coordinates/city/country per widget and reuse them on forecast refresh. Transient discovery failures
+  such as a timeout or temporary provider unavailability permit at most three helper attempts in the widget lifetime,
+  at existing visible network-work opportunities. Exhausted or definitive failures end discovery. Cancellation does
+  not use an attempt. Never use a Windows country centroid as a city or infer a city from locale/timezone. Do not call
+  an external IP-geolocation service.
+- Once Windows returns a usable fix, forecast requests use those coordinates while reverse geocoding is pending.
+  Keep the fix in memory and make up to three city lookups on normal forecast refreshes. Cancellation does not use
+  an attempt. Persist `location` (city plus country when available, or coordinates after the city lookup budget is
+  exhausted) and `locationMode: "manual"` through
   the optional host settings queue. The UI thread commits the copy; `CollectPersistentSettings` retains fallback for
   page teardown/exit. The plugin never writes settings files. Configured locations and units are never overwritten.
   Defaults remain empty/automatic, Celsius and km/h; machine-specific Paris belongs only in the user's settings.
@@ -136,7 +140,8 @@ The native ABI and host services are owned by `Plugins_API.md`. Resource require
   cached cropped rectangles. Clear reused atlas cells. Render creates no fonts, textures, heap allocations or I/O.
   The shared one-MiB CPU atlas is acquired with the first GPU user and freed at the last GPU release, including
   device loss; cold widget construction and failed initial construction retain no CPU atlas allocation. A remaining
-  user keeps it, and re-acquisition preserves the same icon, hero-twin and Unicode rasterization.
+  user keeps it. Repeated creation for the same device keeps one lease per widget. A device replacement builds a
+  complete GPU set before publishing and preserves the existing atlas, and cannot replace a sibling's device.
 - Network delivery updates only the latest bounded CPU snapshot. The optional `IRedXePreparedGpuWidget::Prepare`
   freezes the paint snapshot on the UI thread before tile/raised drawing; a later delivery is used by the next
   preparation. One extra 9,904-byte paint snapshot per widget plus bounded revision/phase bookkeeping is accepted
@@ -145,8 +150,10 @@ The native ABI and host services are owned by `Plugins_API.md`. Resource require
   All font owners release before drawing, including failure. Changed 48×48 cells upload 2,304 bytes each at their
   stored atlas coordinates; the reserved 96 px icons and hero twins remain unchanged. Dynamic label capacity
   recycles complete 48 px rows above the reserved twins; reaching that boundary MUST NOT stop caching subsequent
-  labels or overwrite the 96 px reserve. The CPU/GPU atlas remains one MiB each. Clean preparation returns
-  `S_FALSE` without allocation, rasterization or upload. Failed preparation suppresses drawing and input and MUST
+  labels or overwrite the 96 px reserve. Successful slot reuse advances the shared eviction epoch. On its next
+  Prepare, a sibling with an older epoch checks the glyphs required by its snapshot again. The CPU/GPU atlas remains
+  one MiB each. Clean preparation returns `S_FALSE` without allocation, rasterization or upload.
+  Failed preparation suppresses drawing and input and MUST
   NOT automatically retry unchanged data/extents; a new snapshot, changed extent or device recreation permits
   recovery. Network cadence, stale attribution and cancellation retain their existing behavior.
 - Text rasterizes once into 48 px cells. Condition icons and the header temperature glyphs (digits, sign, degree,

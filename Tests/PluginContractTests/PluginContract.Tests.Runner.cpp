@@ -250,6 +250,8 @@ template <typename Function> [[nodiscard]] Function ResolveFunction(HMODULE modu
     return StringCchCatW(separator + 1, path.size() - prefixLength, moduleName);
 }
 
+[[nodiscard]] HRESULT ValidateTriangleSibling(IRedXeWidgetProvider& provider, IRedXeGpuWidget& first) noexcept;
+
 [[nodiscard]] HRESULT RunContractTests() noexcept
 {
     std::array<wchar_t, 1024> path{};
@@ -463,7 +465,7 @@ template <typename Function> [[nodiscard]] Function ResolveFunction(HMODULE modu
     }
     gpuWidget->OnDeviceLost();
 
-    return S_OK;
+    return ValidateTriangleSibling(*provider, *gpuWidget);
 }
 
 [[nodiscard]] HRESULT RunWindowPluginContractTests() noexcept
@@ -623,6 +625,17 @@ template <typename Function> [[nodiscard]] Function ResolveFunction(HMODULE modu
     {
         return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     }
+    windowWidget->Detach();
+
+    const DWORD gdiBefore = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    result                = windowWidget->Attach(&attach);
+    const HWND child      = GetWindow(container.get(), GW_CHILD);
+    if (FAILED(result) || ! child || GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) <= gdiBefore)
+        return FAILED(result) ? result : E_FAIL;
+    (void)container.release(); // Windows destroys both descendants with the parent.
+    parent.reset();
+    if (IsWindow(child) || GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) != gdiBefore || widget->SetVisible(TRUE) != E_UNEXPECTED)
+        return E_FAIL;
     windowWidget->Detach();
 
     // The host keeps modules mapped; preserve that policy for this registered-window-class fixture.
@@ -834,6 +847,29 @@ struct MatrixRenderTarget final
     {
         return E_FAIL;
     }
+}
+
+[[nodiscard]] HRESULT ValidateTriangleSibling(IRedXeWidgetProvider& provider, IRedXeGpuWidget& first) noexcept
+{
+    MatrixRenderTarget target;
+    HRESULT result = CreateMatrixRenderTarget(160, 160, target);
+    if (FAILED(result))
+        return result;
+    wil::com_ptr_nothrow<IRedXeWidget> widget;
+    wil::com_ptr_nothrow<IRedXeGpuWidget> sibling;
+    result = provider.CreateWidget(kWidgetTypeId, "contract.triangle.sibling", widget.put());
+    if (FAILED(result) || FAILED(widget.query_to(sibling.put())))
+        return FAILED(result) ? result : E_NOINTERFACE;
+    const RedXeGpuDeviceContext created{sizeof(created), target.device.get(), DXGI_FORMAT_R8G8B8A8_UNORM, target.featureLevel};
+    if (FAILED(result = first.OnDeviceCreated(&created)) || FAILED(result = first.OnDeviceCreated(&created)) ||
+        FAILED(result = sibling->OnDeviceCreated(&created)))
+        return result;
+    first.OnDeviceLost();
+    first.OnDeviceLost();
+    std::vector<uint8_t> pixels;
+    result = RenderMatrixFrame(*sibling, target, 1.0f, pixels);
+    sibling->OnDeviceLost();
+    return result;
 }
 
 [[nodiscard]] HRESULT ValidateAllocationFreeMatrixRender(IRedXeGpuWidget& widget, MatrixRenderTarget& target) noexcept
@@ -1253,6 +1289,47 @@ struct MatrixRenderTarget final
     return FAILED(result) || first == differentSeedPixels ? (FAILED(result) ? result : HRESULT_FROM_WIN32(ERROR_INVALID_DATA)) : S_OK;
 }
 
+[[nodiscard]] HRESULT ValidateMatrixBloomRecovery(RedXeCreateFn create) noexcept
+{
+    MatrixRenderTarget target;
+    HRESULT result = CreateMatrixRenderTarget(320, 180, target);
+    if (FAILED(result))
+        return result;
+    wil::com_ptr_nothrow<IRedXeWidgetProvider> provider;
+    wil::com_ptr_nothrow<IRedXeWidget> widget;
+    wil::com_ptr_nothrow<IRedXeGpuWidget> gpu;
+    if (FAILED(result = CreateMatrixProvider(create, kDefaultMatrixConfiguration, provider)) || FAILED(result = CreateMatrixWidget(*provider, widget, gpu)))
+        return result;
+    const RedXeGpuDeviceContext created{sizeof(created), target.device.get(), DXGI_FORMAT_R8G8B8A8_UNORM, target.featureLevel};
+    const RedXeGpuTargetSizeContext tooLarge{sizeof(tooLarge), D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION * 4U + 1U, target.height, 96};
+    const RedXeGpuTargetSizeContext validSize{sizeof(validSize), target.width, target.height, 96};
+    std::vector<uint8_t> before, after;
+    const HRESULT staged              = gpu->OnTargetSizeChanged(&tooLarge);
+    const HRESULT refused             = gpu->OnDeviceCreated(&created);
+    const HRESULT renderWithoutDevice = RenderMatrixFrame(*gpu, target, 1.0f, before);
+    if (FAILED(staged) || refused != E_INVALIDARG || renderWithoutDevice != E_UNEXPECTED)
+    {
+        std::wprintf(L"Matrix Rain bloom rollback: staged=0x%08X created=0x%08X render=0x%08X\n",
+                     static_cast<unsigned>(staged),
+                     static_cast<unsigned>(refused),
+                     static_cast<unsigned>(renderWithoutDevice));
+        return E_FAIL;
+    }
+    if (FAILED(result = gpu->OnTargetSizeChanged(&validSize)) || FAILED(result = gpu->OnDeviceCreated(&created)) ||
+        FAILED(result = RenderMatrixFrame(*gpu, target, 1.0f, before)))
+        return result;
+    gpu->OnDeviceLost();
+    if (FAILED(result = gpu->OnDeviceCreated(&created)) || FAILED(result = RenderMatrixFrame(*gpu, target, 1.0f, after)))
+        return result;
+    gpu->OnDeviceLost();
+    if (before != after)
+    {
+        std::wprintf(L"Matrix Rain lost its accepted bloom extent during device recreation.\n");
+        return E_FAIL;
+    }
+    return S_OK;
+}
+
 [[nodiscard]] HRESULT RunMatrixRainContractTests() noexcept
 {
     const bool compilerWasLoaded    = GetModuleHandleW(L"d3dcompiler_47.dll") != nullptr;
@@ -1330,7 +1407,8 @@ struct MatrixRenderTarget final
     {
         return result;
     }
-    return ValidateMatrixRendering(create);
+    result = ValidateMatrixRendering(create);
+    return FAILED(result) ? result : ValidateMatrixBloomRecovery(create);
 }
 
 constexpr std::string_view kDefaultShadersConfiguration =
@@ -1746,6 +1824,13 @@ constexpr std::string_view kDefaultShadersConfiguration =
                 std::wprintf(L"5H4D3R5 slideshow at %.1f s showed index %u frame %u.\n", elapsed, diagnostics.lastShaderIndex, diagnostics.lastShaderFrame);
                 return FAILED(result) ? result : HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
             }
+            const uint32_t firstPass = diagnostics.lastShaderFrame;
+            result                   = RenderMatrixFrame(*gpuWidget, target, elapsed, pixels);
+            if (FAILED(result) || FAILED(ReadShadersDiagnostics(module, diagnostics)) || diagnostics.lastShaderFrame != firstPass)
+            {
+                std::wprintf(L"5H4D3R5 advanced the shader frame twice at %.1f s.\n", elapsed);
+                return E_FAIL;
+            }
         }
         // At the very start and at each change the picture fades from the dashboard background, so the first
         // frame of a cycle is that background.
@@ -1956,6 +2041,9 @@ constexpr std::string_view kDefaultShadersConfiguration =
         }
         gpuWidget->OnDeviceLost();
         gpuWidget->OnDeviceLost();
+        result = RenderMatrixFrame(*siblingGpu, smallTarget, 3.0f, pixels);
+        if (FAILED(result) || ! HasAtLeastTwoColors(pixels))
+            return FAILED(result) ? result : E_FAIL;
         siblingGpu->OnDeviceLost();
         result = ReadShadersDiagnostics(module, diagnostics);
         if (FAILED(result) || diagnostics.liveSharedResourceSetCount != 0)
@@ -1968,17 +2056,7 @@ constexpr std::string_view kDefaultShadersConfiguration =
             DXGI_FORMAT_R8G8B8A8_UNORM,
             smallTarget.featureLevel,
         };
-        const RedXeGpuTargetSizeContext sizeContext{
-            sizeof(RedXeGpuTargetSizeContext),
-            smallTarget.width,
-            smallTarget.height,
-            USER_DEFAULT_SCREEN_DPI,
-        };
         result = gpuWidget->OnDeviceCreated(&deviceContext);
-        if (SUCCEEDED(result))
-        {
-            result = gpuWidget->OnTargetSizeChanged(&sizeContext);
-        }
         if (SUCCEEDED(result))
         {
             result = RenderMatrixFrame(*gpuWidget, smallTarget, 3.0f, pixels);

@@ -4,14 +4,18 @@
 #include <cstring>
 #include <cwchar>
 #include <cwctype>
+#include <wil/resource.h>
 
 namespace Logicon
 {
 namespace
 {
-constexpr wchar_t kClassName[]       = L"RedXe.Logicon.RawInput";
-constexpr USHORT kGenericDesktopPage = 0x01;
-constexpr USHORT kMouseUsage         = 0x02;
+constexpr wchar_t kClassName[]        = L"RedXe.Logicon.RawInput";
+constexpr USHORT kGenericDesktopPage  = 0x01;
+constexpr USHORT kMouseUsage          = 0x02;
+constexpr UINT kDestroyDetachedWindow = WM_APP + 0x4C;
+// Serializes dispatch through GWLP_USERDATA with detachment from a non-owner thread.
+SRWLOCK g_windowDispatchLock = SRWLOCK_INIT;
 // Messages one Pump dispatches before the lane returns to its wait.
 constexpr uint32_t kPumpMessages = 256;
 // Messages Stop dispatches before it gives up on a queue that never empties; above a thread's default quota of 10,000
@@ -132,12 +136,30 @@ LRESULT CALLBACK RawWheelListener::Procedure(HWND window, UINT message, WPARAM w
     }
     else if (message == WM_INPUT)
     {
-        auto* listener = reinterpret_cast<RawWheelListener*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        const auto lock = wil::AcquireSRWLockExclusive(&g_windowDispatchLock);
+        auto* listener  = reinterpret_cast<RawWheelListener*>(GetWindowLongPtrW(window, GWLP_USERDATA));
         if (listener)
         {
             listener->HandleInput(reinterpret_cast<HRAWINPUT>(lParam));
         }
         // WM_INPUT must reach DefWindowProc so the system releases the packet.
+    }
+    else if (message == WM_NCDESTROY)
+    {
+        const auto lock = wil::AcquireSRWLockExclusive(&g_windowDispatchLock);
+        auto* listener  = reinterpret_cast<RawWheelListener*>(SetWindowLongPtrW(window, GWLP_USERDATA, 0));
+        if (listener && listener->_window == window)
+        {
+            listener->UnregisterSink();
+            listener->_window = nullptr;
+        }
+    }
+    else if (message == kDestroyDetachedWindow && ! GetWindowLongPtrW(window, GWLP_USERDATA))
+    {
+        auto module = reinterpret_cast<HMODULE>(GetWindowLongPtrW(window, GWLP_HINSTANCE));
+        if (DestroyWindow(window) && wParam != 0)
+            (void)UnregisterClassW(kClassName, module);
+        return 0;
     }
     return DefWindowProcW(window, message, wParam, lParam);
 }
@@ -168,14 +190,12 @@ HRESULT RawWheelListener::Start(uint16_t vendorId, uint16_t productId) noexcept
     windowClass.lpfnWndProc   = &RawWheelListener::Procedure;
     windowClass.hInstance     = _module;
     windowClass.lpszClassName = kClassName;
-    if (RegisterClassExW(&windowClass) != 0)
-    {
-        _classRegistered = true;
-    }
-    else if (GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+    if (RegisterClassExW(&windowClass) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
     {
         return HRESULT_FROM_WIN32(GetLastError());
     }
+    // A previous detached window can still own the same class. The last window to close unregisters it.
+    _classRegistered = true;
     // A hidden top-level window rather than a message-only one: raw input is not delivered to HWND_MESSAGE children.
     _window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kClassName, L"Logicon raw input", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, _module, this);
     if (! _window)
@@ -203,7 +223,7 @@ HRESULT RawWheelListener::Start(uint16_t vendorId, uint16_t productId) noexcept
     return S_OK;
 }
 
-void RawWheelListener::Stop() noexcept
+void RawWheelListener::UnregisterSink() noexcept
 {
     if (_sinkRegistered)
     {
@@ -220,18 +240,43 @@ void RawWheelListener::Stop() noexcept
         }
         _sinkRegistered = false;
     }
-    if (_window)
+}
+
+void RawWheelListener::Stop() noexcept
+{
+    HWND window         = nullptr;
+    bool onWindowThread = false;
+    {
+        const auto lock = wil::AcquireSRWLockExclusive(&g_windowDispatchLock);
+        window          = _window;
+        UnregisterSink();
+        if (window)
+        {
+            onWindowThread = GetWindowThreadProcessId(window, nullptr) == GetCurrentThreadId();
+            if (! onWindowThread)
+            {
+                (void)SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+                _window = nullptr;
+            }
+        }
+    }
+    if (window && onWindowThread)
     {
         // Packets queued before the removal stay in this thread's queue, and the lane's wait stops watching the queue
         // once the sink is gone: dispatch all of them while the window still exists, so each WM_INPUT reaches
-        // Procedure and DefWindowProc, and only then destroy it. Only the lane thread that created the window owns that
-        // queue and can destroy the window; any other caller leaves both alone rather than draining its own queue.
-        if (GetWindowThreadProcessId(_window, nullptr) == GetCurrentThreadId())
-        {
-            Dispatch(kStopDrainMessages);
-            (void)DestroyWindow(_window);
-        }
-        _window = nullptr;
+        // Procedure and DefWindowProc, and only then destroy it.
+        Dispatch(kStopDrainMessages);
+        if (_window == window)
+            (void)DestroyWindow(window);
+    }
+    else if (window)
+    {
+        // The listener has already been detached. The owning thread can finish even after the caller returns.
+        const WPARAM unregisterClass = _classRegistered ? 1U : 0U;
+        if (PostMessageW(window, kDestroyDetachedWindow, unregisterClass, 0))
+            _classRegistered = false;
+        else
+            (void)SendMessageTimeoutW(window, kDestroyDetachedWindow, unregisterClass, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 250, nullptr);
     }
     if (_classRegistered)
     {

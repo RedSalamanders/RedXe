@@ -142,6 +142,14 @@ public:
 
     [[nodiscard]] HRESULT Initialize(ID3D11Device* device) noexcept;
     void Reset() noexcept;
+    [[nodiscard]] bool UsesDevice(ID3D11Device* device) const noexcept
+    {
+        return _deviceIdentity == device;
+    }
+    [[nodiscard]] uint64_t EvictionEpoch() const noexcept
+    {
+        return _evictionEpoch;
+    }
     [[nodiscard]] uint32_t CpuAtlasBytes() const noexcept
     {
         return _atlasPixels ? kWeatherAtlasSize * kWeatherAtlasSize : 0;
@@ -205,10 +213,11 @@ private:
     uint32_t _glyphCount       = 0;
     uint32_t _staticGlyphCount = 0;
     uint32_t _dynamicCursor    = 0;
+    uint64_t _evictionEpoch    = 0;
     std::bitset<kWeatherGlyphCapacity> _dirtyGlyphs{};
 };
 
-[[nodiscard]] HRESULT WeatherGpuAcquire(ID3D11Device* device) noexcept;
+[[nodiscard]] HRESULT WeatherGpuAcquire(ID3D11Device* device, bool alreadyHeld) noexcept;
 void WeatherGpuRelease() noexcept;
 #if defined(ENABLE_TESTS)
 // Private test accounting includes the reusable CPU atlas, independently of context-held GPU bindings.

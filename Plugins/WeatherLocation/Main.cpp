@@ -147,10 +147,14 @@ int wmain(int argc, wchar_t** argv) noexcept
                 test.successfulSource = WeatherLocationSource::WindowsDefault;
             else if (std::wcscmp(argv[1], L"--test-unavailable") == 0)
                 test.unavailable = true;
+            else if (std::wcscmp(argv[1], L"--test-transient") == 0)
+                return static_cast<int>(kWeatherLocationRetryExitCode);
             else if (std::wcscmp(argv[1], L"--test-result") != 0)
                 return 1;
             result = WeatherResolveLocation(ReadTestPosition, &test, now, position);
         }
+        if (WeatherLocationCanRetry(result))
+            return static_cast<int>(kWeatherLocationRetryExitCode);
         if (FAILED(result))
             return 1;
         char text[96]{};

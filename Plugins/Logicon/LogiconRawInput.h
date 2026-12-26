@@ -49,11 +49,12 @@ public:
     RawWheelListener(const RawWheelListener&)            = delete;
     RawWheelListener& operator=(const RawWheelListener&) = delete;
 
-    // Creates the hidden window on the calling thread and registers it as a mouse input sink. Pump, Wait, and Stop
-    // must run on that same thread.
+    // Creates the hidden window on the calling thread and registers it as a mouse input sink. Pump and Wait
+    // belong to that thread.
     [[nodiscard]] HRESULT Start(uint16_t vendorId, uint16_t productId) noexcept;
     // Unregisters the sink, dispatches every message queued on the thread while the window still exists (until
-    // PeekMessage finds none, at most 16384), then destroys the window and clears the state.
+    // PeekMessage finds none, at most 16384), then destroys the window and clears the state. If called after lane
+    // access ceases on another thread, detaches the listener and hands window destruction to the owning thread.
     void Stop() noexcept;
     [[nodiscard]] bool Running() const noexcept;
     // Dispatches at most 256 queued messages of the calling thread, window or not. Returns true when a matched
@@ -83,6 +84,7 @@ private:
     };
 
     static LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) noexcept;
+    void UnregisterSink() noexcept;
     // Dispatches the calling thread's queued messages until none is left, WM_QUIT is taken, or limit were dispatched.
     void Dispatch(uint32_t limit) noexcept;
     void HandleInput(HRAWINPUT input) noexcept;

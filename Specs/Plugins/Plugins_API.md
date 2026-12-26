@@ -921,7 +921,8 @@ ID `rotating-triangle`, publishes closed `{}` settings and defaults, and exposes
 
 The DLL owns its triangle geometry, build-time HLSL source and embedded shader bytecode, immutable vertex buffer,
 shared constant buffer, animation, aspect correction, and color selection. It does not link or load the runtime shader
-compiler. Shared device resources live once per provider rather than once per widget instance. The Debug first page
+compiler. Each attached widget owns one lease on its provider's shared device resources. The last lease releases
+them. The Debug first page
 uses two independent instances. The Release gallery references the plugin, so static discovery maps its DLL at load,
 but the first-page runtime creates no Triangle provider, widget, or device resource.
 
@@ -930,7 +931,9 @@ publishes closed `{}` settings and defaults, and exposes sibling `IRedXeWindowWi
 interfaces. Its raised extent is quarter. The plugin creates one child window,
 caches a resize-owned 32-bit DIB and GDI
 objects, paints a double-buffered Xenon orbit at 30 FPS while visible, and kills its timer while hidden or detached.
-Painting performs no heap allocation and creates no GDI objects.
+Size and DPI changes stage resources before replacing the drawing set. `WM_NCDESTROY` restores the DC's selected
+bitmap and releases the drawing set, including when a parent window destroys the child. Painting performs no heap
+allocation and creates no GDI objects.
 
 The host has one compile-time bundled module catalog and one widget projection. The module catalog binds every bundled
 plugin ID, including `builtin.system-data`, to its DLL. Plugin IDs stay unique; several catalog rows MAY share one
@@ -992,8 +995,9 @@ resolution-dependent resources: `OnTargetSizeChanged` sizes them to a quarter of
 into the sub-rectangle it needs, and a frame the targets cannot hold skips the bloom rather than allocating. The CPU
 performs no per-column or per-glyph simulation. Submitted glyphs are bounded at 65,536; density
 reduces both visible columns and submitted instances. The callback performs no heap allocation, synchronization, I/O,
-texture upload, or shader/font work. `OnDeviceCreated` builds the complete provider resource set transactionally and
-`OnDeviceLost` releases it idempotently.
+texture upload, or shader/font work. `OnDeviceCreated` builds the complete provider resource set transactionally,
+including bloom targets for the last accepted viewport. `OnDeviceLost` releases GPU owners idempotently and keeps
+that viewport for recreation.
 
 `Plugins/5H4D3R5` is the bundled GPU plugin that draws a fixed catalog of full-screen shaders and demos. It exposes
 settings-visible plugin ID `builtin.5h4d3r5`, internally maps it to type ID `5h4d3r5`, publishes its complete
@@ -1032,7 +1036,7 @@ double-activate raise keeps working on those tiles. `OnPointer` allocates nothin
 Device resources are split so siblings share what is immutable: the vertex shader, nineteen pixel shaders, the blit
 shader, three samplers, the pipeline states, Heartfelt's procedural 512×512 mipmapped background (generated once
 per device on the CPU, never from `Render`), and each entry's lookup tables belong to the provider and are built by
-the first `OnDeviceCreated` for a device and released by any `OnDeviceLost`; the 96-byte dynamic constant buffer,
+the first `OnDeviceCreated` for a device. The last attached widget releases them. The 96-byte dynamic constant buffer,
 the offscreen color texture, and two `R32G32B32A32_FLOAT` feedback buffers belong to each widget. An entry MAY
 declare up to two lookup-table passes (fixed-size `R32G32B32A32_FLOAT` textures; Sky Atmosphere's transmittance
 256×64 and multiple scattering 32×32) but not together with a feedback buffer; their textures are created at device
@@ -1046,13 +1050,16 @@ or draw them again. A
 shader reads a channel through `texture()` (mipmapped sample) or `textureLod()` (explicit level); inside a loop of
 varying trip count it MUST use `textureLod()`. `OnTargetSizeChanged` sizes the offscreen
 texture and the feedback buffers to the largest viewport times `renderScalePercent` (offscreen only below 100 %;
-feedback buffers only when the configuration can reach a feedback port) and rebuilds them transactionally. A
+feedback buffers only when the configuration can reach a feedback port) and rebuilds them transactionally. Device
+recreation restores the last accepted size. Failure during device setup releases the widget's lease. A
 non-zero `Render` binds every pipeline state it uses, takes references to the host render target and viewport,
-runs the feedback pass (feedback ports only, once per presented `elapsedSeconds` at the buffer size, ping-pong),
+runs the feedback pass (feedback ports only, once per distinct `elapsedSeconds` at the buffer size, ping-pong),
 runs the image pass into the top-left `viewport × scale` region of the offscreen texture or straight into the host
 target at 100 %, restores the host target and viewport, and blits with a half-texel-clamped sample rectangle. Each
 pass is one three-vertex draw and one constant-buffer map/unmap; `Render` performs no heap allocation, I/O, or
-logging. Shader `fragCoord` follows Shadertoy: pixel coordinates of the pass with y up and centers at .5,
+logging. The shader frame number advances once per distinct elapsed timestamp across tile and raised draws. A new
+slideshow cycle resets the frame number and feedback history before simulation. Shader `fragCoord` follows Shadertoy:
+pixel coordinates of the pass with y up and centers at .5,
 computed from `SV_Position` minus the viewport origin, so a negative swipe origin draws correctly; channel reads
 flip V. The image entry clamps to the displayable range before the fade; a feedback pass stores raw values.
 
@@ -1552,7 +1559,11 @@ through DirectWrite (`Common/Actions/GlyphIcon.cpp`) into the same 256×256 slic
 binding draws the `Warning` glyph, `png:` via WIC (PNG container only, long edge capped at 256),
 else `IExtractIconW` 256, else `IShellItemImageFactory::GetImage` 256 with `SIIGBF_BIGGERSIZEOK`, else
 `SHGFI_SYSICONINDEX` plus `IImageList::GetIcon` from `SHIL_JUMBO` then XL/LARGE/SMALL. Never `SHGFI_ICON`. Jumbo
-padding is trimmed. Device loss keeps CPU BGRA and re-uploads without a second shell extract.
+padding is trimmed. Device loss keeps CPU BGRA and re-uploads at device setup without a second shell extract.
+If setup acquires a usable device but the icon upload fails, the next visible preparation retries the upload.
+One lease per attached widget keeps the provider's shared pipeline alive until its last user detaches. The widget
+reports Ready only after the current content uploads. A failed icon upload leaves preparation eligible to retry
+after a visibility, geometry, content or device change.
 The `IExtractIconW` call requests only its consumed large 256-pixel output: `phiconSmall` is null and the high word
 of `nIconSize` is zero. The large handle enters WIL ownership before checking the extraction result, including a
 handler that supplies a handle with `S_FALSE` or failure. An unsuccessful or null result continues through the
@@ -1684,7 +1695,8 @@ tap on a dot changes the launcher page and MUST NOT launch. A swipe follows the 
 and draws the outgoing and incoming icon pages in the existing instanced draw by sliding instance-rect x positions; dots
 stay pinned to the bottom strip. On release, a short ease-out cubic settle (140–280 ms, presentation-paced
 `RequestFrame` from `Render`) commits when distance or flick matches the host page-pan thresholds, otherwise snaps
-back. A dot tap MUST slide to that page rather than teleport, in the same direction a swipe to it would: the
+back. A tap that interrupts settling resumes settling on release, so the grid returns to a clickable position.
+A dot tap MUST slide to that page rather than teleport, in the same direction a swipe to it would: the
 target page enters from the right when moving forward and from the left when moving back. A mouse wheel pages the
 same way, one launcher page per whole detent on either axis (wheel down or tilt right forward; a fraction is
 accepted without paging). A launcher with page dots keeps every wheel sample, including at its first or last page

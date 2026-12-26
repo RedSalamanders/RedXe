@@ -1594,17 +1594,19 @@ private:
 class LauncherDeviceResources final
 {
 public:
-    [[nodiscard]] HRESULT Initialize(ID3D11Device* device) noexcept
+    [[nodiscard]] HRESULT Acquire(ID3D11Device* device) noexcept
     {
         if (! device)
         {
             return E_POINTER;
         }
-        if (_deviceIdentity == device && _vertexShader)
+        if (_users != 0)
         {
+            if (_deviceIdentity != device)
+                return E_UNEXPECTED;
+            ++_users;
             return S_OK;
         }
-        Reset();
         wil::com_ptr_nothrow<ID3D11VertexShader> vertexShader;
         HRESULT result = device->CreateVertexShader(g_LauncherVertexShader, sizeof(g_LauncherVertexShader), nullptr, vertexShader.put());
         if (FAILED(result))
@@ -1668,11 +1670,14 @@ public:
         _blend          = std::move(blend);
         _rasterizer     = std::move(rasterizer);
         _depth          = std::move(depth);
+        _users          = 1;
         return S_OK;
     }
 
-    void Reset() noexcept
+    void Release() noexcept
     {
+        if (--_users != 0)
+            return;
         _depth.reset();
         _rasterizer.reset();
         _blend.reset();
@@ -1761,6 +1766,7 @@ public:
 
 private:
     ID3D11Device* _deviceIdentity = nullptr;
+    uint32_t _users               = 0;
     wil::com_ptr_nothrow<ID3D11VertexShader> _vertexShader;
     wil::com_ptr_nothrow<ID3D11PixelShader> _pixelShader;
     wil::com_ptr_nothrow<ID3D11SamplerState> _sampler;
@@ -2007,6 +2013,7 @@ public:
     ~LauncherWidget()
     {
         CancelConstruction();
+        OnDeviceLost();
         if (_constructionLifetime)
             _constructionLifetime->owner = nullptr;
 #if defined(ENABLE_TESTS)
@@ -2021,9 +2028,8 @@ public:
         {
             CancelConstruction();
             _launchActive = false;
-            _pointerDown  = false;
-            _pagePan      = false;
-            StopPageSettle(true);
+            _slidePx      = 0;
+            StopPageSettle();
             return S_OK;
         }
         if (! StartConstruction())
@@ -2035,10 +2041,14 @@ public:
     {
         if (! state)
             return E_POINTER;
-        *state = _constructionPending                                     ? RedXeConstructionStatePending
-                 : _constructionFailed || _iconsPreparationFailed         ? RedXeConstructionStateUnavailable
-                 : _iconsDirty || _invalidImportedIcons || ! _deviceReady ? RedXeConstructionStateNeedsPreparation
-                                                                          : RedXeConstructionStateReady;
+        switch (_contentState)
+        {
+            case ContentState::Constructing: *state = RedXeConstructionStatePending; break;
+            case ContentState::ConstructionFailed:
+            case ContentState::PreparationFailed: *state = RedXeConstructionStateUnavailable; break;
+            case ContentState::NeedsPreparation: *state = RedXeConstructionStateNeedsPreparation; break;
+            case ContentState::Ready: *state = RedXeConstructionStateReady; break;
+        }
         return S_OK;
     }
 
@@ -2090,7 +2100,10 @@ public:
         {
             return E_INVALIDARG;
         }
-        HRESULT result = _resources->Initialize(context->device);
+        if (_device == context->device)
+            return S_OK;
+        OnDeviceLost();
+        HRESULT result = _resources->Acquire(context->device);
         if (FAILED(result))
         {
             return result;
@@ -2098,26 +2111,32 @@ public:
         result = _gpu.Initialize(context->device);
         if (FAILED(result))
         {
+            _resources->Release();
             return result;
         }
         _device = context->device;
-        wil::com_ptr_nothrow<ID3D11DeviceContext> immediate;
-        context->device->GetImmediateContext(immediate.put());
-        result                  = _gpu.UploadIcons(immediate.get(), _display);
-        _deviceReady            = SUCCEEDED(result);
-        _iconsDirty             = FAILED(result);
-        _iconsPreparationFailed = false;
-        return result;
+        if (_contentState == ContentState::NeedsPreparation && _invalidImportedIcons == 0)
+        {
+            // The host can render the current grid while hidden during setup. If its upload fails, keep the
+            // initialized device and leave the grid pending for the next visible preparation.
+            if (SUCCEEDED(UploadDisplayIcons()))
+                _contentState = ContentState::Ready;
+            else if (const HRESULT removed = _device->GetDeviceRemovedReason(); FAILED(removed))
+            {
+                OnDeviceLost();
+                return removed;
+            }
+        }
+        return S_OK;
     }
 
     void STDMETHODCALLTYPE OnDeviceLost() noexcept override
     {
-        _deviceReady            = false;
-        _iconsDirty             = true;
-        _iconsPreparationFailed = false;
-        _device                 = nullptr;
         _gpu.Reset();
-        _resources->Reset();
+        if (std::exchange(_device, nullptr))
+            _resources->Release();
+        if (_contentState == ContentState::Ready || _contentState == ContentState::PreparationFailed)
+            _contentState = ContentState::NeedsPreparation;
     }
 
     HRESULT STDMETHODCALLTYPE OnTargetSizeChanged(const RedXeGpuTargetSizeContext* context) noexcept override
@@ -2130,8 +2149,8 @@ public:
         {
             return E_INVALIDARG;
         }
-        if (_width != context->widthPixels || _height != context->heightPixels || _dpi != context->dpi)
-            _iconsPreparationFailed = false;
+        if (_contentState == ContentState::PreparationFailed && (_width != context->widthPixels || _height != context->heightPixels || _dpi != context->dpi))
+            _contentState = ContentState::NeedsPreparation;
         _width  = context->widthPixels;
         _height = context->heightPixels;
         _dpi    = context->dpi == 0 ? USER_DEFAULT_SCREEN_DPI : context->dpi;
@@ -2145,11 +2164,13 @@ public:
             return E_INVALIDARG;
         if (! _visible)
             return S_FALSE;
-        if (_constructionPending)
+        if (_contentState == ContentState::Constructing)
         {
             TrySubmitConstruction();
             return S_FALSE;
         }
+        if (_contentState != ContentState::NeedsPreparation || ! _device)
+            return S_FALSE;
         if (_invalidImportedIcons)
         {
             RedXeActions::FluentGlyphRasterizer rasterizer;
@@ -2160,22 +2181,14 @@ public:
                 const HRESULT result = ExtractFromGlyph(L'\xE7BA', _display.items[index], rasterizer);
                 if (FAILED(result))
                 {
-                    _iconsPreparationFailed = true;
+                    _contentState = ContentState::PreparationFailed;
                     return result;
                 }
+                _invalidImportedIcons &= ~(uint32_t{1} << index);
             }
-            _invalidImportedIcons = 0;
         }
-        if (! _visible || ! _iconsDirty || _iconsPreparationFailed)
-            return S_FALSE;
-        if (! _deviceReady || ! _device)
-            return E_UNEXPECTED;
-        wil::com_ptr_nothrow<ID3D11DeviceContext> immediate;
-        _device->GetImmediateContext(immediate.put());
-        const HRESULT result    = _gpu.UploadIcons(immediate.get(), _display);
-        _iconsPreparationFailed = FAILED(result);
-        if (SUCCEEDED(result))
-            _iconsDirty = false;
+        const HRESULT result = UploadDisplayIcons();
+        _contentState        = SUCCEEDED(result) ? ContentState::Ready : ContentState::PreparationFailed;
         return result;
     }
 
@@ -2192,9 +2205,9 @@ public:
         {
             return E_INVALIDARG;
         }
-        if (_constructionPending)
+        if (_contentState == ContentState::Constructing)
             return S_FALSE;
-        if (_constructionFailed || ! _deviceReady || _iconsDirty)
+        if (_contentState != ContentState::Ready)
         {
             return E_UNEXPECTED;
         }
@@ -2294,7 +2307,7 @@ public:
         constants.pageDots[2]               = dots.gap;
         constants.pageDots[3]               = dots.radius;
         constants.pageDotRadii[0]           = dots.selectedRadius;
-        if ((_settleActive || _pagePan || _launchActive) && _host)
+        if ((_pointerGesture == PointerGesture::Settling || _pointerGesture == PointerGesture::Panning || _launchActive) && _host)
         {
             (void)_host->RequestFrame();
         }
@@ -2311,7 +2324,7 @@ public:
         {
             return E_INVALIDARG;
         }
-        if ((_constructionPending || _constructionFailed) && event->phase != RedXePointerPhaseCancel)
+        if (_contentState != ContentState::Ready && event->phase != RedXePointerPhaseCancel)
             return S_FALSE;
         if (event->phase == RedXePointerPhaseWheel || event->phase == RedXePointerPhaseHorizontalWheel)
         {
@@ -2323,10 +2336,9 @@ public:
         }
         if (event->phase == RedXePointerPhaseCancel)
         {
-            _pointerDown = false;
-            _pagePan     = false;
-            _downIndex   = kMaximumShortcuts;
-            _dotDown     = UINT32_MAX;
+            _pointerGesture = PointerGesture::Idle;
+            _downIndex      = kMaximumShortcuts;
+            _dotDown        = UINT32_MAX;
             if (_slidePx != 0)
             {
                 StartPageSettle(0);
@@ -2337,33 +2349,30 @@ public:
         const uint32_t pageHit = HitLauncherPageDot(event->x, event->y, _width, _height, _dpi, grid.pageCount);
         if (event->phase == RedXePointerPhaseDown)
         {
-            _pagePan          = false;
-            _launchActive     = false;
-            _pointerStartX    = event->x - static_cast<float>(_slidePx);
-            _pointerStartY    = event->y;
-            _pointerLastX     = event->x;
-            _pointerLastQpc   = 0;
-            _velocityPxPerSec = 0.0f;
-            if (_settleActive)
-            {
-                StopPageSettle(false);
-            }
+            _launchActive        = false;
+            _pointerStartX       = event->x;
+            _pointerStartSlidePx = _slidePx;
+            _pointerStartY       = event->y;
+            _pointerLastX        = event->x;
+            _pointerLastQpc      = 0;
+            _velocityPxPerSec    = 0.0f;
+            if (_pointerGesture == PointerGesture::Settling)
+                StopPageSettle();
+            _pointerGesture = PointerGesture::Pressed;
             if (pageHit < grid.pageCount)
             {
-                _pointerDown = true;
-                _downIndex   = kMaximumShortcuts;
-                _dotDown     = pageHit;
+                _downIndex = kMaximumShortcuts;
+                _dotDown   = pageHit;
                 return S_OK;
             }
             _dotDown           = UINT32_MAX;
             const uint32_t hit = HitCell(event->x, event->y);
-            _pointerDown       = true;
             _downIndex         = hit;
             return hit < _display.count || _slidePx != 0 ? S_OK : S_FALSE;
         }
         if (event->phase == RedXePointerPhaseMove)
         {
-            if (! _pointerDown)
+            if (_pointerGesture != PointerGesture::Pressed && _pointerGesture != PointerGesture::Panning)
             {
                 return S_FALSE;
             }
@@ -2371,31 +2380,33 @@ public:
             const LONG deltaX    = static_cast<LONG>(event->x - _pointerStartX);
             const LONG deltaY    = static_cast<LONG>(event->y - _pointerStartY);
             const LONG threshold = LauncherPageSwipeThresholdPixels(_dpi);
-            if (! _pagePan && grid.pageCount > 1 && LauncherPageSwipeLocksHorizontal(deltaX, deltaY, threshold))
+            if (_pointerGesture == PointerGesture::Pressed && grid.pageCount > 1 && LauncherPageSwipeLocksHorizontal(deltaX, deltaY, threshold))
             {
-                _pagePan   = true;
-                _downIndex = kMaximumShortcuts;
-                _dotDown   = UINT32_MAX;
+                _pointerGesture = PointerGesture::Panning;
+                _downIndex      = kMaximumShortcuts;
+                _dotDown        = UINT32_MAX;
             }
-            if (_pagePan)
+            if (_pointerGesture == PointerGesture::Panning)
             {
-                const bool blocked = LauncherPageSwipeBlocksDirection(deltaX, _pageIndex == 0, _pageIndex + 1 >= grid.pageCount);
-                _slidePx           = LauncherApplyPageEdgeResistance(deltaX, static_cast<LONG>(_width), blocked);
+                const LONG slide   = _pointerStartSlidePx + deltaX;
+                const bool blocked = LauncherPageSwipeBlocksDirection(slide, _pageIndex == 0, _pageIndex + 1 >= grid.pageCount);
+                _slidePx           = LauncherApplyPageEdgeResistance(slide, static_cast<LONG>(_width), blocked);
                 PublishCounts();
                 if (_host)
                 {
                     (void)_host->RequestFrame();
                 }
             }
-            return _pagePan || _downIndex < _display.count || _dotDown < grid.pageCount ? S_OK : S_FALSE;
+            return _pointerGesture == PointerGesture::Panning || _downIndex < _display.count || _dotDown < grid.pageCount ? S_OK : S_FALSE;
         }
         if (event->phase == RedXePointerPhaseUp)
         {
-            const bool panned   = _pagePan;
+            if (_pointerGesture != PointerGesture::Pressed && _pointerGesture != PointerGesture::Panning)
+                return S_FALSE;
+            const bool panned   = _pointerGesture == PointerGesture::Panning;
             const uint32_t down = _downIndex;
             const uint32_t dot  = _dotDown;
-            _pointerDown        = false;
-            _pagePan            = false;
+            _pointerGesture     = PointerGesture::Idle;
             _downIndex          = kMaximumShortcuts;
             _dotDown            = UINT32_MAX;
             if (panned && grid.pageCount > 1)
@@ -2420,11 +2431,18 @@ public:
                 StartPageSettle(0);
                 return S_OK;
             }
-            if (dot < grid.pageCount && pageHit == dot)
+            if (dot < grid.pageCount && pageHit == dot && dot != _pageIndex)
             {
                 AnimateToPage(dot);
                 return S_OK;
             }
+            if (_slidePx != 0)
+            {
+                StartPageSettle(0);
+                return S_OK;
+            }
+            if (dot < grid.pageCount && pageHit == dot)
+                return S_OK;
             const uint32_t hit = HitCell(event->x, event->y);
             if (down < _display.count && hit == down)
             {
@@ -2534,19 +2552,43 @@ public:
     }
 
 private:
+    enum class ContentState
+    {
+        NeedsPreparation,
+        Constructing,
+        ConstructionFailed,
+        PreparationFailed,
+        Ready
+    };
+
+    enum class PointerGesture
+    {
+        Idle,
+        Pressed,
+        Panning,
+        Settling
+    };
+
+    [[nodiscard]] HRESULT UploadDisplayIcons() noexcept
+    {
+        wil::com_ptr_nothrow<ID3D11DeviceContext> immediate;
+        _device->GetImmediateContext(immediate.put());
+        return _gpu.UploadIcons(immediate.get(), _display);
+    }
+
     friend class LauncherConstructionWork;
     void CancelConstruction() noexcept
     {
         if (_constructionLifetime)
             _constructionLifetime->generation.fetch_add(1, std::memory_order_release);
         _deferredConstruction.reset();
-        _constructionPending = false;
+        if (_contentState == ContentState::Constructing)
+            _contentState = ContentState::NeedsPreparation;
     }
 
     void ConstructionFailed(HRESULT result) noexcept
     {
-        _constructionPending = false;
-        _constructionFailed  = true;
+        _contentState = ContentState::ConstructionFailed;
         const RedXeWidgetStatusReport report{sizeof(RedXeWidgetStatusReport), RedXeWidgetStatusUnavailable, L"Shortcut construction failed"};
         if (_host)
         {
@@ -2571,7 +2613,6 @@ private:
     [[nodiscard]] bool StartConstruction() noexcept
     {
         CancelConstruction();
-        _constructionFailed = false;
         if (! _host)
             return false;
         try
@@ -2592,7 +2633,8 @@ private:
             const HRESULT queued = _host->QueueConstructionWork(work.get());
             if (queued == E_ACCESSDENIED || queued == E_NOTIMPL)
                 return false;
-            _constructionPending = SUCCEEDED(queued) || queued == HRESULT_FROM_WIN32(ERROR_BUSY);
+            if (SUCCEEDED(queued) || queued == HRESULT_FROM_WIN32(ERROR_BUSY))
+                _contentState = ContentState::Constructing;
             if (queued == HRESULT_FROM_WIN32(ERROR_BUSY))
                 _deferredConstruction = work.get();
             else if (FAILED(queued))
@@ -2608,7 +2650,6 @@ private:
 
     void PublishConstruction(LauncherConstructionWork& work, HRESULT result) noexcept
     {
-        _constructionPending = false;
         std::array<char, 1024> message{};
         const auto phase = [&](LauncherShellPhase value) noexcept { return work.phaseMicroseconds[static_cast<size_t>(value)]; };
         (void)sprintf_s(message.data(),
@@ -2657,8 +2698,7 @@ private:
                 (void)queue->QueueWidgetSettings(_instanceId, work.pinJson.data(), work.pinJsonBytes);
         }
         ComputeGrid();
-        _iconsDirty             = true;
-        _iconsPreparationFailed = false;
+        _contentState = ContentState::NeedsPreparation;
         const RedXeWidgetStatusReport report{sizeof(RedXeWidgetStatusReport), RedXeWidgetStatusOk, nullptr};
         if (_host)
             (void)_host->ReportWidgetStatus(_instanceId, &report);
@@ -2677,7 +2717,7 @@ private:
         gPageCount.store(_grids[_activeGrid].pageCount, std::memory_order_relaxed);
         gPageIndex.store(_pageIndex, std::memory_order_relaxed);
         gPageSlidePx.store(_slidePx, std::memory_order_relaxed);
-        gPageSettling.store(_settleActive ? 1U : 0U, std::memory_order_relaxed);
+        gPageSettling.store(_pointerGesture == PointerGesture::Settling ? 1U : 0U, std::memory_order_relaxed);
         const auto& grid      = _grids[_activeGrid];
         const uint32_t packed = grid.pageCount > 1 ? grid.visibleCount : grid.count;
         const uint32_t half   = packed > 0 ? static_cast<uint32_t>(grid.cells[0][2] + 0.5f) : 0U;
@@ -2685,13 +2725,9 @@ private:
 #endif
     }
 
-    void StopPageSettle(bool snapToTarget) noexcept
+    void StopPageSettle() noexcept
     {
-        if (snapToTarget && _settleActive)
-        {
-            _slidePx = _settleTargetPx;
-        }
-        _settleActive   = false;
+        _pointerGesture = PointerGesture::Idle;
         _settleStartPx  = _slidePx;
         _settleTargetPx = _slidePx;
         PublishCounts();
@@ -2701,7 +2737,7 @@ private:
     {
         if (_slidePx == target)
         {
-            _settleActive = false;
+            _pointerGesture = PointerGesture::Idle;
             PublishCounts();
             if (_host)
             {
@@ -2711,7 +2747,7 @@ private:
         }
         _settleStartPx  = _slidePx;
         _settleTargetPx = target;
-        _settleActive   = true;
+        _pointerGesture = PointerGesture::Settling;
         LARGE_INTEGER now{};
         QueryPerformanceCounter(&now);
         _settleStartQpc   = static_cast<uint64_t>(now.QuadPart);
@@ -2725,14 +2761,14 @@ private:
 
     void AdvancePageSettle() noexcept
     {
-        if (! _settleActive)
+        if (_pointerGesture != PointerGesture::Settling)
         {
             return;
         }
         if (_qpcFrequency == 0 || _settleDurationMs == 0)
         {
-            _slidePx      = _settleTargetPx;
-            _settleActive = false;
+            _slidePx        = _settleTargetPx;
+            _pointerGesture = PointerGesture::Idle;
             PublishCounts();
             return;
         }
@@ -2743,8 +2779,8 @@ private:
         _slidePx             = LauncherInterpolatePageOffset(_settleStartPx, _settleTargetPx, t);
         if (t >= 1.0f)
         {
-            _slidePx      = _settleTargetPx;
-            _settleActive = false;
+            _slidePx        = _settleTargetPx;
+            _pointerGesture = PointerGesture::Idle;
         }
         PublishCounts();
     }
@@ -2781,7 +2817,8 @@ private:
             return S_FALSE;
         }
         const bool forward = units > 0.0f;
-        if (_pointerDown || (forward && _pageIndex + 1 >= grid.pageCount) || (! forward && _pageIndex == 0))
+        if (_pointerGesture == PointerGesture::Pressed || _pointerGesture == PointerGesture::Panning || (forward && _pageIndex + 1 >= grid.pageCount) ||
+            (! forward && _pageIndex == 0))
         {
             _wheelDetent.Clear();
             return S_OK;
@@ -2854,7 +2891,7 @@ private:
 
     [[nodiscard]] uint32_t HitCell(float x, float y) const noexcept
     {
-        if (_slidePx != 0 || _settleActive || _pagePan)
+        if (_slidePx != 0 || _pointerGesture == PointerGesture::Settling || _pointerGesture == PointerGesture::Panning)
         {
             return kMaximumShortcuts;
         }
@@ -2873,7 +2910,6 @@ private:
     void RefreshDisplay(bool requestFrame) noexcept
     {
         CancelConstruction();
-        _constructionFailed   = false;
         _invalidImportedIcons = 0;
         if (_authored.count > 0)
         {
@@ -2928,8 +2964,7 @@ private:
         }
         (void)degraded;
         ComputeGrid();
-        _iconsDirty             = true;
-        _iconsPreparationFailed = false;
+        _contentState = ContentState::NeedsPreparation;
         if (_host)
         {
             const RedXeWidgetStatusReport report{sizeof(RedXeWidgetStatusReport), RedXeWidgetStatusOk, nullptr};
@@ -3043,8 +3078,7 @@ private:
     LauncherConfiguration _display{};
     std::shared_ptr<LauncherConstructionLifetime> _constructionLifetime;
     wil::com_ptr_nothrow<IRedXeConstructionWork> _deferredConstruction;
-    bool _constructionPending      = false;
-    bool _constructionFailed       = false;
+    ContentState _contentState     = ContentState::NeedsPreparation;
     uint32_t _invalidImportedIcons = 0;
     struct GridLayout final
     {
@@ -3073,29 +3107,25 @@ private:
     uint32_t _pageIndex   = 0;
     uint32_t _dotDown     = UINT32_MAX;
     RedXeWheelDetent _wheelDetent{};
-    LONG _slidePx                = 0;
-    LONG _settleStartPx          = 0;
-    LONG _settleTargetPx         = 0;
-    UINT _settleDurationMs       = 0;
-    uint64_t _settleStartQpc     = 0;
-    float _pointerStartX         = 0.0f;
-    float _pointerStartY         = 0.0f;
-    float _pointerLastX          = 0.0f;
-    float _velocityPxPerSec      = 0.0f;
-    uint64_t _pointerLastQpc     = 0;
-    uint64_t _launchStartQpc     = 0;
-    uint64_t _qpcFrequency       = 0;
-    bool _visible                = false;
-    bool _deviceReady            = false;
-    bool _iconsDirty             = true;
-    bool _iconsPreparationFailed = false;
-    bool _usingPins              = false;
-    bool _pointerDown            = false;
-    bool _pagePan                = false;
-    bool _settleActive           = false;
-    bool _launchActive           = false;
-    bool _dragHighlight          = false;
-    bool _dirty                  = false;
+    LONG _slidePx                  = 0;
+    LONG _pointerStartSlidePx      = 0;
+    LONG _settleStartPx            = 0;
+    LONG _settleTargetPx           = 0;
+    UINT _settleDurationMs         = 0;
+    uint64_t _settleStartQpc       = 0;
+    float _pointerStartX           = 0.0f;
+    float _pointerStartY           = 0.0f;
+    float _pointerLastX            = 0.0f;
+    float _velocityPxPerSec        = 0.0f;
+    uint64_t _pointerLastQpc       = 0;
+    uint64_t _launchStartQpc       = 0;
+    uint64_t _qpcFrequency         = 0;
+    bool _visible                  = false;
+    bool _usingPins                = false;
+    PointerGesture _pointerGesture = PointerGesture::Idle;
+    bool _launchActive             = false;
+    bool _dragHighlight            = false;
+    bool _dirty                    = false;
 };
 #pragma warning(pop)
 
