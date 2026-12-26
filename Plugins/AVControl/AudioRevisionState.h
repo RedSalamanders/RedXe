@@ -11,6 +11,9 @@ namespace AVControl
 class AudioRevisionState final
 {
 public:
+    explicit AudioRevisionState(uint64_t revisionFloor = 0) noexcept : _levelRevision(revisionFloor), _muteRevision(revisionFloor)
+    {
+    }
     struct Snapshot final
     {
         uint64_t level = 0, mute = 0;

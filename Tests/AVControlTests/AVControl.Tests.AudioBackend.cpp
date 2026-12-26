@@ -237,7 +237,8 @@ public:
     std::array<std::array<wil::com_ptr_nothrow<Device>, 40>, 2> devices;
     std::array<std::array<uint32_t, 3>, 2> defaults{{{39, 38, 37}, {39, 38, 37}}};
     wil::com_ptr_nothrow<IMMNotificationClient> callback;
-    HRESULT enumerationResult = S_OK;
+    HRESULT enumerationResult  = S_OK;
+    HRESULT registrationResult = S_OK;
     Enumerator()
     {
         for (uint32_t flow = 0; flow < 2; ++flow)
@@ -290,6 +291,8 @@ public:
     {
         if (! value)
             return E_POINTER;
+        if (FAILED(registrationResult))
+            return registrationResult;
         if (callback)
             return E_UNEXPECTED;
         callback = value;
@@ -336,6 +339,10 @@ uint32_t RunAudioBackendTests()
     wil::com_ptr_nothrow<Enumerator> catalog;
     catalog.attach(new Enumerator);
     wil::unique_event changed(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    catalog->registrationResult = E_ACCESSDENIED;
+    Check(changed && backend->InitializeWithEnumerator(changed.get(), catalog.get()) == E_ACCESSDENIED && ! catalog->callback,
+          "a refused endpoint-notification registration leaves the audio backend uninitialized");
+    catalog->registrationResult = S_OK;
     Check(changed && backend->InitializeWithEnumerator(changed.get(), catalog.get()) == S_OK, "audio backend initializes with injected interfaces only");
     Check(backend->InitializeWithEnumerator(changed.get(), catalog.get()) == HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED),
           "duplicate initialization cannot leak notifications");
@@ -417,6 +424,23 @@ uint32_t RunAudioBackendTests()
     Check(backend->Execute({}, *preferences, *inventory) == S_OK && inventory->state.output.generation == selectedGeneration &&
               catalog->subscriptions.registrations == priorRegistrations,
           "unrelated hotplug does not rebuild unchanged endpoint subscriptions");
+    const auto suspended     = inventory->state.output;
+    const auto stateRevision = inventory->state.revision;
+    const auto routeRevision = inventory->outputRoleRevisions[0];
+    const auto writes        = catalog->devices[0][39]->volume->writes;
+    backend->SuspendObservation();
+    Check(! catalog->callback && ! catalog->subscriptions.active, "suspend detaches all audio observers while keeping the broker epoch");
+    Check(backend->Execute({}, *preferences, *inventory) == E_UNEXPECTED && inventory->state.output.availability == Availability::Unknown,
+          "suspended audio cannot report stale ready state");
+    Check(backend->InitializeWithEnumerator(changed.get(), catalog.get()) == S_OK, "suspended audio can restore its listeners");
+    level.expectedGeneration = suspended.generation;
+    level.expectedRevision   = suspended.levelRevision;
+    Check(backend->Execute(level, *preferences, *inventory) == HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH) && catalog->devices[0][39]->volume->writes == writes,
+          "pre-suspend endpoint intents cannot mutate a new observation session");
+    Check(inventory->state.output.generation > suspended.generation && inventory->state.output.levelRevision > suspended.levelRevision &&
+              inventory->state.output.muteRevision > suspended.muteRevision && inventory->outputRoleRevisions[0] > routeRevision &&
+              inventory->state.revision > stateRevision,
+          "endpoint and inventory revisions stay monotonic across display suspension");
     backend.reset();
     Check(catalog->subscriptions.active == 0 && ! catalog->callback, "backend teardown unregisters every retained device callback");
     return checks;

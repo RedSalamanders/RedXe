@@ -107,7 +107,10 @@ void Coordinator::SetSubscriberVisible(bool visible) noexcept
     {
         if (++_visible == 1)
         {
-            _dirty.store(true, std::memory_order_release);
+            {
+                const auto guard   = wil::AcquireSRWLockExclusive(&_lock);
+                _observationIntent = ObservationIntent::Observe;
+            }
             Invalidate();
         }
     }
@@ -115,9 +118,8 @@ void Coordinator::SetSubscriberVisible(bool visible) noexcept
     {
         Disarm();
         {
-            const auto guard  = wil::AcquireSRWLockExclusive(&_lock);
-            _stopRequested    = true;
-            _observeRequested = false;
+            const auto guard   = wil::AcquireSRWLockExclusive(&_lock);
+            _observationIntent = ObservationIntent::Suspend;
         }
         // Closing driver objects belongs to the helper worker, not the visibility callback.
         (void)Schedule();
@@ -177,16 +179,15 @@ void Coordinator::Prepare() noexcept
         return;
     if (_dirty.exchange(false, std::memory_order_acq_rel))
     {
-        const auto guard  = wil::AcquireSRWLockExclusive(&_lock);
-        _observeRequested = true;
-        _stopRequested    = false;
+        const auto guard   = wil::AcquireSRWLockExclusive(&_lock);
+        _observationIntent = ObservationIntent::Observe;
     }
     (void)Schedule();
 }
 bool Coordinator::HasPending() noexcept
 {
     const auto guard = wil::AcquireSRWLockShared(&_lock);
-    return _observeRequested || _stopRequested || _profile.has_value() ||
+    return _observationIntent != ObservationIntent::None || _profile.has_value() ||
            std::any_of(_commands.begin(), _commands.end(), [](const auto& command) { return command.has_value(); });
 }
 HRESULT Coordinator::Schedule() noexcept
@@ -205,9 +206,8 @@ HRESULT Coordinator::Schedule() noexcept
         const auto guard = wil::AcquireSRWLockExclusive(&_lock);
         _commands        = {};
         _profile.reset();
-        _profilePending   = false;
-        _observeRequested = false;
-        _stopRequested    = false;
+        _profilePending    = false;
+        _observationIntent = ObservationIntent::None;
     }
     return result;
 }
@@ -303,9 +303,8 @@ HRESULT Coordinator::Run(HANDLE cancelEvent, uint32_t timeoutMilliseconds) noexc
         }
         if (! _runningMask && ! profile)
         {
-            stop              = _stopRequested;
-            _stopRequested    = false;
-            _observeRequested = false;
+            stop               = _observationIntent == ObservationIntent::Suspend;
+            _observationIntent = ObservationIntent::None;
         }
     }
     const auto start = GetTickCount64();

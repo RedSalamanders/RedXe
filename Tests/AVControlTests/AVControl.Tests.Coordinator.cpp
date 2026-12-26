@@ -127,8 +127,12 @@ uint32_t RunCoordinatorTests()
     coordinator->Prepare();
     coordinator->Prepare();
     Check(bool(host.pending), "visible instances share one initial observation");
+    coordinator->SetSubscriberVisible(false);
+    coordinator->SetSubscriberVisible(false);
+    coordinator->SetSubscriberVisible(true);
+    coordinator->SetSubscriberVisible(true);
     host.Drain();
-    Check(host.runs == 1 && coordinator->Current().outputCount == 2, "shared observation publishes confirmed synthetic inventory");
+    Check(host.runs == 1 && coordinator->Current().outputCount == 2, "show during queued work supersedes an unconsumed suspension without another Prepare");
     const auto initialDeviceRevision = coordinator->DeviceRevision();
     const auto output                = coordinator->Current().state.output;
     ViewCommand level{ViewCommandKind::SetLevel, DeviceKind::Output, output.id, output.generation, output.levelRevision, 26};

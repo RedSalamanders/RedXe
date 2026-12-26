@@ -2,6 +2,7 @@
 #include <array>
 #include <cstdio>
 #include <mfapi.h>
+#include <new>
 #include <string_view>
 #include <wil/resource.h>
 
@@ -85,7 +86,7 @@ int wmain(int argc, wchar_t** argv)
     {
         return Run(argc, argv);
     }
-    catch (...)
+    catch (const std::bad_alloc&)
     {
         std::fputs("Camera setup failed.\n", stderr);
         return 4;

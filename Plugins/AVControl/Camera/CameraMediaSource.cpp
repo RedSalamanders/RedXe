@@ -204,15 +204,16 @@ public:
             return E_POINTER;
         return allocator->QueryInterface(IID_PPV_ARGS(_allocator.put()));
     }
-    HRESULT Start(IMFMediaType* type) noexcept
+    HRESULT Start(IMFMediaType* type, const PROPVARIANT& time, bool& newlyStarted) noexcept
     {
         const auto lock = wil::AcquireSRWLockExclusive(&_lock);
+        newlyStarted    = false;
         if (_shutdown)
             return MF_E_SHUTDOWN;
         if (! IsSupportedType(type))
             return MF_E_INVALIDMEDIATYPE;
         if (_state == MF_STREAM_STATE_RUNNING)
-            return S_OK;
+            return _events->QueueEventParamVar(MEStreamStarted, GUID_NULL, S_OK, &time);
         if (! _allocator)
             RETURN_IF_FAILED(MFCreateVideoSampleAllocatorEx(IID_PPV_ARGS(_allocator.put())));
         RETURN_IF_FAILED(_allocator->InitializeSampleAllocator(MaximumSamplePool, type));
@@ -229,12 +230,20 @@ public:
             (void)_allocator->UninitializeSampleAllocator();
             return started;
         }
-        _state         = MF_STREAM_STATE_RUNNING;
-        _lastTimestamp = 0;
-        PROPVARIANT time{};
-        time.vt            = VT_I8;
-        time.hVal.QuadPart = MFGetSystemTime();
-        return _events->QueueEventParamVar(MEStreamStarted, GUID_NULL, S_OK, &time);
+        _state               = MF_STREAM_STATE_RUNNING;
+        _lastTimestamp       = 0;
+        const HRESULT result = _events->QueueEventParamVar(MEStreamStarted, GUID_NULL, S_OK, &time);
+        if (FAILED(result))
+            (void)StopLocked(false);
+        else
+            newlyStarted = true;
+        return result;
+    }
+    void UndoStart() noexcept
+    {
+        const auto lock = wil::AcquireSRWLockExclusive(&_lock);
+        if (_state == MF_STREAM_STATE_RUNNING)
+            (void)StopLocked(false);
     }
     HRESULT Stop() noexcept
     {
@@ -476,15 +485,23 @@ public:
             return MF_E_INVALIDSTREAMNUMBER;
         RETURN_IF_FAILED(descriptor->GetMediaTypeHandler(handler.put()));
         RETURN_IF_FAILED(handler->GetCurrentMediaType(type.put()));
-        RETURN_IF_FAILED(_stream->Start(type.get()));
-        RETURN_IF_FAILED(
-            _events->QueueEventParamUnk(_everStarted ? MEUpdatedStream : MENewStream, GUID_NULL, S_OK, static_cast<IMFMediaStream2*>(_stream.get())));
-        _everStarted = true;
-        _started     = true;
         PROPVARIANT time{};
         time.vt            = VT_I8;
         time.hVal.QuadPart = MFGetSystemTime();
-        return _events->QueueEventParamVar(MESourceStarted, GUID_NULL, S_OK, &time);
+        bool newlyStarted  = false;
+        RETURN_IF_FAILED(_stream->Start(type.get(), time, newlyStarted));
+        auto rollback = wil::scope_exit([&]
+        {
+            if (newlyStarted)
+                _stream->UndoStart();
+        });
+        RETURN_IF_FAILED(
+            _events->QueueEventParamUnk(_everStarted ? MEUpdatedStream : MENewStream, GUID_NULL, S_OK, static_cast<IMFMediaStream2*>(_stream.get())));
+        RETURN_IF_FAILED(_events->QueueEventParamVar(MESourceStarted, GUID_NULL, S_OK, &time));
+        _everStarted = true;
+        _started     = true;
+        rollback.release();
+        return S_OK;
     }
     HRESULT STDMETHODCALLTYPE Stop() noexcept override
     {
@@ -493,8 +510,9 @@ public:
             return MF_E_SHUTDOWN;
         if (! _started)
             return S_OK;
-        RETURN_IF_FAILED(_stream->Stop());
-        _started = false;
+        const HRESULT stopped = _stream->Stop();
+        _started              = false;
+        RETURN_IF_FAILED(stopped);
         return _events->QueueEventParamVar(MESourceStopped, GUID_NULL, S_OK, nullptr);
     }
     HRESULT STDMETHODCALLTYPE Pause() noexcept override

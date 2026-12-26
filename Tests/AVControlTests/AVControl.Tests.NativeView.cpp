@@ -618,8 +618,13 @@ uint32_t RunNativeViewTests()
     prepare();
     count = commands.count;
     ClickNamed(view, L"Apply profile Studio");
-    Check(commands.count == count + 1 && commands.last.kind == ViewCommandKind::ApplyProfile && commands.last.value == 0 && ! view.ProfilesVisible(),
-          "profile applies exactly once and returns to live controls");
+    Check(commands.count == count + 1 && commands.last.kind == ViewCommandKind::ApplyProfile && commands.last.value == 0 && view.ProfilesVisible(),
+          "an unaccepted profile submission leaves the picker available");
+    ClickNamed(view, L"Apply profile Studio");
+    Check(commands.count == count + 2 && commands.last.kind == ViewCommandKind::ApplyProfile && commands.last.value == 0,
+          "retry submits the chosen profile exactly once");
+    view.CloseProfiles(); // The widget acknowledges acceptance by closing its picker.
+    Check(! view.ProfilesVisible(), "the accepted profile returns to live controls");
     prepare();
     view.ShowProfiles();
     prepare();

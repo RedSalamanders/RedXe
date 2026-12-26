@@ -191,8 +191,9 @@ public:
         _overlay.SetVisible(value && _raised);
         if (! value)
         {
-            _tile.Cancel();
-            _overlay.Cancel();
+            if (std::exchange(_openProfilesOnRaise, false))
+                _tile.CloseProfiles();
+            _action = S_OK;
         }
         return S_OK;
     }
@@ -226,6 +227,7 @@ public:
         }
         if (! _raised)
         {
+            _openProfilesOnRaise = false;
             _overlay.CloseProfiles();
             _tile.CloseProfiles();
         }

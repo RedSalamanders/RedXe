@@ -119,7 +119,7 @@ ProfileControls::ProfileControls(DxUi::Panel& parent, ProfileCallbacks callbacks
             {
                 _name->SetText(std::wstring(text.substr(0, count)));
             }
-            catch (...)
+            catch (const std::bad_alloc&)
             {
                 Error(L"Unable to update the profile name.");
             }

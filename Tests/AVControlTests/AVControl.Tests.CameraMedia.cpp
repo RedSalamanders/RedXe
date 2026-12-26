@@ -39,9 +39,12 @@ class Frames final : public FrameProvider
 public:
     std::atomic<uint32_t> starts{0}, stops{0}, fills{0};
     std::atomic<bool> failed{false};
-    BYTE luma = 235;
+    HRESULT startResult = S_OK;
+    BYTE luma           = 235;
     HRESULT Start() noexcept override
     {
+        if (FAILED(startResult))
+            return startResult;
         ++starts;
         return S_OK;
     }
@@ -131,7 +134,9 @@ struct CaptureCounters final
 {
     std::atomic<uint32_t> opens{0}, closes{0}, frames{0};
     std::atomic<bool> active{false};
+    std::atomic<bool> holdClose{false};
     std::atomic<HRESULT> failure{S_OK};
+    wil::unique_event closeGate;
 };
 #pragma warning(pop)
 
@@ -169,6 +174,8 @@ public:
     }
     void Close() noexcept override
     {
+        if (_counts->holdClose.exchange(false))
+            (void)WaitForSingleObject(_counts->closeGate.get(), 6000);
         if (_reader.IsOpen())
             ++_counts->closes;
         _reader.Close();
@@ -261,7 +268,9 @@ uint32_t RunCameraControllerTests()
     state = controller.Snapshot();
     Check(! state.enabled && state.availability == Availability::AccessDenied && ! counts->active,
           "failed source acquisition closes capture and reports privacy state");
-    drive(16);
+    Check(FAILED(consumer.Fill(output.data(), static_cast<DWORD>(output.size()), FrameWidth, MFGetSystemTime())),
+          "failed activation retires the bridge and requests neutral fallback");
+    consumer.EndFrame();
     counts->failure = S_OK;
     Check(controller.Enable(true, state.revision) == S_OK, "explicit retry after privacy failure is accepted");
     drive(235);
@@ -275,6 +284,28 @@ uint32_t RunCameraControllerTests()
     const auto opens = counts->opens.load();
     Check(controller.Select(two, controller.Snapshot().revision) == S_OK && counts->opens == opens,
           "profile source selection while off remains capture-free after a live session");
+    counts->closeGate.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    Check(bool(counts->closeGate), "delayed camera cleanup has an explicit completion gate");
+    Check(controller.Enable(true, controller.Snapshot().revision) == S_OK && consumer.Start() == S_OK, "camera reopens for the delayed-disable fixture");
+    drive(60);
+    counts->holdClose            = true;
+    const HRESULT delayedDisable = controller.Enable(false, controller.Snapshot().revision);
+    SetEvent(counts->closeGate.get());
+    Check(delayedDisable == HRESULT_FROM_WIN32(ERROR_TIMEOUT), "disable reports its deadline while capture close is still pending");
+    const auto completionDeadline = GetTickCount64() + 4000;
+    while (controller.HasPendingChange())
+    {
+        const auto now = GetTickCount64();
+        Check(now < completionDeadline && WaitForSingleObject(controller.ProgressEvent(), static_cast<DWORD>(completionDeadline - now)) == WAIT_OBJECT_0,
+              "delayed disable signals progress within the fixture deadline");
+        controller.ProcessProgress();
+    }
+    const auto retired = controller.Snapshot();
+    Check(retired.availability == Availability::Ready && ! retired.enabled && ! counts->active && ! controller.RequiresHelper() &&
+              FAILED(consumer.Fill(output.data(), static_cast<DWORD>(output.size()), FrameWidth, MFGetSystemTime())),
+          "worker completion retires the bridge even after the caller times out");
+    consumer.EndFrame();
+    consumer.Stop();
     controller.Shutdown();
     controller.Shutdown();
     Check(! counts->active, "controller shutdown is idempotent and leaves no capture");
@@ -390,6 +421,12 @@ uint32_t RunCameraMediaTests()
     Check(MFGetAttributeSize(type.get(), MF_MT_FRAME_SIZE, &width, &height) == S_OK && width == 1280 && height == 720,
           "camera route negotiates its explicit bounded 720p format");
     PROPVARIANT position{};
+    provider->startResult = E_ACCESSDENIED;
+    Check(source->Start(presentation.get(), nullptr, &position) == E_ACCESSDENIED && provider->starts == 0,
+          "failed frame provider start never admits a new media session");
+    wil::com_ptr_nothrow<IMFMediaEvent> unexpected;
+    Check(source->GetEvent(MF_EVENT_FLAG_NO_WAIT, unexpected.put()) == MF_E_NO_EVENTS_AVAILABLE, "failed media session publishes no success events");
+    provider->startResult = S_OK;
     Check(source->Start(presentation.get(), &GUID_NULL, &position) == S_OK, "camera source starts its consumer lifetime");
     auto newStream = Event(source.get(), MENewStream);
     wil::unique_prop_variant streamValue;
@@ -399,6 +436,11 @@ uint32_t RunCameraMediaTests()
     (void)Event(source.get(), MESourceStarted);
     (void)Event(stream.get(), MEStreamStarted);
     Check(provider->starts == 1 && provider->fills == 0, "running source waits for a consumer request instead of periodic capture");
+    Check(source->Start(presentation.get(), nullptr, &position) == S_OK, "running source accepts a second Start");
+    (void)Event(source.get(), MEUpdatedStream);
+    (void)Event(source.get(), MESourceStarted);
+    (void)Event(stream.get(), MEStreamStarted);
+    Check(provider->starts == 1 && provider->stops == 0, "second Start acknowledges the stream without replacing its capture session");
     wil::com_ptr_nothrow<IUnknown> token;
     token.attach(new Token());
     Check(stream->RequestSample(token.get()) == S_OK, "consumer request is queued with its token");
@@ -510,6 +552,7 @@ uint32_t RunCameraChannelTests()
     Check(producer.SetGate({4, true}) == HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH), "old source state cannot overwrite a newer binding");
     Check(producer.Write(5, std::span(physical).first(100), 3'000'000) == E_INVALIDARG, "frame transport rejects truncated input");
     Check(consumer.Read(output.data(), 10, pitch, 3'000'001) == E_INVALIDARG, "frame transport rejects undersized output before acquiring its gate");
+    Check(producer.Write(5, physical, 3'000'000) == S_OK, "abandonment fixture starts with a published frame");
     const auto names = consumer.Names();
     std::thread abandoned([&]
     {
@@ -520,7 +563,9 @@ uint32_t RunCameraChannelTests()
     });
     abandoned.join();
     Check(producer.State(state) == HRESULT_FROM_WIN32(ERROR_ABANDONED_WAIT_0), "abandoned frame publication reports connection uncertainty");
-    Check(producer.State(state) == S_OK && ! state.enabled, "abandoned producer fails closed for subsequent consumers");
+    Check(producer.State(state) == S_OK && ! state.enabled && state.revision == 6, "abandoned producer advances the gate and fails closed");
+    Check(producer.SetGate({5, true}) == HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH), "pre-abandonment producer cannot reopen the gate");
+    read(3'000'001, false);
     producer.Close();
     consumer.Close();
     Check(FAILED(rejected.Open(names, true)), "last owner releases named frame objects without persistent recordings");

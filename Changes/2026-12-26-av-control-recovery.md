@@ -1,0 +1,1 @@
+- Keep AV Control responsive across hide and show, preserve mute after a partial profile rollback, and recover camera privacy and streaming state after device or broker failures.

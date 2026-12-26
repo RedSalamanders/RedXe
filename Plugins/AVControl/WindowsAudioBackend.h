@@ -19,6 +19,7 @@ public:
     HRESULT Initialize(HANDLE changedEvent) noexcept;
     // Explicit injected enumerator for isolated component tests. This path never activates a Windows policy client.
     HRESULT InitializeWithEnumerator(HANDLE changedEvent, IMMDeviceEnumerator* enumerator) noexcept;
+    void SuspendObservation() noexcept;
     HRESULT Execute(const BrokerCommand& command, const InventoryPreferences& preferences, Inventory& inventory) noexcept;
 
 private:

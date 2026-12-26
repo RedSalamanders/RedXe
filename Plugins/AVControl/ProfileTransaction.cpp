@@ -254,7 +254,7 @@ private:
     {
         // Restore only revisions still owned by this transaction. A later safety intent prevents restoring routes or
         // state for that device; its prioritized command applies against the final observed route in the coordinator.
-        while (_undoCount)
+        while (_undoCount && _outcome.stateKnown)
         {
             auto entry       = _undo[--_undoCount];
             const auto index = static_cast<size_t>(entry.command.device);
@@ -262,6 +262,20 @@ private:
             {
                 _outcome.rollbackComplete = false;
                 continue;
+            }
+            if (entry.command.operation == BrokerOperation::SetMute && ! entry.command.value)
+            {
+                const auto& original = index ? _original->state.inputDefaults : _original->state.outputDefaults;
+                const auto& current  = index ? _reply.inventory.state.inputDefaults : _reply.inventory.state.outputDefaults;
+                bool stillRouted     = false;
+                for (size_t role = 0; role < current.size(); ++role)
+                    stillRouted = stillRouted || (current[role] == entry.command.id && original[role] != entry.command.id);
+                if (stillRouted)
+                {
+                    // A route that could not be restored must retain the transaction's protective mute.
+                    _outcome.rollbackComplete = false;
+                    continue;
+                }
             }
             uint64_t currentRevision = 0;
             if (entry.command.operation == BrokerOperation::SetDefault)
@@ -279,6 +293,8 @@ private:
             if (FAILED(Call(entry.command, true)))
                 _outcome.rollbackComplete = false;
         }
+        if (_undoCount)
+            _outcome.rollbackComplete = false;
     }
 };
 #pragma warning(pop)
@@ -291,7 +307,7 @@ ApplyOutcome ApplyProfile(
     {
         return Transaction(profile, backend, reply, safety, cancelEvent, timeoutMilliseconds).Run();
     }
-    catch (...)
+    catch (const std::bad_alloc&)
     {
         return {E_OUTOFMEMORY, false, false, false};
     }
