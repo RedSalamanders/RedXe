@@ -51,6 +51,11 @@ enum class BindingSite : uint8_t
     Turn,
 };
 
+[[nodiscard]] uint32_t& VirtualControlMask(ControlState& state, uint32_t kind) noexcept
+{
+    return kind == kInjectKindKey ? state.keys : kind == kInjectKindPageButton ? state.pageButtons : state.dialButtons;
+}
+
 // Bit n set = dialpad button n has a binding (even "none"), so it is diverted; unbound buttons stay native.
 [[nodiscard]] uint32_t BoundDialButtons(const Settings& settings) noexcept
 {
@@ -458,12 +463,18 @@ HRESULT LogiconService::InjectControl(uint32_t kind, uint32_t index, bool down) 
         const auto guard = wil::AcquireSRWLockExclusive(&_lock);
         if (_injectedCount >= _injected.size())
         {
-            return HRESULT_FROM_WIN32(ERROR_BUSY);
+            if (down)
+                return HRESULT_FROM_WIN32(ERROR_BUSY);
+            // A release must survive a full queue, including when a monitor is being destroyed.
+            VirtualControlMask(_overflowReleases, kind) |= 1U << index;
         }
-        InjectedControl& control = _injected[_injectedCount++];
-        control.kind             = static_cast<uint8_t>(kind);
-        control.index            = static_cast<uint8_t>(index);
-        control.down             = down;
+        else
+        {
+            InjectedControl& control = _injected[_injectedCount++];
+            control.kind             = static_cast<uint8_t>(kind);
+            control.index            = static_cast<uint8_t>(index);
+            control.down             = down;
+        }
     }
     WakeLane();
     return S_OK;
@@ -963,7 +974,7 @@ HRESULT LogiconService::TryOpenDialpad(HANDLE stopEvent) noexcept
     return S_OK;
 }
 
-void LogiconService::CloseDialpad(HANDLE stopEvent, bool restore) noexcept
+void LogiconService::CloseDialpadSession(HANDLE stopEvent, bool restore) noexcept
 {
     // Only the HID++ session: the wheels follow the dialpad's presence and the turn bindings (UpdateWheels).
     if (restore && _dialpad.HasPorts())
@@ -971,6 +982,13 @@ void LogiconService::CloseDialpad(HANDLE stopEvent, bool restore) noexcept
         (void)_dialpad.Restore(stopEvent, false);
     }
     _dialpad.Detach();
+}
+
+void LogiconService::CloseDialpad(HANDLE stopEvent, bool restore) noexcept
+{
+    CloseDialpadSession(stopEvent, restore);
+    _dialpadPresent = false;
+    UpdateWheels();
 }
 
 void LogiconService::UpdateWheels() noexcept
@@ -1480,18 +1498,30 @@ HRESULT LogiconService::RunDeviceWork(HANDLE stopEvent, HANDLE wakeEvent) noexce
         }
     }
 
-    // Discovery state per device: pending until the device is found or absent, then again on every hotplug change.
+    enum class LinkState : uint8_t
+    {
+        WaitingForArrival,
+        Discovering,
+        Backoff,
+        Open
+    };
+
     struct Link final
     {
-        bool discoverPending   = false;
+        LinkState state        = LinkState::WaitingForArrival;
         uint64_t retryDue      = 0;
         uint32_t reconnectStep = 0;
 
         void Rediscover() noexcept
         {
-            discoverPending = true;
-            retryDue        = 0;
-            reconnectStep   = 0;
+            state         = LinkState::Discovering;
+            retryDue      = 0;
+            reconnectStep = 0;
+        }
+
+        [[nodiscard]] bool Due(uint64_t now) const noexcept
+        {
+            return state == LinkState::Discovering || (state == LinkState::Backoff && now >= retryDue);
         }
 
         // Applies an open attempt's outcome: found, absent (wait for arrival), or failed (bounded backoff).
@@ -1499,32 +1529,34 @@ HRESULT LogiconService::RunDeviceWork(HANDLE stopEvent, HANDLE wakeEvent) noexce
         {
             if (SUCCEEDED(opened))
             {
-                discoverPending = false;
-                reconnectStep   = 0;
-                retryDue        = 0;
+                state = LinkState::Open;
             }
             else if (opened == HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED) || opened == HRESULT_FROM_WIN32(ERROR_CANCELLED))
             {
                 // Not present: wait for a hotplug notification rather than polling.
-                discoverPending = false;
+                state = LinkState::WaitingForArrival;
             }
             else if (reconnectStep < kReconnectBackoffSteps)
             {
                 retryDue = now + (1000ULL << reconnectStep);
                 ++reconnectStep;
+                state = LinkState::Backoff;
             }
             else
             {
-                discoverPending = false;
+                state = LinkState::WaitingForArrival;
             }
         }
     };
     Link keypadLink{};
     Link dialpadLink{};
-    keypadLink.discoverPending  = deviceAccess;
-    dialpadLink.discoverPending = deviceAccess;
-    bool forceAll               = false;
-    bool laneFacesDirty         = true;
+    if (deviceAccess)
+    {
+        keypadLink.Rediscover();
+        dialpadLink.Rediscover();
+    }
+    bool forceAll       = false;
+    bool laneFacesDirty = true;
     ControlState virtualControls{};
     std::array<HANDLE, 2 + 2 * kMaximumHidCollections> handles{};
     for (;;)
@@ -1550,14 +1582,13 @@ HRESULT LogiconService::RunDeviceWork(HANDLE stopEvent, HANDLE wakeEvent) noexce
             _syntheticDialpadMode = syntheticDialpadWanted;
             _syntheticDialpad.Reset();
             _syntheticDialpad.Unresponsive(_syntheticDialpadMode == kSyntheticDialpadUnresponsive);
-            // The next discovery finds out again whether a dialpad is there.
-            _dialpadPresent = false;
             dialpadLink.Rediscover();
         }
 #endif
 
         // Adopt new settings and requests first so discovery below connects with the current bindings.
         std::array<InjectedControl, kMaximumInjectedControls> injected{};
+        ControlState overflowReleases{};
         uint32_t injectedCount     = 0;
         uint32_t brightnessRequest = 0;
         std::array<LocalRequest, kMaximumLocalRequests> pendingLocal{};
@@ -1601,6 +1632,8 @@ HRESULT LogiconService::RunDeviceWork(HANDLE stopEvent, HANDLE wakeEvent) noexce
             injected           = _injected;
             injectedCount      = _injectedCount;
             _injectedCount     = 0;
+            overflowReleases   = _overflowReleases;
+            _overflowReleases  = ControlState{};
             brightnessRequest  = _brightnessRequest;
             _brightnessRequest = 0;
             pendingLocal       = _pendingLocal;
@@ -1643,13 +1676,13 @@ HRESULT LogiconService::RunDeviceWork(HANDLE stopEvent, HANDLE wakeEvent) noexce
         const bool keypadAccess  = deviceAccess;
         const bool dialpadAccess = deviceAccess;
 #endif
-        if (! _session.HasPorts() && keypadLink.discoverPending && now >= keypadLink.retryDue && keypadAccess)
+        if (! _session.HasPorts() && keypadLink.Due(now) && keypadAccess)
         {
             const HRESULT opened = TryOpenDevice(stopEvent);
             forceAll             = forceAll || SUCCEEDED(opened);
             keypadLink.Note(opened, GetTickCount64());
         }
-        if (! _dialpad.HasPorts() && dialpadLink.discoverPending && now >= dialpadLink.retryDue && dialpadAccess)
+        if (! _dialpad.HasPorts() && dialpadLink.Due(now) && dialpadAccess)
         {
             const HRESULT opened = TryOpenDialpad(stopEvent);
             dialpadLink.Note(opened, GetTickCount64());
@@ -1658,7 +1691,7 @@ HRESULT LogiconService::RunDeviceWork(HANDLE stopEvent, HANDLE wakeEvent) noexce
         // A new document may bind different dialpad buttons: restore the current diversion and reconnect at once.
         if (_dialpad.Connected() && _dialpad.DivertedDialButtons() != BoundDialButtons(_laneSettings))
         {
-            CloseDialpad(stopEvent, true);
+            CloseDialpadSession(stopEvent, true);
             dialpadLink.Rediscover();
             if (dialpadAccess)
             {
@@ -1695,8 +1728,8 @@ HRESULT LogiconService::RunDeviceWork(HANDLE stopEvent, HANDLE wakeEvent) noexce
             const InjectedControl& control = injected[index];
             ControlState next              = virtualControls;
             const uint32_t bit             = 1U << control.index;
-            uint32_t& mask = control.kind == kInjectKindKey ? next.keys : control.kind == kInjectKindPageButton ? next.pageButtons : next.dialButtons;
-            mask           = control.down ? (mask | bit) : (mask & ~bit);
+            uint32_t& mask                 = VirtualControlMask(next, control.kind);
+            mask                           = control.down ? (mask | bit) : (mask & ~bit);
             ControlEdges edges{};
             edges.keysDown              = next.keys & ~virtualControls.keys;
             edges.pageButtonsDown       = next.pageButtons & ~virtualControls.pageButtons;
@@ -1706,6 +1739,9 @@ HRESULT LogiconService::RunDeviceWork(HANDLE stopEvent, HANDLE wakeEvent) noexce
             virtualControls = next;
             laneFacesDirty  = laneFacesDirty || previousPage != _laneKeyPage;
         }
+        virtualControls.keys &= ~overflowReleases.keys;
+        virtualControls.pageButtons &= ~overflowReleases.pageButtons;
+        virtualControls.dialButtons &= ~overflowReleases.dialButtons;
 
         const uint32_t minute = MinuteOfDay();
         if (minute != _laneMinute)
@@ -1727,9 +1763,8 @@ HRESULT LogiconService::RunDeviceWork(HANDLE stopEvent, HANDLE wakeEvent) noexce
         DWORD timeout = INFINITE;
         for (const Link* link : {&keypadLink, &dialpadLink})
         {
-            // A backoff retry that fell due while this turn ran is not skipped. retryDue 0 (discover at once) was
-            // served above, or waits for access or an arrival.
-            if (link->discoverPending && link->retryDue != 0)
+            // A backoff retry that fell due while this turn ran is still scheduled.
+            if (link->state == LinkState::Backoff)
             {
                 const uint64_t remaining = link->retryDue > now ? link->retryDue - now : 0;
                 timeout                  = std::min(timeout, static_cast<DWORD>(std::min<uint64_t>(remaining, 60'000ULL)));
@@ -1801,9 +1836,6 @@ HRESULT LogiconService::RunDeviceWork(HANDLE stopEvent, HANDLE wakeEvent) noexce
     // Leave the devices as found: the stop event is already signaled, so restore runs with plain timeouts.
     CloseDevice(nullptr, true);
     CloseDialpad(nullptr, true);
-    _dialpadPresent = false;
-    _wheelsWanted   = false;
-    _wheels.Stop();
     hotplug.Stop();
     _renderer.Reset();
     {

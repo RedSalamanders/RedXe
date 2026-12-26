@@ -396,6 +396,15 @@ struct GridCache final
     };
 }
 
+struct BloomTargets final
+{
+    std::array<wil::com_ptr_nothrow<ID3D11Texture2D>, 2> textures;
+    std::array<wil::com_ptr_nothrow<ID3D11RenderTargetView>, 2> targets;
+    std::array<wil::com_ptr_nothrow<ID3D11ShaderResourceView>, 2> views;
+    uint32_t width  = 0;
+    uint32_t height = 0;
+};
+
 class MatrixRainDeviceResources final
 {
 public:
@@ -420,7 +429,7 @@ public:
         }
         if (_deviceIdentity == device && _constantBuffer)
         {
-            return S_OK;
+            return _bloomRequestedWidth ? EnsureBloomTargets(_bloomRequestedWidth, _bloomRequestedHeight) : S_OK;
         }
 
         wil::com_ptr_nothrow<ID3D11VertexShader> backgroundVertexShader;
@@ -604,11 +613,14 @@ public:
             return result;
         }
 
-        const uint32_t requestedBloomWidth  = _bloomRequestedWidth;
-        const uint32_t requestedBloomHeight = _bloomRequestedHeight;
+        BloomTargets bloom;
+        if (_bloomRequestedWidth)
+        {
+            result = CreateBloomTargets(device, _bloomRequestedWidth, _bloomRequestedHeight, bloom);
+            if (FAILED(result))
+                return result;
+        }
         Reset();
-        _bloomRequestedWidth            = requestedBloomWidth;
-        _bloomRequestedHeight           = requestedBloomHeight;
         _deviceIdentity                 = device;
         _backgroundVertexShader         = std::move(backgroundVertexShader);
         _backgroundPixelShader          = std::move(backgroundPixelShader);
@@ -628,11 +640,11 @@ public:
         _alphaBlend                     = std::move(alphaBlend);
         _additiveBlend                  = std::move(additiveBlend);
         _constantBuffer                 = std::move(constantBuffer);
+        _bloom                          = std::move(bloom);
 #if defined(ENABLE_TESTS)
         gLiveDeviceResourceSetCount.fetch_add(1, std::memory_order_relaxed);
 #endif
-        // A device recreated after a size notification rebuilds the bloom targets for that size.
-        return _bloomRequestedWidth != 0 ? EnsureBloomTargets(_bloomRequestedWidth, _bloomRequestedHeight) : S_OK;
+        return S_OK;
     }
 
     // The bloom targets follow the largest viewport the host draws the widget at (OnTargetSizeChanged), at a quarter
@@ -640,22 +652,30 @@ public:
     // never failed, when the targets are missing or too small.
     [[nodiscard]] HRESULT EnsureBloomTargets(uint32_t widthPixels, uint32_t heightPixels) noexcept
     {
+        if (_deviceIdentity)
+        {
+            const HRESULT result = CreateBloomTargets(_deviceIdentity, widthPixels, heightPixels, _bloom);
+            if (FAILED(result))
+                return result;
+        }
         _bloomRequestedWidth  = widthPixels;
         _bloomRequestedHeight = heightPixels;
-        if (! _deviceIdentity)
+        return S_OK;
+    }
+
+private:
+    [[nodiscard]] static HRESULT CreateBloomTargets(ID3D11Device* device, uint32_t widthPixels, uint32_t heightPixels, BloomTargets& bloom) noexcept
+    {
+        const uint32_t width  = std::max(1U, widthPixels / kBloomDivisor + (widthPixels % kBloomDivisor != 0));
+        const uint32_t height = std::max(1U, heightPixels / kBloomDivisor + (heightPixels % kBloomDivisor != 0));
+        if (width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+            return E_INVALIDARG;
+        if (bloom.width == width && bloom.height == height && bloom.views[0] && bloom.views[1])
         {
             return S_OK;
         }
-        const uint32_t width  = std::max(1U, (widthPixels + kBloomDivisor - 1) / kBloomDivisor);
-        const uint32_t height = std::max(1U, (heightPixels + kBloomDivisor - 1) / kBloomDivisor);
-        if (_bloomWidth == width && _bloomHeight == height && _bloomViews[0] && _bloomViews[1])
-        {
-            return S_OK;
-        }
-        std::array<wil::com_ptr_nothrow<ID3D11Texture2D>, 2> textures;
-        std::array<wil::com_ptr_nothrow<ID3D11RenderTargetView>, 2> targets;
-        std::array<wil::com_ptr_nothrow<ID3D11ShaderResourceView>, 2> views;
-        for (size_t index = 0; index < textures.size(); ++index)
+        BloomTargets next;
+        for (size_t index = 0; index < next.textures.size(); ++index)
         {
             D3D11_TEXTURE2D_DESC description{};
             description.Width            = width;
@@ -666,30 +686,29 @@ public:
             description.SampleDesc.Count = 1;
             description.Usage            = D3D11_USAGE_DEFAULT;
             description.BindFlags        = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-            HRESULT result               = _deviceIdentity->CreateTexture2D(&description, nullptr, textures[index].put());
+            HRESULT result               = device->CreateTexture2D(&description, nullptr, next.textures[index].put());
             if (FAILED(result))
             {
                 return result;
             }
-            result = _deviceIdentity->CreateRenderTargetView(textures[index].get(), nullptr, targets[index].put());
+            result = device->CreateRenderTargetView(next.textures[index].get(), nullptr, next.targets[index].put());
             if (FAILED(result))
             {
                 return result;
             }
-            result = _deviceIdentity->CreateShaderResourceView(textures[index].get(), nullptr, views[index].put());
+            result = device->CreateShaderResourceView(next.textures[index].get(), nullptr, next.views[index].put());
             if (FAILED(result))
             {
                 return result;
             }
         }
-        _bloomTextures = std::move(textures);
-        _bloomTargets  = std::move(targets);
-        _bloomViews    = std::move(views);
-        _bloomWidth    = width;
-        _bloomHeight   = height;
+        next.width  = width;
+        next.height = height;
+        bloom       = std::move(next);
         return S_OK;
     }
 
+public:
     void Reset() noexcept
     {
 #if defined(ENABLE_TESTS)
@@ -698,16 +717,7 @@ public:
             gLiveDeviceResourceSetCount.fetch_sub(1, std::memory_order_relaxed);
         }
 #endif
-        for (size_t index = 0; index < _bloomTextures.size(); ++index)
-        {
-            _bloomViews[index].reset();
-            _bloomTargets[index].reset();
-            _bloomTextures[index].reset();
-        }
-        _bloomWidth           = 0;
-        _bloomHeight          = 0;
-        _bloomRequestedWidth  = 0;
-        _bloomRequestedHeight = 0;
+        _bloom = {};
         _constantBuffer.reset();
         _additiveBlend.reset();
         _alphaBlend.reset();
@@ -742,8 +752,8 @@ public:
         // viewport. A frame the targets cannot hold simply gets no bloom.
         const uint32_t bloomWidth  = (frame.widthPixels + kBloomDivisor - 1) / kBloomDivisor;
         const uint32_t bloomHeight = (frame.heightPixels + kBloomDivisor - 1) / kBloomDivisor;
-        const bool bloom = _configuration.glowPercent != 0 && _grid.instanceCount != 0 && _bloomViews[0] && _bloomViews[1] && bloomWidth <= _bloomWidth &&
-                           bloomHeight <= _bloomHeight;
+        const bool bloom = _configuration.glowPercent != 0 && _grid.instanceCount != 0 && _bloom.views[0] && _bloom.views[1] && bloomWidth <= _bloom.width &&
+                           bloomHeight <= _bloom.height;
         const MatrixRainConstants constants{
             {frame.widthPixels, frame.heightPixels, _configuration.seed, _grid.rows},
             {_grid.columns, _grid.activeColumns, _grid.densityPercent, _grid.fullBlockActive},
@@ -754,8 +764,8 @@ public:
             {_backgroundColor[0], _backgroundColor[1], _backgroundColor[2], _backgroundColor[3]},
             {static_cast<float>(_configuration.glowPercent) / 100.0f,
              _grid.horizontalMargin,
-             bloom ? static_cast<float>(bloomWidth) / static_cast<float>(_bloomWidth) : 0.0f,
-             bloom ? static_cast<float>(bloomHeight) / static_cast<float>(_bloomHeight) : 0.0f},
+             bloom ? static_cast<float>(bloomWidth) / static_cast<float>(_bloom.width) : 0.0f,
+             bloom ? static_cast<float>(bloomHeight) / static_cast<float>(_bloom.height) : 0.0f},
         };
 
         D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -821,14 +831,14 @@ public:
         }
         constexpr std::array clearColor{0.0f, 0.0f, 0.0f, 0.0f};
         const D3D11_VIEWPORT bloomViewport{0.0f, 0.0f, static_cast<float>(bloomWidth), static_cast<float>(bloomHeight), 0.0f, 1.0f};
-        ID3D11RenderTargetView* firstTargets[]  = {_bloomTargets[0].get()};
-        ID3D11RenderTargetView* secondTargets[] = {_bloomTargets[1].get()};
+        ID3D11RenderTargetView* firstTargets[]  = {_bloom.targets[0].get()};
+        ID3D11RenderTargetView* secondTargets[] = {_bloom.targets[1].get()};
         ID3D11RenderTargetView* hostTargets[]   = {hostTarget.get()};
-        ID3D11ShaderResourceView* firstViews[]  = {_bloomViews[0].get()};
-        ID3D11ShaderResourceView* secondViews[] = {_bloomViews[1].get()};
+        ID3D11ShaderResourceView* firstViews[]  = {_bloom.views[0].get()};
+        ID3D11ShaderResourceView* secondViews[] = {_bloom.views[1].get()};
 
-        context->ClearRenderTargetView(_bloomTargets[0].get(), clearColor.data());
-        context->ClearRenderTargetView(_bloomTargets[1].get(), clearColor.data());
+        context->ClearRenderTargetView(_bloom.targets[0].get(), clearColor.data());
+        context->ClearRenderTargetView(_bloom.targets[1].get(), clearColor.data());
         context->OMSetRenderTargets(1, firstTargets, nullptr);
         context->RSSetViewports(1, &bloomViewport);
         context->VSSetShader(_glyphVertexShader.get(), nullptr, 0);
@@ -943,11 +953,7 @@ private:
     wil::com_ptr_nothrow<ID3D11PixelShader> _bloomBlurHorizontalPixelShader;
     wil::com_ptr_nothrow<ID3D11PixelShader> _bloomBlurVerticalPixelShader;
     wil::com_ptr_nothrow<ID3D11PixelShader> _bloomCompositePixelShader;
-    std::array<wil::com_ptr_nothrow<ID3D11Texture2D>, 2> _bloomTextures;
-    std::array<wil::com_ptr_nothrow<ID3D11RenderTargetView>, 2> _bloomTargets;
-    std::array<wil::com_ptr_nothrow<ID3D11ShaderResourceView>, 2> _bloomViews;
-    uint32_t _bloomWidth           = 0;
-    uint32_t _bloomHeight          = 0;
+    BloomTargets _bloom;
     uint32_t _bloomRequestedWidth  = 0;
     uint32_t _bloomRequestedHeight = 0;
     wil::com_ptr_nothrow<ID3D11Texture2D> _atlas;
@@ -1044,7 +1050,7 @@ public:
             return E_INVALIDARG;
         }
         // The glyph atlas is a fixed baked table that does not track the target size; the bloom targets do, at a
-        // quarter of the largest viewport, and this is the one callback allowed to create them.
+        // quarter of the largest viewport. Save the accepted size for device recreation.
         if (context->widthPixels == 0 || context->heightPixels == 0)
         {
             return S_OK;

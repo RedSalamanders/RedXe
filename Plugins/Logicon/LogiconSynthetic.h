@@ -74,6 +74,11 @@ public:
     {
         _unresponsive = unresponsive;
     }
+    // Apply the reporting write, then fail its transport status once.
+    void FailNextDiversion(uint16_t control) noexcept
+    {
+        _failDiversion = control;
+    }
 
     // Port side.
     [[nodiscard]] HRESULT HandleWrite(const uint8_t* report, uint32_t bytes) noexcept;
@@ -98,6 +103,7 @@ private:
     SyntheticImageRecord _streaming{};
     std::array<uint8_t, 2> _pageFlags{};
     std::array<uint8_t, kDialpadButtonCount> _dialFlags{};
+    uint16_t _failDiversion   = 0;
     bool _resetSeen           = false;
     bool _hideDisplayFromRoot = false;
     bool _dialpad             = false;

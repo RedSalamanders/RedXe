@@ -139,7 +139,8 @@ receiver child with a HID++ device index other than `0xFF`) is not driven.
   ("Left Scroll As Button 7"), all flags `0x31`, group 1. Connect stores the reporting of every button the settings
   bind and diverts those with `| 0x03`; they then arrive as `[11][FF][0A][00][cid][cid]…` and are folded into a
   four-bit dial-button mask with the same press-edge rule as the page buttons. Stop or disconnect restores the
-  stored flags; a settings apply that binds a different set restores and reconnects at once.
+  stored flags when the device is reachable. Partial diversion rolls back each attempted reporting write, including
+  a write whose acknowledgement was lost. A settings apply that binds a different set restores and reconnects at once.
 - Dial and roller: no HID++ event arrives for either while turning them (75 s capture with every control diverted),
   so they are read as the mouse collection's wheels through Raw Input. While the dialpad is present (the last
   discovery enumerated its vendor collection) and at least one `turns` binding has a valid action, the lane creates
@@ -153,10 +154,13 @@ receiver child with a HID++ device index other than `0xFF`) is not driven.
   `hDevice`, forgotten on every hotplug change. `RI_MOUSE_HWHEEL` is taken as the dial and `RI_MOUSE_WHEEL` as the
   roller, each summed in raw HID units (120 per detent on a classic wheel) with an event count; the monitor prints
   the raw source next to each so a wrong assignment is visible. Raw mouse buttons and X/Y motion are counted for
-  diagnostics only. When discovery no longer finds the dialpad, no valid turn is bound any more, or the lane stops,
+  diagnostics only. Physical disconnect clears presence immediately. When discovery no longer finds the dialpad,
+  no valid turn is bound any more, or the lane stops,
   the sink is unregistered, the lane thread's queue is drained while the window still exists (until it is empty, at
   most 16,384 messages, so every queued `WM_INPUT` reaches the window procedure and `DefWindowProc`), the window is
-  then destroyed, and the wheel state cleared; a later process owner is never unregistered. Raw Input does not
+  then destroyed, and the wheel state cleared; a later process owner is never unregistered. `WM_NCDESTROY` detaches
+  the listener and removes its registration. Cross-thread shutdown detaches dispatch before asking the window thread
+  to destroy the HWND. Raw Input does not
   divert: the desktop still receives the wheel (`0x4610`, the only candidate for diverting it, stays undecoded by
   decision).
 - The dialpad never blocks the keypad: discovery, backoff, and disconnects are tracked per device, and either may be
@@ -224,7 +228,8 @@ One temporary font session serves the preparation's strings and releases every o
 failure. An unchanged failed preparation returns `S_FALSE` before font/raster/upload work; a changed visible
 publication, DPI/tile/raised extent, visibility transition or device recreation permits recovery. Its bounded key
 is 32 bytes plus a failure flag, with no extra snapshot, worker, timer or allocation. Hidden or unprepared paint
-MUST NOT draw or accept new control taps; Up/Cancel still releases an already held virtual control. Reshow and
+MUST NOT draw or accept new control taps. Up, Cancel, hide and destruction release an already held virtual control,
+including when the service's press queue is full. Reshow and
 device creation invalidate paint/input until preparation succeeds. Linear glyph sampling clamps to that cell's
 half-texel bounds to prevent a cached neighboring accent from changing unrelated text pixels.
 

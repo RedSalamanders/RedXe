@@ -14,9 +14,9 @@ Official alerts are shown for locations in Europe (MeteoAlarm), the United State
 
 A non-empty `location` always wins. City names are looked up once; `lat,lon` is used directly. If lookup of a configured city fails, Weather does not fall back to the PC location.
 
-An empty `location` may use a one-shot Windows location helper. That helper never shows a permission prompt or changes Windows settings. If every source fails, set a city yourself.
+An empty `location` lets Weather ask Windows for a location. The helper uses existing permissions and settings. Temporary failures get up to three attempts while the widget is active. If Windows cannot provide a location, enter a city in widget settings.
 
-The chosen city (or coordinates) is saved for later runs. The tile fills its height: as many upcoming days as fit are listed, and on a larger tile the hourly strip and the day rows grow with the space. Hours or days that still do not fit are paged: a row of page dots sits at the bottom right, next to the source line; tap a dot, swipe, or scroll to see them (one wheel notch is one page, and the wheel stays with the tile while it shows page dots). While the hourly strip is paging, days that do not fit are counted as `+N` beside the dots. Double-click or double-tap raises the widget for a taller daily list.
+Weather uses the coordinates for forecasts while it looks up the city. It saves the city for later runs, or saves the coordinates after three unsuccessful city lookups. The tile fills its height: as many upcoming days as fit are listed, and on a larger tile the hourly strip and the day rows grow with the space. Hours or days that still do not fit are paged: a row of page dots sits at the bottom right, next to the source line; tap a dot, swipe, or scroll to see them (one wheel notch is one page, and the wheel stays with the tile while it shows page dots). While the hourly strip is paging, days that do not fit are counted as `+N` beside the dots. Double-click or double-tap raises the widget for a taller daily list.
 
 ## Parameters
 

@@ -22,5 +22,12 @@ struct WeatherLocationPosition
 
 using WeatherLocationProvider = HRESULT (*)(void* context, WeatherLocationSource source, WeatherLocationPosition& position) noexcept;
 
-// This policy has no COM/WinRT dependency. Provider failures and unusable results advance to the next source.
+// The helper's exit status preserves transient unavailability for the widget's bounded retry.
+inline constexpr DWORD kWeatherLocationRetryExitCode = ERROR_RETRY;
+[[nodiscard]] constexpr bool WeatherLocationCanRetry(HRESULT result) noexcept
+{
+    return result == HRESULT_FROM_WIN32(ERROR_TIMEOUT) || result == HRESULT_FROM_WIN32(ERROR_RETRY) || result == HRESULT_FROM_WIN32(ERROR_NOT_READY);
+}
+
+// Provider failures and unusable positions advance to the next source before any retry is requested.
 HRESULT WeatherResolveLocation(WeatherLocationProvider provider, void* context, uint64_t now, WeatherLocationPosition& position) noexcept;

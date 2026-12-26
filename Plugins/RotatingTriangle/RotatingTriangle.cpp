@@ -84,18 +84,19 @@ constexpr std::array kVertices{
 class TriangleDeviceResources final
 {
 public:
-    [[nodiscard]] HRESULT Initialize(ID3D11Device* device) noexcept
+    [[nodiscard]] HRESULT Acquire(ID3D11Device* device) noexcept
     {
         if (! device)
         {
             return E_POINTER;
         }
-        if (_deviceIdentity == device && _constantBuffer)
+        if (_deviceIdentity)
         {
+            if (_deviceIdentity != device)
+                return E_UNEXPECTED;
+            ++_users;
             return S_OK;
         }
-
-        Reset();
 
         wil::com_ptr_nothrow<ID3D11VertexShader> vertexShader;
         HRESULT result = device->CreateVertexShader(g_RotatingTriangleVertexShader, sizeof(g_RotatingTriangleVertexShader), nullptr, vertexShader.put());
@@ -153,11 +154,14 @@ public:
         _inputLayout    = std::move(inputLayout);
         _vertexBuffer   = std::move(vertexBuffer);
         _constantBuffer = std::move(constantBuffer);
+        _users          = 1;
         return S_OK;
     }
 
-    void Reset() noexcept
+    void Release() noexcept
     {
+        if (! _users || --_users)
+            return;
         _constantBuffer.reset();
         _vertexBuffer.reset();
         _inputLayout.reset();
@@ -204,6 +208,7 @@ public:
 
 private:
     ID3D11Device* _deviceIdentity = nullptr;
+    uint32_t _users               = 0;
     wil::com_ptr_nothrow<ID3D11VertexShader> _vertexShader;
     wil::com_ptr_nothrow<ID3D11PixelShader> _pixelShader;
     wil::com_ptr_nothrow<ID3D11InputLayout> _inputLayout;
@@ -237,6 +242,11 @@ public:
           _phase(static_cast<float>(instanceHash % 6283U) * 0.001f),
           _colorOffset(instanceHash % 3U)
     {
+    }
+
+    ~RotatingTriangleWidget()
+    {
+        OnDeviceLost();
     }
 
     HRESULT STDMETHODCALLTYPE SetVisible(BOOL) noexcept override
@@ -274,12 +284,19 @@ public:
         {
             return E_INVALIDARG;
         }
-        return _resources->Initialize(context->device);
+        if (_attachedDevice == context->device)
+            return S_OK;
+        OnDeviceLost();
+        const HRESULT result = _resources->Acquire(context->device);
+        if (SUCCEEDED(result))
+            _attachedDevice = context->device;
+        return result;
     }
 
     void STDMETHODCALLTYPE OnDeviceLost() noexcept override
     {
-        _resources->Reset();
+        if (std::exchange(_attachedDevice, nullptr))
+            _resources->Release();
     }
 
     HRESULT STDMETHODCALLTYPE OnTargetSizeChanged(const RedXeGpuTargetSizeContext* context) noexcept override
@@ -305,6 +322,9 @@ public:
         {
             return E_INVALIDARG;
         }
+
+        if (! _attachedDevice)
+            return E_UNEXPECTED;
 
         float scaleX = 1.0f;
         float scaleY = 1.0f;
@@ -332,6 +352,7 @@ public:
 private:
     wil::com_ptr_nothrow<IRedXeWidgetProvider> _providerOwner;
     TriangleDeviceResources* _resources;
+    ID3D11Device* _attachedDevice = nullptr;
     float _speed;
     float _phase;
     uint32_t _colorOffset;

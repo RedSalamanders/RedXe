@@ -2306,6 +2306,15 @@ struct RenderTarget final
         std::wprintf(L"Launcher page swipe committed without a settle offset.\n");
         return kTestFailure;
     }
+    const RedXePointerEvent pauseDown{sizeof(RedXePointerEvent), 3, RedXePointerKindTouch, RedXePointerPhaseDown, 80.0f, 80.0f};
+    RedXePointerEvent pauseUp = pauseDown;
+    pauseUp.phase             = RedXePointerPhaseUp;
+    if (interactive->OnPointer(&pauseDown) != S_OK || interactive->OnPointer(&pauseUp) != S_OK || FAILED(getDiagnostics(&diagnostics)) ||
+        diagnostics.pageSettling == 0 || diagnostics.launchCount != launchesBefore)
+    {
+        std::wprintf(L"Launcher tap during settling did not resume the page animation.\n");
+        return kTestFailure;
+    }
     Sleep(300);
     result = RenderFrame(*gpu, target, 0.6f, 1.0f / 60.0f, 0.0f, 160, 160);
     result = getDiagnostics(&diagnostics);
@@ -2661,7 +2670,14 @@ constexpr GUID kTextureLifetimeId{0x5A1D99B2, 0x79BA, 0x4E60, {0x89, 0x11, 0xA5,
                 return kTestFailure;
             if (count && FAILED(MarkIconTexture(target, liveTexture)))
                 return kTestFailure;
+            wil::com_ptr_nothrow<IRedXeWidget> sibling;
+            wil::com_ptr_nothrow<IRedXeGpuWidget> siblingGpu;
+            if (count == 0 && (FAILED(provider->CreateWidget(kWidgetTypeId, "launcher.capacity.sibling", sibling.put())) ||
+                               FAILED(AttachGpu(*sibling, target, siblingGpu.put())) || FAILED(sibling->SetVisible(TRUE))))
+                return kTestFailure;
             gpu->OnDeviceLost();
+            if (siblingGpu && FAILED(RenderFrame(*siblingGpu, target, 0, 0)))
+                return kTestFailure;
             target.context->ClearState();
             // Test-only submission drains deferred runtime references before observing final COM ownership.
             target.context->Flush();
@@ -2672,8 +2688,22 @@ constexpr GUID kTextureLifetimeId{0x5A1D99B2, 0x79BA, 0x4E60, {0x89, 0x11, 0xA5,
             }
             const RedXeGpuDeviceContext recreated{sizeof(RedXeGpuDeviceContext), target.device.get(), DXGI_FORMAT_B8G8R8A8_UNORM, target.featureLevel};
             const uint64_t extracts = after.extractCalls;
-            if (FAILED(gpu->OnDeviceCreated(&recreated)) || FAILED(RenderFrame(*gpu, target, 0, 0)) || FAILED(getDiagnostics(&after)) ||
-                after.extractCalls != extracts)
+            if (count == 8 && (! setFailure || FAILED(setFailure(1))))
+                return kTestFailure;
+            if (FAILED(gpu->OnDeviceCreated(&recreated)))
+                return kTestFailure;
+            if (count == 8)
+            {
+                const RedXePointerEvent tap{sizeof(tap), 1, RedXePointerKindTouch, RedXePointerPhaseDown, 80.0f, 80.0f};
+                wil::com_ptr_nothrow<IRedXeInteractiveWidget> input;
+                wil::com_ptr_nothrow<IRedXeConstructionStateWidget> readiness;
+                RedXeConstructionState state{};
+                if (FAILED(widget.query_to(input.put())) || FAILED(widget.query_to(readiness.put())) || FAILED(readiness->GetConstructionState(&state)) ||
+                    state != RedXeConstructionStateNeedsPreparation || input->OnPointer(&tap) != S_FALSE || prepared->Prepare(&preparation) != S_OK ||
+                    FAILED(readiness->GetConstructionState(&state)) || state != RedXeConstructionStateReady)
+                    return kTestFailure;
+            }
+            if (FAILED(RenderFrame(*gpu, target, 0, 0)) || FAILED(getDiagnostics(&after)) || after.extractCalls != extracts)
                 return kTestFailure;
             wil::com_ptr_nothrow<ID3D11Texture2D> texture;
             result = BoundIconTexture(target, texture);

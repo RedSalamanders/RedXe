@@ -208,6 +208,7 @@ private:
     [[nodiscard]] HRESULT TryOpenDevice(HANDLE stopEvent) noexcept;
     void CloseDevice(HANDLE stopEvent, bool restore) noexcept;
     [[nodiscard]] HRESULT TryOpenDialpad(HANDLE stopEvent) noexcept;
+    void CloseDialpadSession(HANDLE stopEvent, bool restore) noexcept;
     void CloseDialpad(HANDLE stopEvent, bool restore) noexcept;
     // Starts or stops the process-wide Raw Input sink when "dialpad present and a turn bound" changes; the HID++
     // session plays no part.
@@ -259,6 +260,7 @@ private:
     std::array<FaceOverride, kKeyCount> _overrides{};
     uint32_t _overrideGeneration = 0;
     std::array<InjectedControl, kMaximumInjectedControls> _injected{};
+    ControlState _overflowReleases{};
     uint32_t _injectedCount     = 0;
     uint32_t _brightnessRequest = 0;
 #if defined(ENABLE_TESTS)

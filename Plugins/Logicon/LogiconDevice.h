@@ -146,6 +146,14 @@ public:
     [[nodiscard]] uint32_t CopyTrace(TraceEntry* entries, uint32_t capacity) const noexcept;
 
 private:
+    enum class SessionState : uint8_t
+    {
+        Detached,
+        Attached,
+        Negotiating,
+        Ready
+    };
+
     [[nodiscard]] HidPort* PortForOutput(uint8_t reportId) const noexcept;
     [[nodiscard]] HidPort* PortForFeature(uint8_t reportId) const noexcept;
     [[nodiscard]] HRESULT WriteReport(const uint8_t* report, uint32_t bytes, HANDLE stopEvent) noexcept;
@@ -163,6 +171,7 @@ private:
     [[nodiscard]] HRESULT ResolveFeatureThroughSet(uint16_t featureId, HANDLE stopEvent, uint8_t& index) noexcept;
     // Reads each control's 0x1B04 reporting, remembers it for Restore, and diverts the control.
     [[nodiscard]] HRESULT DivertControls(const uint16_t* controls, uint32_t count, HANDLE stopEvent) noexcept;
+    [[nodiscard]] HRESULT RestoreControls(HANDLE stopEvent, bool& answering) noexcept;
     void HandleInput(const uint8_t* report, uint32_t bytes, bool& changed) noexcept;
     void Trace(const uint8_t* report, uint32_t bytes, bool outbound) noexcept;
 
@@ -177,8 +186,7 @@ private:
     std::array<CidReporting, kMaximumSavedControls> _savedControls{};
     uint32_t _savedControlCount   = 0;
     uint32_t _divertedDialButtons = 0;
-    bool _connected               = false;
-    bool _restored                = true;
+    SessionState _state           = SessionState::Detached;
     std::array<TraceEntry, kTraceSlots> _trace{};
     uint32_t _traceHead  = 0;
     uint32_t _traceCount = 0;

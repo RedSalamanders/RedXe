@@ -3,6 +3,7 @@
 #include "PlugInterfaces/FactoryImpl.h"
 #include "PlugInterfaces/Host.h"
 #include "PlugInterfaces/Widget.h"
+#include "Plugins/WeatherLocation/LocationPolicy.h"
 #include "Weather.Tests.Contract.h"
 #include "WeatherGpu.h"
 #include "WeatherHttp.h"
@@ -658,7 +659,7 @@ public:
         {
             return E_NOTIMPL;
         }
-        const HRESULT result = WeatherGpuAcquire(context->device);
+        const HRESULT result = WeatherGpuAcquire(context->device, _gpuHeld.load(std::memory_order_acquire));
         if (SUCCEEDED(result))
         {
             _gpuHeld.store(true, std::memory_order_release);
@@ -711,7 +712,8 @@ public:
             context->dpi, context->tileWidthPixels, context->tileHeightPixels, context->raisedWidthPixels, context->raisedHeightPixels};
         AcquireSRWLockShared(&_lock);
         const uint64_t revision = _snapshotRevision;
-        if ((_paintReady && _paintRevision == revision) || (_preparationFailed && _failedRevision == revision && _failedPreparationExtents == extents))
+        if ((_paintReady && _paintRevision == revision && _preparedGlyphEpoch == resources->EvictionEpoch()) ||
+            (_preparationFailed && _failedRevision == revision && _failedPreparationExtents == extents))
         {
             ReleaseSRWLockShared(&_lock);
             return S_FALSE;
@@ -722,6 +724,8 @@ public:
         _paintReady             = false;
         const auto releaseFonts = wil::scope_exit([resources]() noexcept { resources->ReleasePreparationFonts(); });
         const HRESULT result    = EnsureSnapshotGlyphs(*resources, snapshot);
+        resources->UploadDirtyGlyphs();
+        _preparedGlyphEpoch = resources->EvictionEpoch();
         if (FAILED(result))
         {
             _preparationFailed        = true;
@@ -732,7 +736,6 @@ public:
 #endif
             return result;
         }
-        resources->UploadDirtyGlyphs();
         // Only UI callbacks read/write paint storage. A worker's newer revision stays pending for the next frame.
         _paintSnapshot     = snapshot;
         _paintHasSnapshot  = hasSnapshot;
@@ -870,10 +873,21 @@ public:
     }
 
 private:
-    [[nodiscard]] HRESULT FetchLive(HANDLE cancelEvent, WeatherSnapshot& snapshot, uint32_t& delay) noexcept
+    enum class LocationState
     {
-        delay = kWeatherDefaultRefreshMilliseconds;
-        if (_locationResolved)
+        NeedsCoordinates,
+        NeedsPlaceName,
+        Resolved,
+        Unavailable
+    };
+
+    [[nodiscard]] HRESULT ResolveLocation(HANDLE cancelEvent, WeatherSnapshot& snapshot, WeatherHttpResponse& http, uint32_t& delay) noexcept
+    {
+        constexpr uint32_t maximumAttempts = 3;
+        const bool discover                = _configuration.location[0] == '\0';
+        if (_locationState == LocationState::Unavailable)
+            return _locationResult;
+        if (_locationState == LocationState::NeedsPlaceName || _locationState == LocationState::Resolved)
         {
             snapshot.latitude       = _resolvedLatitude;
             snapshot.longitude      = _resolvedLongitude;
@@ -881,7 +895,9 @@ private:
             snapshot.countryCode    = _resolvedCountry;
             snapshot.hasCoordinates = true;
         }
-        if (! snapshot.hasCoordinates && _configuration.location[0] != '\0')
+        if (_locationState == LocationState::Resolved)
+            return S_OK;
+        if (! snapshot.hasCoordinates && ! discover)
         {
             double latitude  = 0.0;
             double longitude = 0.0;
@@ -891,7 +907,7 @@ private:
                 snapshot.longitude      = longitude;
                 snapshot.hasCoordinates = true;
             }
-            else if (_configuration.location[0] != '\0')
+            else
             {
                 std::array<char, kWeatherMaximumUrlBytes> url{};
                 const HRESULT built = WeatherBuildLocationSearchUrl(_configuration.location.data(), url.data(), static_cast<uint32_t>(url.size()));
@@ -899,7 +915,6 @@ private:
                 {
                     return built;
                 }
-                WeatherHttpResponse http{};
                 const HRESULT fetch = WeatherHttpGet(url.data(), cancelEvent, http);
                 if (FAILED(fetch))
                 {
@@ -916,35 +931,39 @@ private:
         }
         if (! snapshot.hasCoordinates)
         {
-            if (! _locationAttempted)
-            {
+            const wchar_t* helperArgument = nullptr;
 #if defined(ENABLE_TESTS)
-                gLocationHelperRuns.fetch_add(1, std::memory_order_relaxed);
-                const uint32_t mode = gTestHelperMode.load(std::memory_order_relaxed);
-                _locationResult     = WeatherLocateWithHelper(cancelEvent,
-                                                              snapshot.latitude,
-                                                              snapshot.longitude,
-                                                              mode == 1   ? L"--test-result"
-                                                              : mode == 2 ? L"--test-unavailable"
-                                                              : mode == 3 ? L"--test-coarse"
-                                                              : mode == 4 ? L"--test-cached"
-                                                              : mode == 5 ? L"--test-default"
-                                                                          : nullptr);
-#else
-                _locationResult = WeatherLocateWithHelper(cancelEvent, snapshot.latitude, snapshot.longitude, nullptr);
+            gLocationHelperRuns.fetch_add(1, std::memory_order_relaxed);
+            const uint32_t mode = gTestHelperMode.load(std::memory_order_relaxed);
+            helperArgument      = mode == 1   ? L"--test-result"
+                                  : mode == 2 ? L"--test-unavailable"
+                                  : mode == 3 ? L"--test-coarse"
+                                  : mode == 4 ? L"--test-cached"
+                                  : mode == 5 ? L"--test-default"
+                                  : mode == 6 ? L"--test-transient"
+                                              : nullptr;
 #endif
-                _locationAttempted = _locationResult != HRESULT_FROM_WIN32(ERROR_CANCELLED);
-            }
-            if (FAILED(_locationResult))
+            const HRESULT result = WeatherLocateWithHelper(cancelEvent, snapshot.latitude, snapshot.longitude, helperArgument);
+            if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED))
+                return result;
+            if (FAILED(result))
             {
-                ReportFetchFailure(L"Location unavailable. Enter a city in widget settings.");
-                return _locationResult;
+                ++_discoveryAttempts;
+                _locationResult = result;
+                if (! WeatherLocationCanRetry(result) || _discoveryAttempts == maximumAttempts)
+                    _locationState = LocationState::Unavailable;
+                ReportFetchFailure(_locationState == LocationState::Unavailable ? L"Location unavailable. Enter a city in widget settings."
+                                                                                : L"Location temporarily unavailable. Retrying.");
+                return result;
             }
             snapshot.hasCoordinates = true;
         }
 
-        WeatherHttpResponse http{};
-        if (snapshot.hasCoordinates && snapshot.locationName[0] == L'\0')
+        // Keep the accepted fix for forecast requests and subsequent city lookups.
+        _resolvedLatitude  = snapshot.latitude;
+        _resolvedLongitude = snapshot.longitude;
+        _locationState     = LocationState::NeedsPlaceName;
+        if (snapshot.locationName[0] == L'\0')
         {
             std::array<char, kWeatherMaximumUrlBytes> reverseUrl{};
             sprintf_s(reverseUrl.data(),
@@ -952,7 +971,10 @@ private:
                       "https://nominatim.openstreetmap.org/reverse?lat=%.4f&lon=%.4f&format=json&addressdetails=1&zoom=10",
                       snapshot.latitude,
                       snapshot.longitude);
-            if (SUCCEEDED(WeatherHttpGet(reverseUrl.data(), cancelEvent, http)))
+            const HRESULT reverse = WeatherHttpGet(reverseUrl.data(), cancelEvent, http);
+            if (reverse == HRESULT_FROM_WIN32(ERROR_CANCELLED))
+                return reverse;
+            if (SUCCEEDED(reverse))
             {
                 delay                 = std::max(delay, http.expiresDelayMilliseconds);
                 WeatherSnapshot place = snapshot;
@@ -962,15 +984,14 @@ private:
                     WeatherCopyNarrow(place.countryCode.data(), snapshot.countryCode.data(), snapshot.countryCode.size());
                 }
             }
+            if (discover && snapshot.locationName[0] == L'\0' && ++_placeNameAttempts < maximumAttempts)
+                return S_OK;
         }
 
-        const bool firstResolution = ! _locationResolved;
-        _resolvedLatitude          = snapshot.latitude;
-        _resolvedLongitude         = snapshot.longitude;
-        _resolvedCity              = snapshot.locationName;
-        _resolvedCountry           = snapshot.countryCode;
-        _locationResolved          = true;
-        if (firstResolution && _configuration.location[0] == '\0')
+        _resolvedCity    = snapshot.locationName;
+        _resolvedCountry = snapshot.countryCode;
+        _locationState   = LocationState::Resolved;
+        if (discover)
         {
             std::array<char, 1024> json{};
             uint32_t written = 0;
@@ -986,6 +1007,16 @@ private:
                     (void)queue->QueueWidgetSettings(_instanceId.data(), json.data(), written);
             }
         }
+        return S_OK;
+    }
+
+    [[nodiscard]] HRESULT FetchLive(HANDLE cancelEvent, WeatherSnapshot& snapshot, uint32_t& delay) noexcept
+    {
+        delay = kWeatherDefaultRefreshMilliseconds;
+        WeatherHttpResponse http{};
+        const HRESULT location = ResolveLocation(cancelEvent, snapshot, http, delay);
+        if (FAILED(location))
+            return location;
 
         std::array<char, kWeatherMaximumUrlBytes> forecastUrl{};
         sprintf_s(forecastUrl.data(),
@@ -1507,18 +1538,20 @@ private:
     double _resolvedLongitude = 0.0;
     std::array<wchar_t, kWeatherMaximumNameCharacters> _resolvedCity{};
     std::array<char, 8> _resolvedCountry{};
-    bool _locationResolved  = false;
-    bool _locationAttempted = false;
-    HRESULT _locationResult = E_PENDING;
+    LocationState _locationState = LocationState::NeedsCoordinates;
+    uint32_t _discoveryAttempts  = 0;
+    uint32_t _placeNameAttempts  = 0;
+    HRESULT _locationResult      = E_PENDING;
     std::array<char, 1024> _locationSettings{}; // Protected by _lock; collected on the UI thread.
     uint32_t _locationSettingsBytes = 0;
     IRedXeHost* _host               = nullptr;
     std::array<char, 128> _instanceId{};
     WeatherSnapshot _snapshot{};
     WeatherSnapshot _paintSnapshot{};
-    uint64_t _snapshotRevision = 0; // Protected by _lock with the latest network snapshot.
-    uint64_t _paintRevision    = 0;
-    uint64_t _failedRevision   = 0;
+    uint64_t _snapshotRevision   = 0; // Protected by _lock with the latest network snapshot.
+    uint64_t _paintRevision      = 0;
+    uint64_t _preparedGlyphEpoch = 0;
+    uint64_t _failedRevision     = 0;
     std::array<uint32_t, 5> _failedPreparationExtents{};
     bool _paintHasSnapshot  = false;
     bool _paintReady        = false;

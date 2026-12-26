@@ -51,6 +51,7 @@ void SyntheticKeypad::Reset() noexcept
     _streaming       = SyntheticImageRecord{};
     _pageFlags       = {};
     _dialFlags       = {};
+    _failDiversion   = 0;
     _resetSeen       = false;
     if (_readEvent)
     {
@@ -372,6 +373,11 @@ HRESULT SyntheticKeypad::HandleWrite(const uint8_t* report, uint32_t bytes) noex
             if (function == 3)
             {
                 *flags = report[6];
+                if (control == _failDiversion)
+                {
+                    _failDiversion = 0;
+                    return E_FAIL;
+                }
             }
             response[4] = report[4];
             response[5] = report[5];
