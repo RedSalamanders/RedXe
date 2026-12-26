@@ -1809,6 +1809,51 @@ public:
         return S_OK;
     }
 
+    HRESULT STDMETHODCALLTYPE SetNextGpuSampleForTest(const SystemDataTestGpuRow* rows, uint32_t count) noexcept override
+    {
+        if (! rows)
+            return E_POINTER;
+        if (count > kRedXeMaximumGpuAdapters)
+            return E_INVALIDARG;
+        if (_collecting.test_and_set(std::memory_order_acquire))
+            return HRESULT_FROM_WIN32(ERROR_BUSY);
+        const auto clearCollecting = wil::scope_exit([this] { _collecting.clear(std::memory_order_release); });
+        const HRESULT ready        = PrepareStorageMask(SourceFamilyBit(SourceFamily::Gpu), 0);
+        if (FAILED(ready))
+            return ready;
+
+        auto& gpu = Storage<SourceFamily::Gpu>()._gpu;
+        for (uint32_t index = 0; index < count; ++index)
+        {
+            const auto& sample  = rows[index];
+            auto& adapter       = gpu.adapters[index];
+            adapter             = {};
+            adapter.adapterLuid = sample.adapterLuid;
+            adapter.deviceClass = sample.deviceClass;
+
+            auto& engine              = gpu.engines[index];
+            engine                    = {};
+            engine.adapterLuid        = sample.adapterLuid;
+            engine.utilizationPercent = sample.utilizationPercent;
+            engine.hasUtilization     = sample.hasUtilization != FALSE;
+
+            auto& process              = gpu.processes[index];
+            process                    = {};
+            process.adapterLuid        = sample.adapterLuid;
+            process.processId          = sample.processId;
+            process.utilizationPercent = sample.utilizationPercent;
+            process.hasUtilization     = sample.hasUtilization != FALSE;
+        }
+        std::sort(gpu.adapters.begin(), gpu.adapters.begin() + count, [](const auto& a, const auto& b) noexcept { return a.adapterLuid < b.adapterLuid; });
+        gpu.adapterCount       = count;
+        gpu.engineCount        = count;
+        gpu.processCount       = count;
+        gpu.enginesTruncated   = false;
+        gpu.processesTruncated = false;
+        _gpuTestPending        = true;
+        return S_OK;
+    }
+
     HRESULT STDMETHODCALLTYPE CollectSyntheticProcessSnapshot(uint32_t requestedRows, const RedXeDataSnapshot** snapshot) noexcept override
     {
         if (snapshot)
@@ -2212,19 +2257,28 @@ private:
 #endif
                 _walkReady = RedXeNativeQueryWalk(Storage<SourceFamily::Walk>().buffer, walk);
         }
-        if (needGpuAdapters)
+#if defined(ENABLE_TESTS)
+        if ((needGpuAdapters || needGpuEngines || needGpuProcesses) && _gpuTestPending)
+        {
+            _gpuTestPending    = false;
+            _gpuAdaptersReady  = true;
+            _gpuEnginesReady   = true;
+            _gpuProcessesReady = true;
+        }
+#endif
+        if (needGpuAdapters && ! _gpuAdaptersReady)
         {
             RedXeGpuSampleAdapters(Storage<SourceFamily::Gpu>()._gpu);
             _gpuAdaptersReady = true;
         }
-        if (needGpuEngines)
+        if (needGpuEngines && ! _gpuEnginesReady)
         {
             RedXeGpuSampleEngines(Storage<SourceFamily::Gpu>()._gpu);
             _gpuEnginesReady = true;
         }
-        if (needGpuProcesses)
+        if (needGpuProcesses && ! _gpuProcessesReady)
         {
-            RedXeGpuSampleProcesses(Storage<SourceFamily::Gpu>()._gpu);
+            RedXeGpuSampleProcesses(Storage<SourceFamily::Gpu>()._gpu, _gpuAdaptersReady);
             _gpuProcessesReady = true;
         }
         if (needDisks)
@@ -3147,21 +3201,25 @@ private:
             RedXeGpuSampleEngines(Storage<SourceFamily::Gpu>()._gpu);
             _gpuEnginesReady = true;
         }
-        const uint32_t count = Storage<SourceFamily::Gpu>()._gpu.engineCount;
-        for (uint32_t index = 0; index < count; ++index)
+        const auto& gpu = Storage<SourceFamily::Gpu>()._gpu;
+        uint32_t count  = 0;
+        for (uint32_t source = 0; source < gpu.engineCount; ++source)
         {
-            const RedXeGpuEngineRow& row = Storage<SourceFamily::Gpu>()._gpu.engines[index];
-            RedXeDataValue* values       = Storage<SourceFamily::GpuEngine>()._gpuEngineValues.data() + (static_cast<size_t>(index) * kGpuEngineColumnCount);
-            values[0]                    = UInt64Value(row.adapterLuid, RedXeDataQualityGood);
-            values[1]                    = UInt64Value(row.physicalAdapterIndex, RedXeDataQualityGood);
-            values[2]                    = UInt64Value(row.nodeOrdinal, RedXeDataQualityGood);
-            values[3]                    = UInt64Value(row.engineClass, row.hasClass ? RedXeDataQualityGood : RedXeDataQualityUnavailable);
+            const RedXeGpuEngineRow& row = gpu.engines[source];
+            if (RedXeGpuDeviceClassForLuid(gpu, row.adapterLuid) == kRedXeDeviceClassNpu)
+                continue;
+            const uint32_t index   = count++;
+            RedXeDataValue* values = Storage<SourceFamily::GpuEngine>()._gpuEngineValues.data() + (static_cast<size_t>(index) * kGpuEngineColumnCount);
+            values[0]              = UInt64Value(row.adapterLuid, RedXeDataQualityGood);
+            values[1]              = UInt64Value(row.physicalAdapterIndex, RedXeDataQualityGood);
+            values[2]              = UInt64Value(row.nodeOrdinal, RedXeDataQualityGood);
+            values[3]              = UInt64Value(row.engineClass, row.hasClass ? RedXeDataQualityGood : RedXeDataQualityUnavailable);
             values[4] =
                 Utf16Value(row.friendlyName, Utf16Length(row.friendlyName), row.friendlyName[0] != L'\0' ? RedXeDataQualityGood : RedXeDataQualityUnavailable);
             values[5] = UInt64Value(row.currentFrequencyHz, row.hasFrequency ? RedXeDataQualityGood : RedXeDataQualityUnavailable);
             values[6] = UInt64Value(row.maxFrequencyHz, row.hasFrequency ? RedXeDataQualityGood : RedXeDataQualityUnavailable);
             values[7] = UInt64Value(row.voltageMv, row.hasFrequency ? RedXeDataQualityGood : RedXeDataQualityUnavailable);
-            values[8] = Float64Value(0.0, RedXeDataQualityUnavailable);
+            values[8] = Float64Value(row.utilizationPercent, row.hasUtilization ? RedXeDataQualityGood : RedXeDataQualityUnavailable);
             Storage<SourceFamily::GpuEngine>()._gpuEngineRows[index] = RedXeDataRow{sizeof(RedXeDataRow), values, kGpuEngineColumnCount};
         }
         _gpuEngineSnapshot = RedXeDataSnapshot{
@@ -3182,13 +3240,17 @@ private:
     {
         if (! _gpuProcessesReady)
         {
-            RedXeGpuSampleProcesses(Storage<SourceFamily::Gpu>()._gpu);
+            RedXeGpuSampleProcesses(Storage<SourceFamily::Gpu>()._gpu, _gpuAdaptersReady);
             _gpuProcessesReady = true;
         }
-        const uint32_t count = Storage<SourceFamily::Gpu>()._gpu.processCount;
-        for (uint32_t index = 0; index < count; ++index)
+        const auto& gpu = Storage<SourceFamily::Gpu>()._gpu;
+        uint32_t count  = 0;
+        for (uint32_t source = 0; source < gpu.processCount; ++source)
         {
-            const RedXeGpuProcessRow& row = Storage<SourceFamily::Gpu>()._gpu.processes[index];
+            const RedXeGpuProcessRow& row = gpu.processes[source];
+            if (RedXeGpuDeviceClassForLuid(gpu, row.adapterLuid) == kRedXeDeviceClassNpu)
+                continue;
+            const uint32_t index   = count++;
             RedXeDataValue* values = Storage<SourceFamily::GpuProcess>()._gpuProcessValues.data() + (static_cast<size_t>(index) * kGpuProcessColumnCount);
             values[0]              = UInt64Value(row.processId, RedXeDataQualityGood);
             values[1]              = UInt64Value(row.adapterLuid, RedXeDataQualityGood);
@@ -3654,7 +3716,7 @@ private:
     {
         if (! _gpuProcessesReady)
         {
-            RedXeGpuSampleProcesses(Storage<SourceFamily::Gpu>()._gpu);
+            RedXeGpuSampleProcesses(Storage<SourceFamily::Gpu>()._gpu, _gpuAdaptersReady);
             _gpuProcessesReady = true;
         }
         uint32_t count = 0;
@@ -4332,6 +4394,7 @@ private:
 #if defined(ENABLE_TESTS)
     uint32_t _arenaCommitAttempts = 1;
     uint32_t _arenaFailureAfter   = UINT32_MAX;
+    bool _gpuTestPending          = false;
 #endif
     uint32_t _processValueCapacity     = 0;
     RedXeDataValue* _processValuesBase = nullptr;

@@ -478,46 +478,48 @@ public:
         if (rawMax != 0 && parsedCount == 0)
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 
-        AcquireSRWLockExclusive(&_lock);
+        const auto guard = wil::AcquireSRWLockExclusive(&_lock);
+        if (! _visible.load(std::memory_order_acquire))
+            return S_FALSE;
         _model->IngestSnapshot(scratch.data(), parsedCount, nowMs);
         _modelDirty = true;
         ++_modelRevision;
-        ReleaseSRWLockExclusive(&_lock);
         return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE SetVisible(BOOL visible) noexcept override
     {
-        const bool show     = visible != FALSE;
-        const bool previous = _visible.exchange(show, std::memory_order_acq_rel);
-        if (previous == show)
-        {
+        const bool show = visible != FALSE;
+        if (_visible.load(std::memory_order_acquire) == show)
             return S_OK;
-        }
-        AcquireSRWLockExclusive(&_lock);
+
+        const std::span subscription{std::addressof(_subscription), 1};
         if (show)
         {
-            if (! _model->HasBaseline())
+            HRESULT result = S_OK;
             {
-                _model->ResetBaseline();
+                const auto guard = wil::AcquireSRWLockExclusive(&_lock);
+                result           = ProcessViewerData::SetSubscriptionsActive(subscription, TRUE);
+                if (SUCCEEDED(result))
+                {
+                    if (! _model->HasBaseline())
+                        _model->ResetBaseline();
+                    _visible.store(true, std::memory_order_release);
+                    ClearViewInput();
+                }
             }
-        }
-        else
-        {
-            SaveCacheLocked();
-        }
-        ReleaseSRWLockExclusive(&_lock);
-        _animationScheduled = false;
-        ClearViewInput();
-        if (_subscription)
-        {
-            const HRESULT result = _subscription->SetActive(show ? TRUE : FALSE);
             if (FAILED(result))
-            {
-                return result;
-            }
+                (void)ProcessViewerData::SetSubscriptionsActive(subscription, FALSE);
+            return result;
         }
-        return S_OK;
+
+        _visible.store(false, std::memory_order_release);
+        const HRESULT result = ProcessViewerData::SetSubscriptionsActive(subscription, FALSE);
+        _animationScheduled  = false;
+        ClearViewInput();
+        const auto guard = wil::AcquireSRWLockExclusive(&_lock);
+        SaveCacheLocked();
+        return result;
     }
 
     HRESULT STDMETHODCALLTYPE CollectPersistentSettings(char* jsonUtf8, uint32_t capacityBytes, uint32_t* writtenBytes) noexcept override
@@ -808,6 +810,21 @@ public:
                 return S_FALSE;
 
             _preparedCount = _model->RowCount();
+            std::array<uint32_t, ProcessViewerCache::kProcessMonitorMaxCachedRows> cachedOrder;
+            std::span<const uint32_t> cachedRows;
+            if (_model->UsesCachedDisplay())
+            {
+                // Keep cached children available for a later re-expand and project only the visible subset.
+                const uint32_t cachedCount = std::min(_preparedCount, ProcessViewerCache::kProcessMonitorMaxCachedRows);
+                _preparedCount             = 0;
+                for (uint32_t i = 0; i < cachedCount; ++i)
+                {
+                    const auto& row = _model->Rows()[i];
+                    if (row.indentLevel == 0 || _model->IsExpanded(row.groupKey))
+                        cachedOrder[_preparedCount++] = i;
+                }
+                cachedRows = std::span{cachedOrder}.first(_preparedCount);
+            }
             for (size_t index = 0; index < _preparedViews.size(); ++index)
             {
                 auto& view = _preparedViews[index];
@@ -817,12 +834,24 @@ public:
                     view.grid = ComputeMonitorGridLayout(
                         static_cast<float>(view.width), static_cast<float>(view.height), view.dpi, _preparedCount, _options.columns, viewInputs[5U + index]);
                     const auto first = view.grid.startIdx;
-                    std::copy_n(_model->Rows() + first, view.grid.endIdx - first, _preparedRows->begin() + first);
+                    if (cachedRows.empty())
+                    {
+                        std::copy_n(_model->Rows() + first, view.grid.endIdx - first, _preparedRows->begin() + first);
+                    }
+                    else
+                    {
+                        for (uint32_t i = first; i < view.grid.endIdx; ++i)
+                        {
+                            auto& row    = (*_preparedRows)[i];
+                            row          = _model->Rows()[cachedRows[i]];
+                            row.expanded = row.expandable && _model->IsExpanded(row.groupKey);
+                        }
+                    }
                 }
             }
             const auto& raised = _preparedViews[1];
             const auto& active = raised.width != 0 && raised.height != 0 ? raised.grid : _preparedViews[0].grid;
-            _model->SetViewportWindow(active.startIdx, active.endIdx - active.startIdx);
+            _model->SetViewportWindow(active.startIdx, active.endIdx - active.startIdx, cachedRows);
             _preparedProcesses = _model->ActiveProcessCount();
             _preparedGroups    = _model->GroupCount();
             _preparedSortBy    = _options.sortBy;

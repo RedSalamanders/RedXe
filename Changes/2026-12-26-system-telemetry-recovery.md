@@ -1,0 +1,1 @@
+- Report GPU engine utilization and keep NPU activity in its own datasets. Telemetry widgets can recover from a failed subscription, and Process Monitor keeps cached groups usable while waiting for the next update.

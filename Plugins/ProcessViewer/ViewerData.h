@@ -4,9 +4,36 @@
 
 #include <algorithm>
 #include <cmath>
+#include <span>
+
+#pragma warning(push)
+#pragma warning(disable : 4625 4626 5026 5027 28182)
+#include <wil/com.h>
+#pragma warning(pop)
 
 namespace ProcessViewerData
 {
+// Activation stops at the first refusal. The caller rolls back outside the widget lock so draining
+// callbacks cannot wait for the UI thread to release that lock.
+[[nodiscard]] inline HRESULT SetSubscriptionsActive(std::span<const wil::com_ptr_nothrow<IRedXeDataSubscription>> subscriptions, BOOL active) noexcept
+{
+    HRESULT firstFailure = S_OK;
+    for (const auto& subscription : subscriptions)
+    {
+        if (! subscription)
+            continue;
+        const HRESULT result = subscription->SetActive(active);
+        if (FAILED(result))
+        {
+            if (active)
+                return result;
+            if (SUCCEEDED(firstFailure))
+                firstFailure = result;
+        }
+    }
+    return firstFailure;
+}
+
 [[nodiscard]] inline float SmootherStep(float t) noexcept
 {
     t = std::clamp(t, 0.0f, 1.0f);

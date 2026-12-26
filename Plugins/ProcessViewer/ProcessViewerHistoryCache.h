@@ -162,8 +162,7 @@ void UpdateSharedCpuThermal(uintptr_t hostKey, double maxTempC) noexcept;
                                                  uint32_t maxValues,
                                                  SharedMetricTail& outTail) noexcept;
 
-void SaveLogGraph(LogGraphKind kind, uintptr_t hostKey, uint64_t instanceHash, const CachedLogGraphSnapshot& snapshot) noexcept;
-[[nodiscard]] bool LoadLogGraph(LogGraphKind kind, uintptr_t hostKey, uint64_t instanceHash, CachedLogGraphSnapshot& snapshot) noexcept;
+[[nodiscard]] bool ReadSharedMetricHistory(LogGraphKind kind, uintptr_t hostKey, CachedLogGraphSnapshot& snapshot) noexcept;
 
 void SaveClassicWidget(uint32_t viewerKindIndex,
                        uintptr_t hostKey,

@@ -45,11 +45,23 @@ public:
     }
     HRESULT STDMETHODCALLTYPE SetActive(BOOL value) noexcept override
     {
+        if (value && _failNextActivation)
+        {
+            _failNextActivation = false;
+            return E_ACCESSDENIED;
+        }
         active = value != FALSE;
         return S_OK;
     }
+    void FailNextActivation() noexcept
+    {
+        _failNextActivation = true;
+    }
     wil::com_ptr_nothrow<IRedXeDataSink> sink;
     bool active = false;
+
+private:
+    bool _failNextActivation = false;
 };
 #pragma warning(pop)
 
@@ -81,6 +93,18 @@ public:
         if (! slot.subscription)
             return E_OUTOFMEMORY;
         return slot.subscription->QueryInterface(__uuidof(IRedXeDataSubscription), reinterpret_cast<void**>(output));
+    }
+    void FailNextActivation(const char* dataSet)
+    {
+        const auto slot = std::find_if(
+            _slots.begin(), _slots.end(), [dataSet](const auto& entry) noexcept { return entry.subscription && std::strcmp(entry.id, dataSet) == 0; });
+        Require(slot != _slots.end(), "activation fault target has no subscription");
+        slot->subscription->FailNextActivation();
+    }
+    [[nodiscard]] size_t ActiveCount() const noexcept
+    {
+        return static_cast<size_t>(
+            std::count_if(_slots.begin(), _slots.end(), [](const auto& entry) noexcept { return entry.subscription && entry.subscription->active; }));
     }
     HRESULT Deliver(const RedXeDataSnapshot& snapshot)
     {
@@ -481,6 +505,82 @@ void CheckRanksAndAuxiliaryData(RedXeCreateFn create, Surface& surface)
     Require(cpu.host.requests == 0 && viewer.host.requests == 0, "snapshot easing added unbounded frame requests");
 }
 
+void CheckSubscriptionRecovery(RedXeCreateFn create, Surface& surface)
+{
+    struct ActivationCase final
+    {
+        const char* plugin;
+        const char* type;
+        const char* failDataSet;
+        size_t subscriptions;
+    };
+    constexpr ActivationCase cases[]{
+        {"builtin.gpu-processes", "gpu-processes", "process.activity", 2},
+        {"builtin.process-monitor", "process-monitor", "process.activity", 1},
+        {"builtin.cpu-graph", "cpu-graph", "thermal.sensor", 2},
+    };
+    for (const auto& entry : cases)
+    {
+        Viewer viewer(create, surface, entry.plugin, entry.type, nullptr, false);
+        viewer.host.data->FailNextActivation(entry.failDataSet);
+        Require(viewer.widget->SetVisible(TRUE) == E_ACCESSDENIED && viewer.host.data->ActiveCount() == 0,
+                "failed visibility activation did not roll back all active subscriptions");
+        Require(! viewer.scheduled || ! viewer.Moving(), "a failed show left a frame deadline");
+        Require(viewer.widget->SetVisible(TRUE) == S_OK && viewer.host.data->ActiveCount() == entry.subscriptions,
+                "visibility retry did not activate every subscription");
+        Require(viewer.widget->SetVisible(FALSE) == S_OK && viewer.host.data->ActiveCount() == 0, "recovered viewer failed to deactivate its subscriptions");
+    }
+}
+
+void CheckRaisedPulseMemory(RedXeCreateFn create, Surface& surface)
+{
+    Viewer live(create, surface, "builtin.system-pulse", "system-pulse");
+    Viewer reference(create, surface, "builtin.system-pulse", "system-pulse");
+    wil::com_ptr_nothrow<IRedXeRaisedWidget> liveRaise;
+    wil::com_ptr_nothrow<IRedXeRaisedWidget> referenceRaise;
+    Require(live.widget.query_to(liveRaise.put()) == S_OK && reference.widget.query_to(referenceRaise.put()) == S_OK && referenceRaise->SetRaised(TRUE) == S_OK,
+            "System Pulse raise interfaces unavailable");
+
+    constexpr uint32_t raisedHeight = 448;
+    Observation sample("system.summary", 10);
+    FillSummary(sample, 20.0);
+    live.Send(sample);
+    reference.Send(sample);
+    Require(live.Draw(1) == S_OK && reference.Draw(1, 1, 0.0f, true, Surface::width, raisedHeight) == S_OK, "System Pulse initial RAM draw failed");
+
+    sample.Integer(7, 40'000'000'000);
+    live.Send(sample);
+    reference.Send(sample);
+    Require(live.Draw(2) == S_OK && reference.Draw(2, 1, 0.0f, true, Surface::width, raisedHeight) == S_OK &&
+                reference.Draw(2.5f, 1, 0.5f, true, Surface::width, raisedHeight) == S_OK,
+            "System Pulse updated RAM draw failed");
+    const uint64_t expected = surface.Pixels();
+    Require(liveRaise->SetRaised(TRUE) == S_OK && live.Draw(2.5f, 1, 0.0f, true, Surface::width, raisedHeight) == S_OK && surface.Pixels() == expected,
+            "the first raised System Pulse frame used stale RAM");
+}
+
+void CheckGpuProcessNameEviction(RedXeCreateFn create, Surface& surface)
+{
+    Viewer viewer(create, surface, "builtin.gpu-processes", "gpu-processes");
+    Observation usage("gpu.process", 6);
+    usage.Integer(0, 41001);
+    usage.Text(4, L"3D");
+    usage.Number(5, 25.0);
+    viewer.Send(usage);
+    Require(viewer.Draw(1) == S_OK, "GPU process PID fallback did not render");
+    const uint64_t fallback = surface.Pixels();
+
+    Observation names("process.activity", 2);
+    names.Integer(0, 41001);
+    names.Text(1, L"FirstGpuJob.exe");
+    viewer.Send(names);
+    Require(viewer.Draw(2) == S_OK && surface.Pixels() != fallback, "known GPU process did not render its name");
+
+    names.snapshot.rowCount = 0;
+    viewer.Send(names);
+    Require(viewer.Draw(3) == S_OK && surface.Pixels() == fallback, "GPU process retained an exited PID's name");
+}
+
 void CheckIdleProcessPulse(RedXeCreateFn create, Surface& surface)
 {
     Viewer viewer(create, surface, "builtin.process-viewer", "process-viewer", R"json({"plugin":{},"instance":{"topN":10,"hideIdle":false}})json");
@@ -629,7 +729,10 @@ void CheckPreparedGlyphs(RedXeCreateFn create,
     Require(viewer.widget->SetVisible(FALSE) == S_OK && viewer.Prepare() == S_FALSE, "hidden preparation did work");
 }
 
-void CheckGlyphCellReuse(RedXeCreateFn create, Surface& surface)
+void CheckGlyphCellReuse(RedXeCreateFn create,
+                         ProcessViewerGetTestDiagnosticsFn diagnostics,
+                         decltype(&RedXeProcessViewerFailNextGlyphPreparation) failGlyphs,
+                         Surface& surface)
 {
     // U+FFFF has no font glyph. A fresh blank cell is the reference after a previously inked cell is reused.
     uint64_t emptyGlyph = 0;
@@ -662,11 +765,12 @@ void CheckGlyphCellReuse(RedXeCreateFn create, Surface& surface)
         monitor.Send(monitorSample);
         Require(monitor.Draw(1) == S_OK, "shared atlas monitor control did not draw");
         const auto monitorPixels = surface.Pixels();
-        // Fill beyond the 340 dynamic slots so the first accent is evicted by the sibling.
-        for (uint32_t start = 0; start < 344; start += 32)
+        // The first accent already owns one of the 340 dynamic slots. Fill the other 339.
+        constexpr uint32_t remainingCells = 339;
+        for (uint32_t start = 0; start < remainingCells; start += 32)
         {
             std::array<wchar_t, 33> name{};
-            const uint32_t count = std::min(32U, 344U - start);
+            const uint32_t count = std::min(32U, remainingCells - start);
             for (uint32_t index = 0; index < count; ++index)
                 name[index] = static_cast<wchar_t>(0x0400U + start + index);
             sample.Text(1, name.data());
@@ -675,9 +779,18 @@ void CheckGlyphCellReuse(RedXeCreateFn create, Surface& surface)
         }
         sample.Text(1, L"\uffff");
         viewer.Send(sample);
+        failGlyphs();
+        Require(viewer.Prepare() == E_OUTOFMEMORY, "full-atlas glyph replacement fault did not reach Prepare");
+        Require(monitor.Prepare() == S_FALSE && monitor.Draw(1, 0, 0, false) == S_OK && surface.Pixels() == monitorPixels,
+                "a failed replacement invalidated a sibling's prepared glyph");
+
+        viewer.Send(sample);
         Require(viewer.Draw(1, 0, 0) == S_OK && surface.Pixels() == emptyGlyph, "reused unsupported glyph retained the preceding glyph's ink");
-        Require(monitor.Prepare() == S_OK && monitor.Draw(1, 0, 0, false) == S_OK && surface.Pixels() == monitorPixels,
-                "Process Monitor did not reprepare after a sibling reused its atlas slot");
+        ProcessViewerTestDiagnostics before{sizeof(before)};
+        ProcessViewerTestDiagnostics after{sizeof(after)};
+        Require(diagnostics(&before) == S_OK && monitor.Prepare() == S_OK && diagnostics(&after) == S_OK &&
+                    after.glyphUploadCells == before.glyphUploadCells + 1U && monitor.Draw(1, 0, 0, false) == S_OK && surface.Pixels() == monitorPixels,
+                "the replacement retry skipped its original slot or the sibling could not reload its glyph");
     }
 }
 
@@ -1277,8 +1390,17 @@ void CheckTelemetryWidgets(RedXeCreateFn create, Surface& surface)
         Require(gpu->Render(&gCtx) == S_OK, "recreated process-monitor render failed");
         Require(surface.Pixels() == memPixels, "recreated process-monitor did not restore cached display and active MEM sort");
 
-        // Switch recreated widget back to CPU sort, deliver off-view churn (stays quiet) then in-view churn (wakes 33ms fade)
         Require(SUCCEEDED(widget.query_to(interactive.put())), "recreated process-monitor interactive missing");
+        Require(interactive->OnPointer(&down) == S_OK && interactive->OnPointer(&up) == S_OK && prepared->Prepare(&prepCtx) == S_OK,
+                "cached expanded group could not be collapsed before the first live sample");
+        surface.context->ClearRenderTargetView(target, black);
+        Require(gpu->Render(&gCtx) == S_OK && surface.Pixels() != memPixels, "cached collapse left the expanded group on screen");
+        Require(interactive->OnPointer(&down) == S_OK && interactive->OnPointer(&up) == S_OK && prepared->Prepare(&prepCtx) == S_OK,
+                "cached group could not be re-expanded before the first live sample");
+        surface.context->ClearRenderTargetView(target, black);
+        Require(gpu->Render(&gCtx) == S_OK && surface.Pixels() == memPixels, "cached re-expansion did not restore the original rows");
+
+        // Switch recreated widget back to CPU sort, deliver off-view churn (stays quiet) then in-view churn (wakes 33ms fade)
         RedXePointerEvent cpuDown = memDown;
         cpuDown.x                 = cpuPillX;
         RedXePointerEvent cpuUp   = cpuDown;
@@ -1894,9 +2016,12 @@ void TestProcessViewerScheduling(bool& success, bool telemetryProfile) noexcept
             Require(failGlyphs != nullptr, "viewer glyph preparation fault export missing");
             CheckPreparedGlyphs(create, diagnostics, failGlyphs, surface);
             CheckInvalidTelemetryOptions(create);
+            CheckSubscriptionRecovery(create, surface);
+            CheckGpuProcessNameEviction(create, surface);
+            CheckRaisedPulseMemory(create, surface);
             CheckAtlasLifetime(create, diagnostics, failNext, surface);
             CheckProcessMonitorFrames(create, surface, failGlyphs);
-            CheckGlyphCellReuse(create, surface);
+            CheckGlyphCellReuse(create, diagnostics, failGlyphs, surface);
 // Named export is bound to its declared Windows/plugin ABI; GetProcAddress erases that type.
 // Owner: RedXe maintainers; review: 2027-01-31.
 #pragma warning(push)

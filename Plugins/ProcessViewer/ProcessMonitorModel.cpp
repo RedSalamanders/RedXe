@@ -163,21 +163,22 @@ void ProcessMonitorModel::ResetBaseline() noexcept
     }
 }
 
-void ProcessMonitorModel::SetViewportWindow(uint32_t visibleStart, uint32_t visibleCapacity) noexcept
+void ProcessMonitorModel::SetViewportWindow(uint32_t visibleStart, uint32_t visibleCapacity, std::span<const uint32_t> cachedOrder) noexcept
 {
-    _viewportStart    = visibleStart;
-    _viewportCapacity = visibleCapacity;
-    _viewportKeyCount = 0;
-    if (_displayCount == 0 || _viewportCapacity == 0)
+    _viewportStart          = visibleStart;
+    _viewportCapacity       = visibleCapacity;
+    _viewportKeyCount       = 0;
+    const uint32_t rowCount = cachedOrder.empty() ? _displayCount : static_cast<uint32_t>(cachedOrder.size());
+    if (rowCount == 0 || _viewportCapacity == 0)
     {
         return;
     }
-    const uint32_t start = std::min(_viewportStart, _displayCount);
-    const uint32_t limit =
-        (_viewportCapacity == UINT32_MAX) ? (_displayCount - start) : std::min(_displayCount - start, std::min(_viewportCapacity, kMaxViewportKeys));
+    const uint32_t start = std::min(_viewportStart, rowCount);
+    const uint32_t limit = (_viewportCapacity == UINT32_MAX) ? (rowCount - start) : std::min(rowCount - start, std::min(_viewportCapacity, kMaxViewportKeys));
     for (uint32_t i = 0; i < limit; ++i)
     {
-        const ProcessDisplayRow& row = _displayRows[start + i];
+        const uint32_t ordinal       = start + i;
+        const ProcessDisplayRow& row = _displayRows[cachedOrder.empty() ? ordinal : cachedOrder[ordinal]];
         if (! row.isExiting && _viewportKeyCount < kMaxViewportKeys)
         {
             _viewportKeys[_viewportKeyCount++] = row.key;
@@ -568,7 +569,8 @@ void ProcessMonitorModel::RestoreCacheData(const ProcessDisplayRow* rowsIn,
         _displayRows[i].exitAlpha   = 0.0f;
         _displayRows[i].isExiting   = false;
     }
-    _displayCount = copyRows;
+    _displayCount  = copyRows;
+    _cachedDisplay = copyRows != 0;
 
     const uint32_t copyKeys = (baselineKeysIn && baselineKeyCountIn > 0) ? std::min(baselineKeyCountIn, kMaxRawProcesses) : 0U;
     for (uint32_t i = 0; i < copyKeys; ++i)
@@ -611,6 +613,7 @@ void ProcessMonitorModel::RestoreCacheData(const ProcessDisplayRow* rowsIn,
 
 void ProcessMonitorModel::IngestSnapshot(const ProcessSampleInput* inputs, uint32_t inputCount, uint64_t nowMs) noexcept
 {
+    _cachedDisplay              = false;
     _rawCount                   = 0;
     _liveKeyCount               = 0;
     const uint32_t clampedCount = std::min(inputCount, kMaxRawProcesses);

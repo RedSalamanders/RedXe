@@ -846,6 +846,61 @@ void RunAcceleratorChecks(IRedXeDataSource& source, const RedXeDataSetDescriptor
            "modern standby flag is neither Unavailable nor a 0/1 value");
 }
 
+void CheckGpuDatasetProjection(RedXeCreateFn create)
+{
+    wil::com_ptr_nothrow<IRedXeDataSource> source;
+    wil::com_ptr_nothrow<IRedXeSystemDataTestSource> fixture;
+    Expect(create(__uuidof(IRedXeDataSource), nullptr, nullptr, "builtin.system-data", source.put_void()) == S_OK && source &&
+               source.query_to(fixture.put()) == S_OK,
+           "GPU projection fixture failed to initialize");
+
+    constexpr SystemDataTestGpuRow samples[]{
+        {101, 1, 37.5, 4001, TRUE},
+        {202, kTestDeviceClassNpu, 62.5, 4002, TRUE},
+        {303, 0, 0.0, 4003, FALSE},
+        {404, 1, 0.0, 4004, TRUE},
+    };
+    Expect(fixture->SetNextGpuSampleForTest(samples, static_cast<uint32_t>(std::size(samples))) == S_OK, "synthetic GPU rows were refused");
+
+    const char* ids[]{"gpu.engine", "gpu.process", "npu.engine", "npu.process"};
+    const RedXeDataCollectRequest request{sizeof(request), ids, static_cast<uint32_t>(std::size(ids))};
+    const RedXeDataCollectResult* output = nullptr;
+    Expect(source->CollectSnapshots(&request, &output) == S_OK && output && output->snapshotCount == std::size(ids),
+           "GPU and NPU datasets did not publish one combined batch");
+    const RedXeDataSetDescriptor* descriptors = nullptr;
+    uint32_t descriptorCount                  = 0;
+    Expect(source->GetDataSets(&descriptors, &descriptorCount) == S_OK && descriptors, "GPU projection descriptors unavailable");
+
+    for (uint32_t index = 0; index < std::size(ids); ++index)
+    {
+        const auto* snapshot   = output->snapshots[index];
+        const auto* descriptor = FindDataSet(descriptors, descriptorCount, ids[index]);
+        Expect(snapshot && descriptor, "GPU projection snapshot or descriptor is missing");
+        ValidateSnapshot(*snapshot, *descriptor);
+        const uint32_t luid        = FindColumn(*descriptor, "adapterLuid");
+        const uint32_t utilization = FindColumn(*descriptor, "utilizationPercent");
+        if (index < 2)
+        {
+            Expect(snapshot->rowCount == 3 && ValueU64(snapshot->rows[0], luid) == 101 && ValueU64(snapshot->rows[1], luid) == 303 &&
+                       ValueU64(snapshot->rows[2], luid) == 404,
+                   "graphics dataset failed to retain Unknown and exclude the NPU");
+            const auto* rows = snapshot->rows;
+            Expect(IsGood(rows[0], utilization) && ValueF64(rows[0], utilization) == 37.5 && IsGood(rows[2], utilization) &&
+                       ValueF64(rows[2], utilization) == 0.0,
+                   "graphics dataset lost measured or valid idle utilization");
+            const auto missingQuality = index == 0 ? RedXeDataQualityUnavailable : RedXeDataQualityInitializing;
+            Expect(rows[1].values[utilization].quality == missingQuality, "missing utilization became a measured rate");
+        }
+        else
+        {
+            Expect(snapshot->rowCount == 1 && ValueU64(snapshot->rows[0], luid) == 202 && IsGood(snapshot->rows[0], utilization) &&
+                       ValueF64(snapshot->rows[0], utilization) == 62.5,
+                   "accelerator dataset did not publish the matching NPU and its utilization");
+        }
+    }
+    std::wcout << L"GPU engine and process publication separates NPU rows and preserves utilization quality.\n";
+}
+
 void Run(bool benchmark, bool domains)
 {
     const std::filesystem::path pluginPath = PluginPath();
@@ -855,6 +910,7 @@ void Run(bool benchmark, bool domains)
 
     const RedXeCreateFn create = Resolve<RedXeCreateFn>(module.get(), kRedXeCreateExport);
     TestSystemDataArena(create, module.get());
+    CheckGpuDatasetProjection(create);
     const RedXeEnumeratePluginsFn enumerate            = Resolve<RedXeEnumeratePluginsFn>(module.get(), kRedXeEnumeratePluginsExport);
     const RedXeGetPluginSettingsContractFn getSettings = Resolve<RedXeGetPluginSettingsContractFn>(module.get(), kRedXeGetPluginSettingsContractExport);
 

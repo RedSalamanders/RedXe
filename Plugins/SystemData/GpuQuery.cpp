@@ -6,6 +6,7 @@
 #include <d3dkmthk.h>
 #include <pdh.h>
 #include <string_view>
+#include <utility>
 
 // dxcore.dll is bound at runtime rather than linked, so dxcore.lib is not available to define the adapter attribute
 // GUIDs that dxcore_interface.h only declares. INITGUID must precede this include so those declarations emit
@@ -336,16 +337,6 @@ RedXeGpuState::~RedXeGpuState() noexcept
         pdhGpuEngineCounter = nullptr;
         pdhReady            = false;
     }
-    if (dxcoreFactory)
-    {
-        dxcoreFactory->Release();
-        dxcoreFactory = nullptr;
-    }
-    if (dxcoreModule)
-    {
-        (void)FreeLibrary(dxcoreModule);
-        dxcoreModule = nullptr;
-    }
 }
 
 // Enriches an already-built row from the DXGI adapter with the same LUID, when one exists. A compute-only adapter
@@ -387,21 +378,22 @@ void ResolveDxcore(RedXeGpuState& state) noexcept
         return;
     }
     state.dxcoreResolved = true;
-    state.dxcoreModule   = LoadLibraryExW(L"dxcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (! state.dxcoreModule)
+    wil::unique_hmodule module{LoadLibraryExW(L"dxcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)};
+    if (! module)
     {
         return;
     }
     using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
-    const auto create     = ResolveExport<CreateFactoryFn>(state.dxcoreModule, "DXCoreCreateAdapterFactory");
+    const auto create     = ResolveExport<CreateFactoryFn>(module.get(), "DXCoreCreateAdapterFactory");
     if (! create)
     {
         return;
     }
-    IDXCoreAdapterFactory* factory = nullptr;
-    if (SUCCEEDED(create(__uuidof(IDXCoreAdapterFactory), reinterpret_cast<void**>(&factory))) && factory)
+    wil::com_ptr_nothrow<IDXCoreAdapterFactory> factory;
+    if (SUCCEEDED(create(__uuidof(IDXCoreAdapterFactory), factory.put_void())) && factory)
     {
-        state.dxcoreFactory = factory;
+        state.dxcoreModule = std::move(module);
+        state.dxcoreFactory.attach(factory.detach());
     }
 }
 
@@ -409,11 +401,7 @@ void ReleaseDxcoreAdapters(RedXeGpuState& state) noexcept
 {
     for (uint32_t index = 0; index < state.dxcoreCount; ++index)
     {
-        if (state.dxcoreAdapters[index])
-        {
-            state.dxcoreAdapters[index]->Release();
-            state.dxcoreAdapters[index] = nullptr;
-        }
+        state.dxcoreAdapters[index].reset();
     }
     state.dxcoreCount = 0;
 }
@@ -430,7 +418,7 @@ void RefreshDxcoreAdapters(RedXeGpuState& state) noexcept
     {
         return;
     }
-    auto* factory = static_cast<IDXCoreAdapterFactory*>(state.dxcoreFactory);
+    auto* factory = static_cast<IDXCoreAdapterFactory*>(state.dxcoreFactory.get());
     struct ClassAttribute final
     {
         const GUID* attribute;
@@ -474,15 +462,11 @@ void RefreshDxcoreAdapters(RedXeGpuState& state) noexcept
             }
             // IDXCoreAdapter1 carries QueryState/GetPropertyWithInput; an older runtime exposes only the base
             // interface, in which case the row keeps its class but loses the state queries.
-            IUnknown* held = nullptr;
             wil::com_ptr_nothrow<IDXCoreAdapter1> adapter1;
-            if (SUCCEEDED(adapter->QueryInterface(__uuidof(IDXCoreAdapter1), adapter1.put_void())) && adapter1)
-            {
-                held = adapter1.detach();
-            }
-            state.dxcoreAdapters[state.dxcoreCount] = held;
-            state.dxcoreLuids[state.dxcoreCount]    = luid;
-            state.dxcoreClasses[state.dxcoreCount]  = entry.deviceClass;
+            if (SUCCEEDED(adapter.query_to(adapter1.put())))
+                state.dxcoreAdapters[state.dxcoreCount].attach(adapter1.detach());
+            state.dxcoreLuids[state.dxcoreCount]   = luid;
+            state.dxcoreClasses[state.dxcoreCount] = entry.deviceClass;
             ++state.dxcoreCount;
         }
     }
@@ -510,7 +494,7 @@ void FillDxcoreAdapterState(RedXeGpuState& state, RedXeGpuAdapterRow& row) noexc
     {
         return;
     }
-    auto* adapter        = static_cast<IDXCoreAdapter1*>(state.dxcoreAdapters[index]);
+    auto* adapter        = static_cast<IDXCoreAdapter1*>(state.dxcoreAdapters[index].get());
     uint32_t engineCount = 0;
     if (SUCCEEDED(adapter->GetProperty(DXCoreAdapterProperty::AdapterEngineCount, sizeof(engineCount), &engineCount)))
     {
@@ -659,16 +643,20 @@ void RedXeGpuSampleAdapters(RedXeGpuState& state) noexcept
     });
 }
 
+[[nodiscard]] static const RedXeGpuAdapterRow* FindAdapterByLuid(const RedXeGpuState& state, uint64_t luid) noexcept
+{
+    const auto end     = state.adapters.begin() + state.adapterCount;
+    const auto adapter = std::lower_bound(state.adapters.begin(), end, luid, [](const RedXeGpuAdapterRow& row, uint64_t key) { return row.adapterLuid < key; });
+    return adapter != end && adapter->adapterLuid == luid ? &*adapter : nullptr;
+}
+
 uint64_t RedXeGpuDeviceClassForLuid(const RedXeGpuState& state, uint64_t luid) noexcept
 {
-    for (uint32_t index = 0; index < state.adapterCount; ++index)
-    {
-        if (state.adapters[index].adapterLuid == luid)
-        {
-            return state.adapters[index].deviceClass;
-        }
-    }
-    return kRedXeDeviceClassUnknown;
+    if (const auto* adapter = FindAdapterByLuid(state, luid))
+        return adapter->deviceClass;
+
+    const uint32_t dxcoreIndex = FindDxcoreIndex(state, luid);
+    return dxcoreIndex < state.dxcoreCount ? state.dxcoreClasses[dxcoreIndex] : kRedXeDeviceClassUnknown;
 }
 
 // Per-engine busy percentage from DXCore's cumulative running-time counter. This is the utilization path that works
@@ -686,7 +674,6 @@ void FillDxcoreEngineUtilization(RedXeGpuState& state) noexcept
     const uint64_t elapsed100ns =
         state.previousEngineTimestamp100ns != 0 && now > state.previousEngineTimestamp100ns ? now - state.previousEngineTimestamp100ns : 0;
 
-    uint32_t written = 0;
     for (uint32_t index = 0; index < state.engineCount; ++index)
     {
         RedXeGpuEngineRow& row     = state.engines[index];
@@ -695,13 +682,15 @@ void FillDxcoreEngineUtilization(RedXeGpuState& state) noexcept
         {
             continue;
         }
-        auto* adapter = static_cast<IDXCoreAdapter1*>(state.dxcoreAdapters[dxcoreIndex]);
+        auto* adapter = static_cast<IDXCoreAdapter1*>(state.dxcoreAdapters[dxcoreIndex].get());
         DXCoreAdapterEngineIndex engineIndex{static_cast<uint32_t>(row.physicalAdapterIndex), static_cast<uint32_t>(row.nodeOrdinal)};
         DXCoreEngineQueryOutput output{};
         if (FAILED(adapter->QueryState(DXCoreAdapterState::AdapterEngineRunningTimeMicroseconds, &engineIndex, &output)))
         {
             continue;
         }
+        row.runningTimeMicroseconds = output.runningTime;
+        row.hasRunningTime          = true;
         for (uint32_t previous = 0; previous < state.previousEngineCount; ++previous)
         {
             const RedXeAcceleratorEngineSample& sample = state.previousEngines[previous];
@@ -711,8 +700,7 @@ void FillDxcoreEngineUtilization(RedXeGpuState& state) noexcept
             }
             if (elapsed100ns != 0 && output.runningTime >= sample.runningTimeMicroseconds)
             {
-                // Running time is microseconds busy; the interval is 100 ns units, so ten microseconds of interval
-                // per unit of elapsed time makes a percentage.
+                // Convert the 100 ns interval to microseconds before comparing it with busy time.
                 const double busy      = static_cast<double>(output.runningTime - sample.runningTimeMicroseconds);
                 const double interval  = static_cast<double>(elapsed100ns) / 10.0;
                 row.utilizationPercent = interval > 0.0 ? std::clamp((busy / interval) * 100.0, 0.0, 100.0) : 0.0;
@@ -720,11 +708,17 @@ void FillDxcoreEngineUtilization(RedXeGpuState& state) noexcept
             }
             break;
         }
-        if (written < state.previousEngines.size())
+    }
+
+    // Keep the entire prior sample available until all engines have been matched. Adapter order can change.
+    uint32_t written = 0;
+    for (uint32_t index = 0; index < state.engineCount; ++index)
+    {
+        const auto& row = state.engines[index];
+        if (row.hasRunningTime)
         {
-            state.previousEngines[written] = RedXeAcceleratorEngineSample{
-                row.adapterLuid, static_cast<uint32_t>(row.physicalAdapterIndex), static_cast<uint32_t>(row.nodeOrdinal), output.runningTime};
-            ++written;
+            state.previousEngines[written++] = RedXeAcceleratorEngineSample{
+                row.adapterLuid, static_cast<uint32_t>(row.physicalAdapterIndex), static_cast<uint32_t>(row.nodeOrdinal), row.runningTimeMicroseconds};
         }
     }
     state.previousEngineCount          = written;
@@ -838,7 +832,7 @@ void RedXeGpuSampleEngines(RedXeGpuState& state) noexcept
     FillDxcoreEngineUtilization(state);
 }
 
-void RedXeGpuSampleProcesses(RedXeGpuState& state) noexcept
+void RedXeGpuSampleProcesses(RedXeGpuState& state, bool adaptersSampled) noexcept
 {
     EnsurePdh(state);
     state.processCount       = 0;
@@ -918,5 +912,15 @@ void RedXeGpuSampleProcesses(RedXeGpuState& state) noexcept
             row.hasUtilization     = true;
         }
         ++state.processCount;
+    }
+
+    // A standalone process sample can discover an adapter before any adapter dataset has been requested.
+    // Reuse cached identities on the steady path and refresh once when a new LUID appears.
+    if (! adaptersSampled &&
+        std::any_of(state.processes.begin(), state.processes.begin() + state.processCount, [&state](const RedXeGpuProcessRow& row) noexcept {
+        return ! FindAdapterByLuid(state, row.adapterLuid) && FindDxcoreIndex(state, row.adapterLuid) == state.dxcoreCount;
+    }))
+    {
+        RedXeGpuSampleAdapters(state);
     }
 }

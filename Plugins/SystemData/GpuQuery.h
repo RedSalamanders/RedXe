@@ -8,6 +8,7 @@
 #pragma warning(push)
 #pragma warning(disable : 4625 4626 5026 5027 28182)
 #include <wil/com.h>
+#include <wil/resource.h>
 #pragma warning(pop)
 
 #include <dxgi.h>
@@ -73,13 +74,15 @@ struct RedXeGpuEngineRow final
     uint64_t nodeOrdinal          = 0;
     uint64_t engineClass          = 0;
     wchar_t friendlyName[kRedXeGpuEngineTypeCharacters]{};
-    uint64_t currentFrequencyHz = 0;
-    uint64_t maxFrequencyHz     = 0;
-    uint64_t voltageMv          = 0;
-    double utilizationPercent   = 0.0;
-    bool hasClass               = false;
-    bool hasFrequency           = false;
-    bool hasUtilization         = false;
+    uint64_t currentFrequencyHz      = 0;
+    uint64_t maxFrequencyHz          = 0;
+    uint64_t voltageMv               = 0;
+    uint64_t runningTimeMicroseconds = 0;
+    double utilizationPercent        = 0.0;
+    bool hasClass                    = false;
+    bool hasFrequency                = false;
+    bool hasUtilization              = false;
+    bool hasRunningTime              = false;
 };
 
 // One previous DXCore engine running-time reading, used to turn a cumulative microsecond counter into a busy
@@ -115,12 +118,13 @@ struct RedXeGpuState final
     // DXCore is the only enumerator that sees a compute-only MCDM adapter as a first-class device and reports its
     // hardware type. Resolved lazily through the module so an older host simply loses the labelling instead of
     // failing to load the plugin.
-    HMODULE dxcoreModule    = nullptr;
-    IUnknown* dxcoreFactory = nullptr;
-    bool dxcoreResolved     = false;
+    // Declare the module first so the factory and adapters release before it unloads.
+    wil::unique_hmodule dxcoreModule;
+    wil::com_ptr_nothrow<IUnknown> dxcoreFactory;
+    bool dxcoreResolved = false;
     // One IDXCoreAdapter1 per enumerated adapter, held across samples so the per-second engine and memory queries do
     // not re-enumerate. Rebuilt when the adapter set changes.
-    std::array<IUnknown*, kRedXeMaximumGpuAdapters> dxcoreAdapters{};
+    std::array<wil::com_ptr_nothrow<IUnknown>, kRedXeMaximumGpuAdapters> dxcoreAdapters{};
     std::array<uint64_t, kRedXeMaximumGpuAdapters> dxcoreLuids{};
     std::array<uint64_t, kRedXeMaximumGpuAdapters> dxcoreClasses{};
     uint32_t dxcoreCount = 0;
@@ -152,7 +156,7 @@ struct RedXeGpuState final
 
 void RedXeGpuSampleAdapters(RedXeGpuState& state) noexcept;
 void RedXeGpuSampleEngines(RedXeGpuState& state) noexcept;
-void RedXeGpuSampleProcesses(RedXeGpuState& state) noexcept;
+void RedXeGpuSampleProcesses(RedXeGpuState& state, bool adaptersSampled) noexcept;
 
 // Device class of the adapter owning `luid`, for splitting the sampled rows between the graphics and accelerator
 // datasets. Returns kRedXeDeviceClassUnknown when the LUID is not in the current sample.

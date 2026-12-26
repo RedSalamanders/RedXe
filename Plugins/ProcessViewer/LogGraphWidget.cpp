@@ -230,14 +230,12 @@ public:
                    LogGraphKind kind,
                    const LogGraphOptions& options,
                    PanelColor panelColor,
-                   IRedXeHost* host,
-                   uint64_t instanceHash) noexcept
+                   IRedXeHost* host) noexcept
         : _providerOwner(std::move(providerOwner)),
           _kind(kind),
           _options(options),
           _panelColor(panelColor),
           _host(host),
-          _instanceHash(instanceHash),
           _qpcFreq(QueryQpcFrequency())
     {
     }
@@ -331,52 +329,46 @@ public:
         }
 
         const int64_t nowQpc = QueryQpcNow();
-        AcquireSRWLockExclusive(&_lock);
-        const HRESULT res = [&]() noexcept
+        const auto guard     = wil::AcquireSRWLockExclusive(&_lock);
+        if (! _visible.load(std::memory_order_acquire))
+            return S_FALSE;
+        switch (_kind)
         {
-            switch (_kind)
-            {
-                case LogGraphKind::CpuGraph: return (slotIndex == 0) ? IngestCpu(snapshot, nowQpc) : IngestThermal(snapshot);
-                case LogGraphKind::MemoryGraph: return IngestMemory(snapshot, nowQpc);
-                case LogGraphKind::CpuPowerGraph: return IngestCpuPower(snapshot, nowQpc);
-                case LogGraphKind::NetworkGraph: return IngestNetwork(snapshot, nowQpc);
-                case LogGraphKind::Count:
-                default: return E_UNEXPECTED;
-            }
-        }();
-        ReleaseSRWLockExclusive(&_lock);
-        return res;
+            case LogGraphKind::CpuGraph: return (slotIndex == 0) ? IngestCpu(snapshot, nowQpc) : IngestThermal(snapshot);
+            case LogGraphKind::MemoryGraph: return IngestMemory(snapshot, nowQpc);
+            case LogGraphKind::CpuPowerGraph: return IngestCpuPower(snapshot, nowQpc);
+            case LogGraphKind::NetworkGraph: return IngestNetwork(snapshot, nowQpc);
+            case LogGraphKind::Count:
+            default: return E_UNEXPECTED;
+        }
     }
 
     HRESULT STDMETHODCALLTYPE SetVisible(BOOL visible) noexcept override
     {
-        const bool show     = visible != FALSE;
-        const bool previous = _visible.exchange(show, std::memory_order_acq_rel);
-        if (previous == show)
-        {
+        const bool show = visible != FALSE;
+        if (_visible.load(std::memory_order_acquire) == show)
             return S_OK;
-        }
+
         if (show)
         {
-            AcquireSRWLockExclusive(&_lock);
-            if (_state && ProcessViewerCache::GetSharedMetricLatestQpc(_kind, reinterpret_cast<uintptr_t>(_host)) > _state->edgeStartQpc)
+            HRESULT result = S_OK;
             {
-                LoadCacheLocked();
-            }
-            ReleaseSRWLockExclusive(&_lock);
-        }
-        for (uint32_t i = 0; i < _subCount; ++i)
-        {
-            if (_subscriptions[i])
-            {
-                const HRESULT res = _subscriptions[i]->SetActive(show ? TRUE : FALSE);
-                if (FAILED(res))
+                const auto guard = wil::AcquireSRWLockExclusive(&_lock);
+                result           = ProcessViewerData::SetSubscriptionsActive(_subscriptions, TRUE);
+                if (SUCCEEDED(result))
                 {
-                    return res;
+                    if (_state && ProcessViewerCache::GetSharedMetricLatestQpc(_kind, reinterpret_cast<uintptr_t>(_host)) > _state->edgeStartQpc)
+                        LoadCacheLocked();
+                    _visible.store(true, std::memory_order_release);
                 }
             }
+            if (FAILED(result))
+                (void)ProcessViewerData::SetSubscriptionsActive(_subscriptions, FALSE);
+            return result;
         }
-        return S_OK;
+
+        _visible.store(false, std::memory_order_release);
+        return ProcessViewerData::SetSubscriptionsActive(_subscriptions, FALSE);
     }
 
     HRESULT STDMETHODCALLTYPE CollectPersistentSettings(char* jsonUtf8, uint32_t capacityBytes, uint32_t* writtenBytes) noexcept override
@@ -545,7 +537,7 @@ private:
             return;
         }
         ProcessViewerCache::CachedLogGraphSnapshot& src = *cacheScratch;
-        if (! ProcessViewerCache::LoadLogGraph(_kind, reinterpret_cast<uintptr_t>(_host), _instanceHash, src) || src.count == 0)
+        if (! ProcessViewerCache::ReadSharedMetricHistory(_kind, reinterpret_cast<uintptr_t>(_host), src) || src.count == 0)
         {
             return;
         }
@@ -1468,9 +1460,8 @@ private:
     LogGraphKind _kind{};
     LogGraphOptions _options{};
     PanelColor _panelColor{};
-    IRedXeHost* _host      = nullptr;
-    uint64_t _instanceHash = 0;
-    double _qpcFreq        = 10000000.0;
+    IRedXeHost* _host = nullptr;
+    double _qpcFreq   = 10000000.0;
     std::array<wil::com_ptr_nothrow<IRedXeDataSink>, 2> _sinks;
     std::array<wil::com_ptr_nothrow<IRedXeDataSubscription>, 2> _subscriptions;
     uint32_t _subCount = 0;
@@ -1562,8 +1553,7 @@ public:
         {
             return res;
         }
-        auto* created =
-            new (std::nothrow) LogGraphWidget(std::move(providerOwner), _kind, _options, _panelColor, _host, ProcessViewerCache::HashString(instanceId));
+        auto* created = new (std::nothrow) LogGraphWidget(std::move(providerOwner), _kind, _options, _panelColor, _host);
         if (! created)
         {
             return E_OUTOFMEMORY;

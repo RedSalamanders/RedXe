@@ -959,7 +959,9 @@ remain with the AV owner.
   `auto` layout, interactive `CPU`/`MEM` sort pills positioned immediately after the `"Process Monitor"` title, and
   36 DIP raised `×` close-button clearance). Preparation copies the visible rows for the tile and raised pages from one
   model revision. Each view retains its own page and hit targets. Raised animation scales that prepared layout with the
-  viewport. An atlas eviction triggers glyph preparation for the visible rows on the next host preparation. The four
+  viewport. Cached groups retain their saved children for collapse and re-expansion before the first live sample.
+  An atlas eviction triggers glyph preparation for the visible rows on the next host preparation. A failed
+  rasterization preserves the old cell's pixels, identity, and reuse position. The four
   logarithmic `LogGraph` telemetry widgets use the `LogTraceGpu` ribbon pipeline capped at 45,000 vertices per frame,
   base-10 logarithmic decade gridlines with `k = 6.0 s`
   knee + `60 s` accent and subtle bottom time axis, knot-anchored Fritsch-Carlson spline evaluation without peak-averaging drift,
@@ -971,8 +973,10 @@ remain with the AV owner.
   compile-time (`<= 116 KiB` for 4 × 1,802-sample host-scoped shared per-metric rings across `LogGraph` widgets and classic
   `SystemData` meters — `CPU Meter`, `Memory Meter`, `Network Meter`, `Thermal Meter`, and `System Pulse` — updated in `O(1)`
   with chronological admission, sequence deduplication, and summary-vs-direct priority coalescing and seeded back into classic meters/sparklines when
-  newer samples exist, `<= 128 KiB` for 10 classic System Data widget
-  slots, and `<= 40 KiB` for `ProcessMonitor` 128 cached rows + 1,024 baseline keys + active sort), cleared cleanly in
+  newer samples exist, `<= 128 KiB` for 10 pooled classic System Data widget slots, and `<= 40 KiB` for
+  `ProcessMonitor` 128 cached rows + 1,024 baseline keys + active sort). Widget display snapshots are matched by host,
+  instance and compatible configuration. LogGraph projects the host's raw metric history with the current view
+  settings. The cache is cleared in
   `RedXePluginShutdown()` with zero background polling and zero steady render allocations. The host subscription cap
   remains 32; a 128-subscription source cap was not adopted.
 - Low-cadence scheduling changes must test second/minute boundary aggregation, continuous-animation supersession,
