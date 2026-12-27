@@ -202,13 +202,15 @@ foreach($script in @('build.ps1','restore-dxui.ps1','package.ps1')){
     if(-not $owner){throw "$script must restore the captured compiler host inside a finally block."}
     $outer=@($scriptAst.EndBlock.Statements|Where-Object {$_ -is [Management.Automation.Language.TryStatementAst] -and $_.Finally})
     if($outer.Count -ne 1){throw "$script must bracket its complete operation with the compiler-host restoration."}
-    $body=$outer[0].Finally.Extent.Text.Trim();$body=$body.Substring(1,$body.Length-2)
     $cleanup=@($scriptAst.FindAll({param($node)$node -is [Management.Automation.Language.TryStatementAst] -and
         $node.Finally -and $node.Finally.Extent.Text.Contains('Close-CiPinnedSdkInput')},$true))
     if($cleanup.Count -gt 1){throw "$script has ambiguous SDK cleanup ownership."}
-    if($cleanup.Count -eq 1 -and -not [object]::ReferenceEquals($cleanup[0],$outer[0])){
-        $sdkBody=$cleanup[0].Finally.Extent.Text.Trim();$sdkBody=$sdkBody.Substring(1,$sdkBody.Length-2)
-        $body="try{`n"+$sdkBody+"`n}finally{`n"+$body+"`n}"
+    $start = if ($cleanup.Count) { $cleanup[0] } else { $outer[0] }
+    $body = 'if ($PrimaryFailure) { throw "controlled primary failure" }'
+    for ($scope = $start; $scope; $scope = $scope.Parent) {
+        if ($scope -is [Management.Automation.Language.TryStatementAst] -and $scope.Finally) {
+            $body = "try {`n$body`n} finally $($scope.Finally.Extent.Text)"
+        }
     }
     $stage=[scriptblock]::Create(@'
 param($Probe,$PrimaryFailure,$CloseFailure)
@@ -217,20 +219,25 @@ $exitCompilerHost={param($State) if($State.Previous -cne 'fixture-caller'){throw
 $sdkInput=[pscustomobject]@{Closed=$false};$sdk=$sdkInput
 $sdkFailure=if($PrimaryFailure){'controlled primary failure'}else{$null};$packageFailure=$sdkFailure
 function Close-CiPinnedSdkInput {param($InputBytes) $Probe.closes++;if($CloseFailure){throw 'controlled SDK close failure'}}
+$platformLock = $dxuiPlatformLock = [pscustomobject]@{Platform='fixture'}
+$exitRestoreLock = { param($Lock); if ($Lock.Platform -cne 'fixture') { throw 'Lost the held restore lock.' }; $Probe.restoreLockReleases++ }
 $profileLease=[pscustomobject]@{Profile='fixture'}
 function Exit-ScopedProfileLease {
     param($Lease)
     if (-not [object]::ReferenceEquals($Lease, $profileLease)) { throw 'Lost the held profile lease.' }
     $Probe.leaseReleases++
 }
-try{if($PrimaryFailure){throw 'controlled primary failure'}}finally{
-'@ + $body + "`n}")
+$exitPackageLease = Get-Command Exit-ScopedProfileLease
+'@ + "`n$body")
     foreach($primary in @($false,$true)){foreach($closeFailure in @($false,$true)){
-        $probe=@{restores=0;closes=0;leaseReleases=0};$message=''
+        $probe=@{restores=0;closes=0;leaseReleases=0;restoreLockReleases=0};$message=''
         try{& $stage $probe $primary $closeFailure}catch{$message=$_.Exception.Message}
         if($probe.restores -ne 1){throw "$script lost compiler-host restoration during SDK cleanup."}
-        if ($script -ceq 'build.ps1' -and $probe.leaseReleases -ne 1) {
-            throw 'build.ps1 did not release its profile lease during compiler-host and SDK cleanup.'
+        if ($script -in @('build.ps1','package.ps1') -and $probe.leaseReleases -ne 1) {
+            throw "$script did not release its profile lease during compiler-host and SDK cleanup."
+        }
+        if ($script -in @('build.ps1','restore-dxui.ps1') -and $probe.restoreLockReleases -ne 1) {
+            throw "$script did not release its DxUi platform lock."
         }
         $expected=if($primary){'controlled primary failure'}elseif($closeFailure -and $script -ne 'restore-dxui.ps1'){'controlled SDK close failure'}else{''}
         if($message -cne $expected){throw "$script changed failure precedence: expected '$expected', got '$message'."}

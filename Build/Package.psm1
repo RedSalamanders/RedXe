@@ -10,6 +10,7 @@ Import-Module (Join-Path $PSScriptRoot "StreamingProcess.psm1")
 Import-Module (Join-Path $PSScriptRoot "DxUiRestore.psm1")
 Import-Module (Join-Path $PSScriptRoot '../.ci-engine/Tools/Modules/Ci.EngineBinding.psm1') -Scope Local
 Import-Module (Resolve-CiPinnedEngineModule -ProjectRoot (Split-Path -Parent $PSScriptRoot) -Name 'Policy.psm1') -Scope Local
+Import-Module (Join-Path $PSScriptRoot 'AtomicOutput.psm1') -Scope Local
 
 # Portable ZIP packaging. See Specs/Build/Build_Packaging.md for the contract this module implements.
 
@@ -86,7 +87,7 @@ function Write-RedXePackageChecksum {
     param([Parameter(Mandatory)][string] $Path)
     $sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
     $sha256Path = "$Path.sha256"
-    [IO.File]::WriteAllText($sha256Path, "$sha256 *$(Split-Path -Leaf $Path)`n", [Text.UTF8Encoding]::new($false))
+    Write-RedXeAtomicText -Path $sha256Path -Text "$sha256 *$(Split-Path -Leaf $Path)`n"
     [pscustomobject]@{ Sha256 = $sha256; Sha256Path = $sha256Path }
 }
 
@@ -402,12 +403,12 @@ function New-RedXePortablePackage {
 
         $stagedZip = "$zipPath.$([guid]::NewGuid().ToString('N')).tmp"
         Add-Type -AssemblyName System.IO.Compression.FileSystem
-        [IO.Compression.ZipFile]::CreateFromDirectory($staging, $stagedZip, [IO.Compression.CompressionLevel]::Optimal, $false)
         try {
+            [IO.Compression.ZipFile]::CreateFromDirectory($staging, $stagedZip, [IO.Compression.CompressionLevel]::Optimal, $false)
             $smokeHash = (Get-FileHash -LiteralPath $stagedZip -Algorithm SHA256).Hash.ToLowerInvariant()
             $smoke = Test-RedXePortablePackage -RepoRoot $RepoRoot -ZipPath $stagedZip -Platform $Platform -Version $version -SkipExecution:$SkipExecution `
                 -ExpectedDxUiNoticeHashes $dxUiNoticeHashes
-            Move-Item -LiteralPath $stagedZip -Destination $zipPath -Force
+            [IO.File]::Move($stagedZip, $zipPath, $true)
         } finally {
             if (Test-Path -LiteralPath $stagedZip) { Remove-Item -LiteralPath $stagedZip -Force }
         }
@@ -797,7 +798,7 @@ function New-RedXeSymbolArchive {
         if (($actual -join "`n") -cne ($expected -join "`n")) {
             throw "The staged symbols ZIP does not hold exactly the selected PDBs. Expected: $($expected -join ', '). Found: $($actual -join ', ')."
         }
-        Move-Item -LiteralPath $stagedZip -Destination $zipPath -Force
+        [IO.File]::Move($stagedZip, $zipPath, $true)
     } finally {
         if (Test-Path -LiteralPath $stagedZip) { Remove-Item -LiteralPath $stagedZip -Force }
     }
@@ -814,7 +815,86 @@ function New-RedXeSymbolArchive {
     }
 }
 
+function Get-RedXePackageSetPointer {
+    param([string] $Root, [ValidatePattern('^\d+\.\d+\.\d+$')][string] $Version, [string] $Platform)
+
+    Assert-CiContainedPath -Root $Root -Path (Join-Path $Root "RedXe-$Version-$Platform.current")
+}
+
+function Get-RedXePackageSetArchives {
+    param([string] $Directory, [string] $Version, [string] $Platform)
+
+    foreach ($name in @((Get-RedXePackageName $Version $Platform), (Get-RedXeSymbolArchiveName $Version $Platform))) {
+        $zip = Assert-CiContainedPath -Root $Directory -Path (Join-Path $Directory $name)
+        $checksum = Assert-CiContainedPath -Root $Directory -Path "$zip.sha256"
+        if (-not [IO.File]::Exists($zip) -or -not [IO.File]::Exists($checksum)) {
+            throw "Package set is incomplete at '$zip'."
+        }
+        $zip
+    }
+}
+
+function Get-RedXePublishedPortablePackage {
+    param([Parameter(Mandatory)][string] $RepoRoot, [Parameter(Mandatory)][string] $Version,
+        [Parameter(Mandatory)][ValidateSet('x64','ARM64')][string] $Platform)
+
+    $root = Get-RedXePackageOutputDirectory $RepoRoot
+    $pointer = Get-RedXePackageSetPointer $root $Version $Platform
+    if (-not (Test-Path -LiteralPath $pointer)) {
+        return Assert-CiContainedPath -Root $root -Path (Join-Path $root (Get-RedXePackageName $Version $Platform))
+    }
+    $stream = [IO.File]::Open($pointer, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
+    $reader = [IO.StreamReader]::new($stream)
+    try { $generation = $reader.ReadToEnd().TrimEnd("`n") } finally { $reader.Dispose() }
+    if ($generation -cnotmatch '^set-[a-f0-9]{32}$') { throw "Invalid package set pointer: $pointer" }
+    $directory = Assert-CiContainedPath -Root $root -Path (Join-Path $root $generation)
+    return @(Get-RedXePackageSetArchives $directory $Version $Platform)[0]
+}
+
+function New-RedXePackageSet {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $RepoRoot, [Parameter(Mandatory)][ValidateSet('x64','ARM64')][string] $Platform,
+        [Parameter(Mandatory)][int] $BuildNumber, [switch] $SkipExecution, $DxUiSdkInput)
+
+    Import-Module (Join-Path $RepoRoot 'Build/Versioning.psm1') -Scope Local
+    $BuildNumber = Resolve-RedXeBuildNumber -RepoRoot $RepoRoot -Requested $BuildNumber
+    $version = (Get-RedXeVersion -RepoRoot $RepoRoot -BuildNumber $BuildNumber).Version
+    $root = Get-RedXePackageOutputDirectory $RepoRoot
+    $pointer = Get-RedXePackageSetPointer $root $version $Platform
+    $generation = 'set-' + [guid]::NewGuid().ToString('N')
+    $directory = Assert-CiContainedPath -Root $root -Path (Join-Path $root $generation)
+    $null = New-Item -ItemType Directory -Path $directory
+    $published = $false
+    try {
+        $portable = New-RedXePortablePackage -RepoRoot $RepoRoot -Platform $Platform -BuildNumber $BuildNumber `
+            -OutputDirectory $directory -SkipExecution:$SkipExecution -DxUiSdkInput $DxUiSdkInput
+        Write-Host "Archiving symbols Release | $Platform ..." -ForegroundColor Cyan
+        $symbols = New-RedXeSymbolArchive -RepoRoot $RepoRoot -Version $version -Platform $Platform -PackageEntries $portable.Entries `
+            -OutputDirectory $directory
+        foreach ($zip in Get-RedXePackageSetArchives $directory $version $Platform) {
+            $stream = [IO.File]::Open($zip, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+            try { $stream.Flush($true) } finally { $stream.Dispose() }
+        }
+
+        # A single rename publishes both archives and checksums. Existing readers and receipts keep their generation.
+        Write-RedXeAtomicText -Path $pointer -Text "$generation`n"
+        $published = $true
+        [pscustomobject]@{ Portable = $portable; Symbols = $symbols }
+    } finally {
+        if (-not $published) {
+            try {
+                $owned = Assert-CiContainedPath -Root $root -Path $directory
+                # Cancellation may arrive just after the pointer rename.
+                if (-not [IO.File]::Exists($pointer) -or [IO.File]::ReadAllText($pointer) -cne "$generation`n") {
+                    [IO.Directory]::Delete($owned, $true)
+                }
+            } catch { Write-Warning "Could not remove the failed package stage '$directory': $($_.Exception.Message)" }
+        }
+    }
+}
+
 Export-ModuleMember -Function Get-RedXePackageName, Get-RedXeSymbolArchiveName, Write-RedXePackageChecksum, Get-RedXeBundledPluginModules,
     Get-RedXePackageRequiredEntries, Get-RedXePackageForbiddenPatterns, Get-RedXeVcRuntimeDirectory, New-RedXePortablePackage,
     Test-RedXePortablePackage, Assert-RedXePackageEntries, Get-RedXeRedMonitorLicenseNotice, Assert-RedXeRedMonitorLicenseNotice,
-    Get-RedXeSymbolFiles, New-RedXeSymbolArchive, Get-RedXePeExports, Assert-RedXeProductionPluginExports
+    Get-RedXeSymbolFiles, New-RedXeSymbolArchive, Get-RedXePeExports, Assert-RedXeProductionPluginExports,
+    New-RedXePackageSet, Get-RedXePublishedPortablePackage

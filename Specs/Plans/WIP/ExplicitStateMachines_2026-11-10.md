@@ -2,7 +2,7 @@
 
 ## Metadata
 
-- **Status** `ACTIVE`. Slices 1–5 are implemented. Slice 6 remains pending.
+- **Status** `ACTIVE`. Slices 1–5 and the local Slice 6 changes are implemented. Slice 6 shared-engine adoption is held until I62 lands.
 - **Date**: 2026-11-10
 - **Last audited / re-baselined**: 2026-12-08
 - **Baseline commit**: `0a8f0c4461f0e07cd67e1a7b2e5266b2c4a76c0f` (`origin/main`; originally authored at `cde3877c88a4fb25cc42014aeee41ac2469f1dac`)

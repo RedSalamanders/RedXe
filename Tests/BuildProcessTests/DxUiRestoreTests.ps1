@@ -514,7 +514,15 @@ try {
             Import-Module $using:modulePath
             $identity = [pscustomobject]@{ Fingerprint = $using:fingerprint; Identity = [ordered]@{ toolset = 'v145'; vcToolsVersion = '14.52.1' } }
             [void]($using:barrier).SignalAndWait([TimeSpan]::FromSeconds(60))
-            try { Initialize-RedXeDxUiOutputRoot -RepoRoot $using:outputRepo -BuildIdentity $identity 6>$null }
+            try {
+                Initialize-RedXeDxUiOutputRoot -RepoRoot $using:outputRepo -BuildIdentity $identity -Restore {
+                    param($output)
+                    $active = Join-Path $output 'installing.fixture'
+                    $handle = [IO.File]::Open($active, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                    try { Start-Sleep -Milliseconds 20 }
+                    finally { $handle.Dispose(); [IO.File]::Delete($active) }
+                } 6>$null
+            }
             catch { "FAILED: $($_.Exception.Message)" }
         })
         $barrier.Dispose()
@@ -633,10 +641,10 @@ try {
     $restoreScript = Get-Content -LiteralPath (Join-Path $repoRoot 'restore-dxui.ps1') -Raw
     Assert-That ($restoreScript.Contains('Restore-RedXeDxUiPin') -and $restoreScript -notmatch 'git clone') 'restore-dxui.ps1 restores through the shared module, never its own clone'
     Assert-That ($restoreScript.Contains('Find-RedXeMSBuild') -and $restoreScript -notmatch 'vswhere') 'restore-dxui.ps1 run on its own resolves MSBuild as build.ps1 does'
-    $propsWrite = $restoreScript.IndexOf('WriteAllText($propsPath')
+    $propsWrite = $restoreScript.IndexOf('Write-RedXeAtomicText -Path $propsPath')
     Assert-That ($propsWrite -gt 0 -and $restoreScript.IndexOf('Remove-RedXeDxUiSupersededRestores') -gt $propsWrite) `
         'restore-dxui.ps1 removes superseded restores only after its platform''s properties name the root it builds with'
-    $rootInitialize = $restoreScript.IndexOf('$output = Initialize-RedXeDxUiOutputRoot -RepoRoot $PSScriptRoot')
+    $rootInitialize = $restoreScript.IndexOf('Initialize-RedXeDxUiOutputRoot -RepoRoot $PSScriptRoot -BuildIdentity $buildIdentity -Restore')
     Assert-That ($rootInitialize -gt 0 -and $rootInitialize -lt $restoreScript.IndexOf("Join-Path `$source 'vcpkg-install.ps1'") -and
         -not $restoreScript.Contains('Initialize-DxUiOutputRoot ')) `
         'restore-dxui.ps1 gets the output root, leased and checked under its mutex, before anything builds into it'
@@ -644,6 +652,40 @@ try {
     Assert-That ($checkoutCall -gt $rootInitialize -and $checkoutCall -lt $restoreScript.IndexOf("Join-Path `$source 'vcpkg-install.ps1'") -and
         $restoreScript.Contains("Join-Path `$PSScriptRoot 'Build/VcpkgToolCheckout.psm1'")) `
         'restore-dxui.ps1 gives the pinned DxUi installer a complete vcpkg checkout of its own pin before it runs, since that installer would make a partial clone vcpkg cannot read'
+
+    # Execute the real restore callback against a failing pinned installer and then a successful retry.
+    & {
+        $tokens = $null; $errors = $null
+        $ast = [Management.Automation.Language.Parser]::ParseInput($restoreScript, [ref]$tokens, [ref]$errors)
+        $call = $ast.Find({ param($node) $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Initialize-RedXeDxUiOutputRoot' }, $true)
+        $callback = [scriptblock]::Create('return ' + $call.CommandElements[-1].Extent.Text)
+        $restore = . $callback
+        Import-Module (Join-Path $repoRoot 'Build/AtomicOutput.psm1') -Scope Local
+        function Initialize-VcpkgToolCheckout { param($ToolIdentityPath, $ToolRoot); $global:LASTEXITCODE = 0 }
+        $source = Join-Path $testRoot 'installer-fixture'
+        $null = New-Item -ItemType Directory -Path $source
+        $installer = Join-Path $source 'vcpkg-install.ps1'
+        Set-Content -LiteralPath $installer 'param($Platform, $OutputRoot); exit 7'
+        $Platform = 'x64'
+        $pinPath = Join-Path $source 'fixture-lock.json'
+        $buildIdentity = & $newIdentity ('9' * 64)
+        $buildIdentity.Identity['windowsSdkVersion'] = 'fixture-sdk'
+        $buildIdentity.Identity['preferredToolArchitecture'] = 'x64'
+        $dependencyRoot = $outputDependencies
+        $output = Initialize-RedXeDxUiOutputRoot -RepoRoot $outputRepo -BuildIdentity $buildIdentity
+        $ready = Join-Path $output 'DxUi.dependencies-ready'
+        $props = Join-Path $dependencyRoot 'DxUi.resolved.x64.props'
+        Set-Content -LiteralPath $ready $buildIdentity.Fingerprint
+        Set-Content -LiteralPath $props 'previous resolution'
+        Assert-Throws { Initialize-RedXeDxUiOutputRoot -RepoRoot $outputRepo -BuildIdentity $buildIdentity -Restore $restore } 'exit 7' 'a failed pinned installer aborts publication'
+        Assert-That (-not [IO.File]::Exists($ready) -and (Get-Content -LiteralPath $props) -ceq 'previous resolution') `
+            'a failed refresh withdraws readiness and leaves the previous resolution intact'
+        Set-Content -LiteralPath $installer 'param($Platform, $OutputRoot); exit 0'
+        $null = Initialize-RedXeDxUiOutputRoot -RepoRoot $outputRepo -BuildIdentity $buildIdentity -Restore $restore
+        Assert-That ((Get-Content -LiteralPath $ready) -ceq $buildIdentity.Fingerprint -and
+            ([xml](Get-Content -LiteralPath $props -Raw)).Project.PropertyGroup.DxUiConsumerOutputRoot -eq $output) `
+            'retry of the owned root publishes a complete resolution after dependency installation'
+    }
     $policyCheck = $restoreScript.IndexOf('Assert-RedXeDxUiNativePolicy -RepoRoot $PSScriptRoot -DxUiRoot $source')
     Assert-That ($policyCheck -gt 0 -and $policyCheck -lt $restoreScript.IndexOf('Get-DxUiNativePolicyFields -RepoRoot')) `
         'restore-dxui.ps1 checks the pinned source''s native build policy before it hashes RedXe''s copy into the identity'

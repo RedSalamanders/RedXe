@@ -86,11 +86,17 @@ hashes, SDK version/header/import-library hashes, CRT family and sanitizer annot
 full fingerprint stays in the identity file and the product provenance. Restore never checks out, resets, or edits a
 sibling `DxUi` working tree. A mismatched or dirty pin fails the consumer restore.
 `Initialize-RedXeDxUiOutputRoot` (`Build/DxUiRestore.psm1`) is the one way to that folder: it renews the folder's lease,
-then checks or creates it and its identity marker under the folder's own restore mutex, so restores of one new
-fingerprint that start together (parallel builds in one checkout) all use the folder instead of failing on the marker the
-first one writes. A marker left empty in an otherwise empty folder, which a restore killed between creating and writing
-it leaves, is written again. Any other refusal (content without a marker, another identity under the same 16 digits, an
-unreadable marker) names the folder and says to delete it when no build or restore is running.
+then checks or atomically creates its ownership marker under the folder's restore mutex. The same lock covers vcpkg
+checkout, dependency installation and resolution publication. A fresh vcpkg checkout is staged beside its destination,
+checked out at the exact pin, and renamed into place. A failed checkout discards its owned stage. Existing partial
+clones can be completed in place. A legacy empty marker in an otherwise empty folder is recreated. An identity
+collision, unreadable marker or content without a marker fails with the output path and recovery guidance.
+
+Each restore clears `DxUi.dependencies-ready` before installation and recreates it after success. An interrupted install
+keeps its ownership marker so a retry can reuse the root. The consumer requires readiness before a source build.
+RedXe atomically replaces the platform identity JSON and then the resolved MSBuild properties. `build.ps1` and
+`restore-dxui.ps1` share a platform mutex so command-line builds keep the same resolution across compilation and
+provenance capture. Build provenance is also published by atomic replacement.
 
 Compiler-host defaults follow the native Windows OS: x64 on x64 Windows and arm64 on ARM64 Windows,
 including emulated PowerShell. Build and standalone restore use one environment scope for identity,

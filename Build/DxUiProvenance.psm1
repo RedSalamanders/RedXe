@@ -3,6 +3,7 @@ Set-StrictMode -Version Latest
 
 # The lock, the source path and the output root's name are the restore's (DxUiRestore.psm1).
 Import-Module (Join-Path $PSScriptRoot 'DxUiRestore.psm1') -Force -ErrorAction Stop
+Import-Module (Join-Path $PSScriptRoot 'AtomicOutput.psm1') -Scope Local -ErrorAction Stop
 
 function Get-RedXeDxUiModuleDefinitions {
     param([switch]$ProductionOnly)
@@ -72,7 +73,9 @@ function Write-RedXeDxUiProvenance {
     }
     $path=Join-Path $output 'DxUi.provenance.json'
     $json=$record | ConvertTo-Json -Depth 7
-    if (-not (Test-Path -LiteralPath $path) -or [IO.File]::ReadAllText($path) -ne $json) { [IO.File]::WriteAllText($path,$json,[Text.UTF8Encoding]::new($false)) }
+    if (-not [IO.File]::Exists($path) -or [IO.File]::ReadAllText($path) -cne $json) {
+        Write-RedXeAtomicText -Path $path -Text $json
+    }
     return $path
 }
 

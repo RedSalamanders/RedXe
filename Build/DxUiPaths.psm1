@@ -1,6 +1,7 @@
 # Short dependency paths retain the full pinned build identity. Windows tools can still reject long paths
 # even when Git's checkout supports them; the directory name is not the identity or provenance authority.
 Set-StrictMode -Version Latest
+Import-Module (Join-Path $PSScriptRoot 'AtomicOutput.psm1') -Scope Local -ErrorAction Stop
 
 function Assert-DxUiBuildIdentity {
     param([Parameter(Mandatory)] $BuildIdentity)
@@ -26,8 +27,8 @@ function Initialize-DxUiOutputRoot {
     param([Parameter(Mandatory)][string] $DependencyRoot, [Parameter(Mandatory)] $BuildIdentity)
     $ErrorActionPreference = 'Stop'
     Assert-DxUiBuildIdentity $BuildIdentity
-    $output = [IO.Path]::GetFullPath((Join-Path $DependencyRoot $BuildIdentity.Fingerprint.Substring(0, 16)))
-    $marker = Join-Path $output 'DxUi.build-identity.json'
+    $output = Assert-RedXePlainOutputPath (Join-Path $DependencyRoot $BuildIdentity.Fingerprint.Substring(0, 16))
+    $marker = Assert-RedXePlainOutputPath (Join-Path $output 'DxUi.build-identity.json')
     if (Test-Path -LiteralPath $marker -PathType Leaf) {
         Assert-DxUiOutputIdentity -OutputRoot $output -BuildIdentity $BuildIdentity
     } else {
@@ -35,14 +36,8 @@ function Initialize-DxUiOutputRoot {
             throw "DxUi output already contains unverified data without a build identity: $output"
         }
         [void][IO.Directory]::CreateDirectory($output)
-        $bytes = [Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json -InputObject $BuildIdentity -Depth 16))
-        $stream = [IO.File]::Open($marker, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-        try {
-            $stream.Write($bytes, 0, $bytes.Length)
-            $stream.Flush($true)
-        } finally {
-            $stream.Dispose()
-        }
+        # A stopped writer leaves the output root empty until its complete ownership record is published.
+        Write-RedXeAtomicText -Path $marker -Text (ConvertTo-Json -InputObject $BuildIdentity -Depth 16) -StagingDirectory $DependencyRoot
     }
     return $output.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
 }

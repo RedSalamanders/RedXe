@@ -414,9 +414,50 @@ try {
     $parseTokens = $null
     $parseErrors = $null
     $packageScript = [Management.Automation.Language.Parser]::ParseFile((Join-Path $repo 'package.ps1'), [ref] $parseTokens, [ref] $parseErrors)
-    $symbolCalls = @($packageScript.FindAll({ param($node) $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'New-RedXeSymbolArchive' }, $true))
-    if ($parseErrors.Count -ne 0 -or $symbolCalls.Count -ne 1) { throw 'package.ps1 must write the symbols ZIP through New-RedXeSymbolArchive.' }
+    $publishCalls = @($packageScript.FindAll({ param($node) $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'New-RedXePackageSet' }, $true))
+    if ($parseErrors.Count -ne 0 -or $publishCalls.Count -ne 1) { throw 'package.ps1 must publish a complete package set.' }
     Write-Host 'PASS package.ps1 and the package smoke are wired to the symbols ZIP and the RedMonitor notice'
+
+    $transactionRepo = Join-Path $fixture 'package-set'
+    $null = New-Item -ItemType Directory -Force -Path (Join-Path $transactionRepo 'Build'), (Join-Path $transactionRepo 'Common')
+    Copy-Item -LiteralPath (Join-Path $repo 'Build/Versioning.psm1') -Destination (Join-Path $transactionRepo 'Build')
+    Copy-Item -LiteralPath (Join-Path $repo 'Common/Version.h') -Destination (Join-Path $transactionRepo 'Common')
+    & (Get-Module Package) {
+        param($product)
+        Import-Module (Join-Path $product 'Build/Versioning.psm1') -Scope Local
+        $version = (Get-RedXeVersion -RepoRoot $product -BuildNumber 42).Version
+        function New-RedXePortablePackage {
+            param($RepoRoot, $Platform, $BuildNumber, $OutputDirectory, [switch]$SkipExecution, $DxUiSdkInput)
+            $zip = Join-Path $OutputDirectory (Get-RedXePackageName $version $Platform)
+            [IO.File]::WriteAllText($zip, 'fixture portable payload')
+            $null = Write-RedXePackageChecksum $zip
+            [pscustomobject]@{ ZipPath = $zip; Entries = @('RedXe.exe') }
+        }
+        function New-RedXeSymbolArchive {
+            param($RepoRoot, $Version, $Platform, $PackageEntries, $OutputDirectory)
+            $zip = Join-Path $OutputDirectory (Get-RedXeSymbolArchiveName $Version $Platform)
+            [IO.File]::WriteAllText($zip, 'fixture symbols payload')
+            if ($failSymbols) { throw 'simulated symbols failure' }
+            $null = Write-RedXePackageChecksum $zip
+            [pscustomobject]@{ ZipPath = $zip }
+        }
+        $failSymbols = $false
+        $first = New-RedXePackageSet -RepoRoot $product -Platform x64 -BuildNumber 42
+        $failSymbols = $true
+        try {
+            $null = New-RedXePackageSet -RepoRoot $product -Platform x64 -BuildNumber 42
+            throw 'The symbols failure was ignored.'
+        } catch { if ($_.Exception.Message -cne 'simulated symbols failure') { throw } }
+        $current = Get-RedXePublishedPortablePackage -RepoRoot $product -Version $version -Platform x64
+        if ($current -cne $first.Portable.ZipPath -or @(Get-ChildItem (Join-Path $product '.build/packages') -Directory -Filter 'set-*').Count -ne 1) {
+            throw 'A failed replacement changed the active set or left an incomplete generation.'
+        }
+        $failSymbols = $false
+        $second = New-RedXePackageSet -RepoRoot $product -Platform x64 -BuildNumber 42
+        if ($second.Portable.ZipPath -ceq $current -or $second.Portable.ZipPath -cne (Get-RedXePublishedPortablePackage $product $version x64) -or
+            -not [IO.File]::Exists("$($first.Symbols.ZipPath).sha256")) { throw 'Successful publication did not preserve the previous complete generation.' }
+    } $transactionRepo
+    Write-Host 'PASS failed symbol production preserves the active pair and a retry publishes a complete new set'
 
     # Winget manifest: exact asset names, both architectures, deterministic ReleaseDate, no placeholder left.
     $packages = Join-Path $fixture 'packages'

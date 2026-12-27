@@ -5,12 +5,16 @@ param([ValidateSet('x64','ARM64')][string] $Platform = 'x64', [string] $MSBuildP
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'Build/DxUiPaths.psm1') -Scope Local -ErrorAction Stop
+Import-Module (Join-Path $PSScriptRoot 'Build/AtomicOutput.psm1') -Scope Local -ErrorAction Stop
 # Use one compiler host for dependency identity, restore, compilation and provenance.
 Import-Module (Join-Path $PSScriptRoot 'Build/DxUiRestore.psm1') -Force -ErrorAction Stop
 $compilerHost = Enter-RedXeCompilerHost
 # Captured now: a module that re-imports DxUiRestore with -Force removes this script's copy of the module.
 $exitCompilerHost = Get-Command Exit-RedXeCompilerHost
+$exitRestoreLock = Get-Command Exit-RedXeDxUiLock
+$platformLock = $null
 try {
+$platformLock = Enter-RedXeDxUiPlatformLock -RepoRoot $PSScriptRoot -Platform $Platform
 # The lock, the verified sparse long-path restore of its exact commit, the sibling-checkout rule, the folder names and the MSBuild
 # the build runs live in one module, which build.ps1 and vcpkg-install.ps1 use too: vcpkg-install.ps1 imports the pinned source's
 # Visual Studio and vcpkg helpers.
@@ -48,31 +52,37 @@ $buildIdentity = [pscustomobject]@{ Fingerprint=$policyFingerprint; Identity=$po
 # The root is leased before it is checked or created, as the source was by Restore-RedXeDxUiPin: no removal of superseded restores,
 # this session's or another's, takes either for the lease window, even once another fingerprint's properties replace ours. Its
 # marker is checked or written under the root's own mutex, so parallel restores of one new fingerprint all get it.
-$output = Initialize-RedXeDxUiOutputRoot -RepoRoot $PSScriptRoot -BuildIdentity $buildIdentity
-# Prepare a complete vcpkg checkout before installing. The helper also repairs a partial clone left by older tooling,
-# because vcpkg extracts ports using Git without the environment required to fetch remote blobs.
 Import-Module (Join-Path $PSScriptRoot 'Build/VcpkgToolCheckout.psm1') -Force -ErrorAction Stop
-Initialize-VcpkgToolCheckout -ToolIdentityPath (Join-Path $source 'vcpkg-tool.json') -ToolRoot (Join-Path $output 'vcpkg-tool')
-# DxUi's own vcpkg-install.ps1 takes no MSBuild: it builds DxUi's dependencies with the newest Visual Studio installation that has
-# MSBuild, which can differ from the build's (Core_DxUiIntegration.md).
-& (Join-Path $source 'vcpkg-install.ps1') -Platform $Platform -OutputRoot $output
-$escape = { param([string] $value) [System.Security.SecurityElement]::Escape($value) }
-$sourceXml = & $escape $source
-$outputXml = & $escape $output
-$pinXml = & $escape $pinPath
-$identityProperties = '<DxUiConsumerToolset>' + (& $escape $buildIdentity.Identity.toolset) + '</DxUiConsumerToolset>' +
-    '<DxUiConsumerVCToolsVersion>' + (& $escape $buildIdentity.Identity.vcToolsVersion) + '</DxUiConsumerVCToolsVersion>' +
-    '<DxUiConsumerSdkVersion>' + (& $escape $buildIdentity.Identity.windowsSdkVersion) + '</DxUiConsumerSdkVersion>' +
-    '<DxUiConsumerPreferredToolArchitecture>' + (& $escape $buildIdentity.Identity.preferredToolArchitecture) + '</DxUiConsumerPreferredToolArchitecture>'
-$props = "<Project><PropertyGroup>$identityProperties<DxUiRoot>$sourceXml</DxUiRoot><DxUiConsumerOutputRoot>$outputXml</DxUiConsumerOutputRoot><DxUiConsumerLockFile>$pinXml</DxUiConsumerLockFile></PropertyGroup></Project>"
-$propsPath = Join-Path $dependencyRoot "DxUi.resolved.$Platform.props"
-if (-not (Test-Path -LiteralPath $propsPath) -or [IO.File]::ReadAllText($propsPath) -ne $props) {
-    [IO.File]::WriteAllText($propsPath, $props, [Text.UTF8Encoding]::new($false))
-}
-$identityPath=Join-Path $dependencyRoot "DxUi.identity.$Platform.json"
-$identityJson=$buildIdentity | ConvertTo-Json -Depth 5
-if (-not (Test-Path -LiteralPath $identityPath) -or [IO.File]::ReadAllText($identityPath) -ne $identityJson) {
-    [IO.File]::WriteAllText($identityPath,$identityJson,[Text.UTF8Encoding]::new($false))
+$null = Initialize-RedXeDxUiOutputRoot -RepoRoot $PSScriptRoot -BuildIdentity $buildIdentity -Restore {
+    param([string] $output)
+
+    # Ownership survives an interrupted install. Readiness is earned again after the installer succeeds.
+    $ready = Assert-RedXePlainOutputPath (Join-Path $output 'DxUi.dependencies-ready')
+    [IO.File]::Delete($ready)
+    Initialize-VcpkgToolCheckout -ToolIdentityPath (Join-Path $source 'vcpkg-tool.json') -ToolRoot (Join-Path $output 'vcpkg-tool')
+    # The pinned installer still selects its own Visual Studio installation (Core_DxUiIntegration.md).
+    & (Join-Path $source 'vcpkg-install.ps1') -Platform $Platform -OutputRoot $output
+    if ($LASTEXITCODE -ne 0) { throw "DxUi dependency installation failed (exit $LASTEXITCODE)." }
+    Write-RedXeAtomicText -Path $ready -Text $buildIdentity.Fingerprint
+
+    $escape = { param([string] $value) [System.Security.SecurityElement]::Escape($value) }
+    $sourceXml = & $escape $source
+    $outputXml = & $escape $output
+    $pinXml = & $escape $pinPath
+    $identityProperties = '<DxUiConsumerToolset>' + (& $escape $buildIdentity.Identity.toolset) + '</DxUiConsumerToolset>' +
+        '<DxUiConsumerVCToolsVersion>' + (& $escape $buildIdentity.Identity.vcToolsVersion) + '</DxUiConsumerVCToolsVersion>' +
+        '<DxUiConsumerSdkVersion>' + (& $escape $buildIdentity.Identity.windowsSdkVersion) + '</DxUiConsumerSdkVersion>' +
+        '<DxUiConsumerPreferredToolArchitecture>' + (& $escape $buildIdentity.Identity.preferredToolArchitecture) + '</DxUiConsumerPreferredToolArchitecture>'
+    $props = "<Project><PropertyGroup>$identityProperties<DxUiRoot>$sourceXml</DxUiRoot><DxUiConsumerOutputRoot>$outputXml</DxUiConsumerOutputRoot><DxUiConsumerLockFile>$pinXml</DxUiConsumerLockFile></PropertyGroup></Project>"
+    $identityPath = Join-Path $dependencyRoot "DxUi.identity.$Platform.json"
+    $identityJson = $buildIdentity | ConvertTo-Json -Depth 5
+    if (-not [IO.File]::Exists($identityPath) -or [IO.File]::ReadAllText($identityPath) -cne $identityJson) {
+        Write-RedXeAtomicText -Path $identityPath -Text $identityJson
+    }
+    $propsPath = Join-Path $dependencyRoot "DxUi.resolved.$Platform.props"
+    if (-not [IO.File]::Exists($propsPath) -or [IO.File]::ReadAllText($propsPath) -cne $props) {
+        Write-RedXeAtomicText -Path $propsPath -Text $props
+    }
 }
 # Now that this platform's properties name the root it builds with: remove the roots and source clones earlier restores left.
 Remove-RedXeDxUiSupersededRestores -RepoRoot $PSScriptRoot -Commit $pin.commit
@@ -97,5 +107,6 @@ if ($CheckUpdates) {
 Write-Host "DxUi restored at exact pin $($pin.commit); sibling checkout unchanged."
 
 } finally {
-    & $exitCompilerHost -State $compilerHost
+    try { if ($platformLock) { & $exitRestoreLock -Lock $platformLock } }
+    finally { & $exitCompilerHost -State $compilerHost }
 }

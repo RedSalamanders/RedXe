@@ -1,0 +1,1 @@
+- Serialize dependency restores, publish the portable and symbols archives with both checksums as a complete set, clean up incomplete camera installs, and watch the RedXe test executables during qualification.

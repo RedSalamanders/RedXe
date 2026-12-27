@@ -5,7 +5,7 @@ Builds the portable ZIP package for one platform and validates it from a clean e
 .DESCRIPTION
 Runs build.ps1 for the Release profile (unless -SkipBuild), stages the shipping files described in
 Specs/Build/Build_Packaging.md, bundles the Visual C++ runtime, adds the in-package installer, writes
-.build/packages/RedXe-<version>-<Platform>-Portable.zip with a .sha256 sidecar, and accepts the archive only after
+.build/packages with a .sha256 sidecar, and accepts the archive only after
 expanding it into a fresh directory and running the packaged RedXe.exe --self-test --warp and RedXeLauncher.exe
 --help from there (execution is skipped when this host cannot run the platform).
 
@@ -55,6 +55,10 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSCommandPath
+Import-Module (Join-Path $repoRoot 'Build/ScopedTesting.psm1') -Scope Local
+$exitPackageLease = Get-Command Exit-ScopedProfileLease
+$profileLease = Enter-ScopedProfileLease -Root $repoRoot -Platform $Platform -Configuration Release
+try {
 Import-Module (Join-Path $repoRoot 'Build/DxUiRestore.psm1') -Force
 $compilerHost=Enter-RedXeCompilerHost
 $exitCompilerHost=Get-Command Exit-RedXeCompilerHost
@@ -88,10 +92,9 @@ $package = $null
 $symbols = $null
 try {
     Write-Host "Packaging Release | $Platform ..." -ForegroundColor Cyan
-    $package = New-RedXePortablePackage -RepoRoot $repoRoot -Platform $Platform -BuildNumber $BuildNumber -SkipExecution:$SkipExecution -DxUiSdkInput $sdk
-    Write-Host "Archiving symbols Release | $Platform ..." -ForegroundColor Cyan
-    $symbols = New-RedXeSymbolArchive -RepoRoot $repoRoot -Version $package.Version -Platform $Platform -PackageEntries $package.Entries `
-        -OutputDirectory (Split-Path -Parent $package.ZipPath)
+    $set = New-RedXePackageSet -RepoRoot $repoRoot -Platform $Platform -BuildNumber $BuildNumber -SkipExecution:$SkipExecution -DxUiSdkInput $sdk
+    $package = $set.Portable
+    $symbols = $set.Symbols
     $smokeStatus = if ($package.ExecutionSkipped) { 'skipped' } else { 'passed' }
 } finally {
     if ($CiSmokeResultPath) {
@@ -119,4 +122,5 @@ if ($symbols.Excluded.Count) {
 }catch{$packageFailure=$_;throw}
 finally{if($null -ne $sdk){try{Close-CiPinnedSdkInput $sdk}catch{if($null -eq $packageFailure){throw}else{Write-Warning ('SDK package close also failed: '+$_.Exception.Message)}}}}
 }finally{& $exitCompilerHost -State $compilerHost}
+} finally { & $exitPackageLease $profileLease }
 exit 0
