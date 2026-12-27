@@ -20,6 +20,18 @@ $bytes = [byte[]]::new(64); $bytes[0] = 0x4d; $bytes[1] = 0x5a
 [BitConverter]::GetBytes([uint32]::MaxValue).CopyTo($bytes, 60)
 [IO.File]::WriteAllBytes($bad, $bytes)
 Reject { Get-CameraBinaryMachine $bad } 'Reject an out-of-file PE header before seeking/reading.'
+$installStage = Join-Path $testRoot ('RedXe Camera.Stage.' + [guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $installStage
+$partial = Join-Path $installStage 'AVControlCamera.dll'
+[IO.File]::WriteAllText($partial, 'interrupted copy')
+[IO.File]::SetAttributes($partial, [IO.FileAttributes]::ReadOnly)
+$unowned = Join-Path $installStage 'unowned.txt'
+[IO.File]::WriteAllText($unowned, 'preserve')
+Reject { Remove-CameraInstallStage -Parent $testRoot -Stage $installStage } 'Refuse unexpected files in a failed install stage.'
+Check ([IO.File]::Exists($unowned) -and [IO.File]::Exists($partial)) 'Validate the whole stage before deleting its files.'
+[IO.File]::Delete($unowned)
+Remove-CameraInstallStage -Parent $testRoot -Stage $installStage
+Check (-not [IO.Directory]::Exists($installStage) -and [IO.File]::Exists($bad)) 'Clean up the incomplete read-only copy and preserve its siblings.'
 $source = Join-Path $repo ".build/$Platform/$Configuration/Plugins"
 foreach ($name in Get-CameraPackageFiles) {
     $path = Join-Path $source $name

@@ -1,4 +1,5 @@
 Import-Module (Join-Path $PSScriptRoot 'DxUiPaths.psm1') -Scope Local -ErrorAction Stop
+Import-Module (Join-Path $PSScriptRoot 'AtomicOutput.psm1') -Scope Local -ErrorAction Stop
 # The exact DxUi pin and what restoring it takes: the lock, the pinned source and the output roots under .build, the MSBuild the
 # build runs and the Visual Studio installation that vcpkg must build with. build.ps1, restore-dxui.ps1, vcpkg-install.ps1 and the
 # update and provenance helpers share it, so each fact lives once.
@@ -151,9 +152,7 @@ function Enter-RedXeDxUiLock {
        - The wait is sliced, so Ctrl+C stops it, says once what it waits for and which process holds the mutex, and gives up after
          Timeout (LockWaitLimit) with a message that names both.
        - Windows does not report a mutex's owner, so the holder records itself (its process identifier, since when, its
-         command line: Format-RedXeDxUiLockHolder) in the temporary folder, which every process of its account shares. A
-         holder under another account has no record there and is reported unknown. The record is best effort and never
-         fails the lock.
+         command line: Format-RedXeDxUiLockHolder) beside the locked path. The record is best effort and never fails the lock.
        - A holder that ended without releasing the mutex hands it over (Windows reports it abandoned); the caller checks the folder
          under the mutex anyway.
        - The mutex belongs to the calling thread: Exit-RedXeDxUiLock releases it on that thread, which may also enter it again (a
@@ -163,11 +162,12 @@ function Enter-RedXeDxUiLock {
         [Parameter(Mandatory)][string] $Purpose,
         [TimeSpan] $Timeout = $script:LockWaitLimit
     )
-    $key = [IO.Path]::GetFullPath($Path).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar).ToUpperInvariant()
+    $fullPath = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+    $key = $fullPath.ToUpperInvariant()
     $sha256 = [Security.Cryptography.SHA256]::Create()
     try { $digest = [BitConverter]::ToString($sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($key))).Replace('-', '') }
     finally { $sha256.Dispose() }
-    $record = Join-Path ([IO.Path]::GetTempPath()) "RedXe.DxUi.$digest.holder"
+    $record = Join-Path ([IO.Path]::GetDirectoryName($fullPath)) ".redxe-$($digest.Substring(0, 16)).holder"
     $mutex = [Threading.Mutex]::new($false, "Global\RedXe.DxUi.$digest")
     try {
         $announced = $false
@@ -189,9 +189,8 @@ function Enter-RedXeDxUiLock {
         $executable = try { (Get-Process -Id $PID -ErrorAction Stop).Path } catch { '' }
         $holder = Format-RedXeDxUiLockHolder -ProcessId $PID -Since ([DateTime]::Now) -Executable "$executable" `
             -CommandLine ([Environment]::CommandLine)
-        try { [IO.File]::WriteAllText($record, $holder) }
-        catch [IO.IOException] { }
-        catch [UnauthorizedAccessException] { }
+        try { Write-RedXeAtomicText -Path $record -Text $holder }
+        catch { $record = $null }
     }
     catch {
         $mutex.Dispose()
@@ -205,12 +204,20 @@ function Exit-RedXeDxUiLock {
        entered it. #>
     param([Parameter(Mandatory)][pscustomobject] $Lock)
     try {
-        try { [IO.File]::Delete($Lock.Record) }
+        try { if ($Lock.Record) { [IO.File]::Delete($Lock.Record) } }
         catch [IO.IOException] { }
         catch [UnauthorizedAccessException] { }
         $Lock.Mutex.ReleaseMutex()
     }
     finally { $Lock.Mutex.Dispose() }
+}
+
+function Enter-RedXeDxUiPlatformLock {
+    param([Parameter(Mandatory)][string] $RepoRoot, [Parameter(Mandatory)][ValidateSet('x64','ARM64')][string] $Platform)
+
+    # All source builds of this platform share its MSBuild properties across configurations.
+    $path = Join-Path (Get-RedXeDxUiDependencyRoot -RepoRoot $RepoRoot) "DxUi.resolved.$Platform.props"
+    Enter-RedXeDxUiLock -Path $path -Purpose "the DxUi $Platform build or restore in '$RepoRoot'"
 }
 
 function Restore-RedXeDxUiSource {
@@ -383,8 +390,7 @@ function Update-RedXeDxUiLease {
 }
 
 function Initialize-RedXeDxUiOutputRoot {
-    <# Returns the output root of BuildIdentity (Get-RedXeDxUiOutputRoot) once it is leased and holds that identity's verified marker
-       (Initialize-DxUiOutputRoot), for restore-dxui.ps1 to build DxUi's dependencies into.
+    <# Returns the leased, identity-checked output root. Runs the optional dependency restore and its publication under the same mutex.
        - The lease is renewed first, so no removal of superseded restores takes the root between the check and the use, even an
          older fingerprint's root revisited after its lease expired.
        - The check, the creation and the marker run under the root's own mutex: restores of one new fingerprint that start
@@ -394,13 +400,14 @@ function Initialize-RedXeDxUiOutputRoot {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string] $RepoRoot,
-        [Parameter(Mandatory)] $BuildIdentity
+        [Parameter(Mandatory)] $BuildIdentity,
+        [scriptblock] $Restore
     )
     $output = [IO.Path]::GetFullPath((Get-RedXeDxUiOutputRoot -RepoRoot $RepoRoot -Fingerprint $BuildIdentity.Fingerprint))
     Update-RedXeDxUiLease -RepoRoot $RepoRoot -Path $output
-    $lock = Enter-RedXeDxUiLock -Path $output -Purpose "the identity check of the DxUi output root '$output'"
+    $lock = Enter-RedXeDxUiLock -Path $output -Purpose "the DxUi output root '$output'"
     try {
-        $marker = Join-Path $output 'DxUi.build-identity.json'
+        $marker = Assert-RedXePlainOutputPath (Join-Path $output 'DxUi.build-identity.json')
         if ([IO.File]::Exists($marker) -and [IO.FileInfo]::new($marker).Length -eq 0 -and
             @([IO.Directory]::EnumerateFileSystemEntries($output)).Count -eq 1) {
             [IO.File]::Delete($marker)
@@ -408,6 +415,7 @@ function Initialize-RedXeDxUiOutputRoot {
         try { $initialized = Initialize-DxUiOutputRoot -DependencyRoot (Get-RedXeDxUiDependencyRoot -RepoRoot $RepoRoot) -BuildIdentity $BuildIdentity }
         catch { throw "The DxUi output root '$output' cannot be used ($($_.Exception.Message)). If no build or restore is running, delete that folder and run again." }
         if ($initialized -ne $output) { throw "The DxUi output root locators disagree: '$initialized' and '$output'." }
+        if ($Restore) { & $Restore $output | Out-Host }
         return $output
     }
     finally { Exit-RedXeDxUiLock -Lock $lock }
@@ -658,6 +666,6 @@ function Get-RedXeVisualStudioInstallation {
 
 Export-ModuleMember -Function Read-RedXeDxUiLock, Get-RedXeDxUiSupportedApiRevision, Get-RedXeDxUiDependencyRoot, Get-RedXeDxUiSourcePath,
     Get-RedXeDxUiOutputRoot, Get-RedXeDxUiCloneSource, Restore-RedXeDxUiSource, Restore-RedXeDxUiPin, Update-RedXeDxUiLease,
-    Initialize-RedXeDxUiOutputRoot,
+    Initialize-RedXeDxUiOutputRoot, Enter-RedXeDxUiPlatformLock, Enter-RedXeDxUiLock, Exit-RedXeDxUiLock,
     Remove-RedXeDxUiSupersededRestores, Get-RedXeDefaultCompilerHost, Enter-RedXeCompilerHost, Exit-RedXeCompilerHost,
     Get-RedXeRequiredMsvcFamily, Test-RedXeMsvcFamily, Assert-RedXeDxUiNativePolicy, Find-RedXeMSBuild, Get-RedXeVisualStudioInstallation

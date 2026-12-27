@@ -6,6 +6,8 @@
   <Import Project="$(RedXeCiEngineRoot)\Tools\MSBuild\Ci.SdkConsumer.targets" Condition="'$(RedXeDxUiSdkRoot)'!=''" />
   <Target Name="RequireRestoredDxUi" BeforeTargets="PrepareForBuild">
     <Error Condition="'$(DxUiRoot)'=='' and '$(RedXeDxUiSdkRoot)'==''" Text="Run restore-dxui.ps1 for the selected platform before building the AV Control consumer." />
+    <Error Condition="'$(RedXeDxUiSdkRoot)'=='' and !Exists('$(DxUiConsumerOutputRoot)\DxUi.dependencies-ready')"
+           Text="DxUi dependencies are incomplete. Run restore-dxui.ps1 for the selected platform." />
     <Error Condition="'$(RedXeDxUiSdkRoot)'!='' and ('$(RedXeCiEngineRoot)'=='' or '$(CiSdkRoot)'=='')" Text="Use build.ps1 with the exact pinned SDK reader and shared guard." />
   </Target>
 </Project>

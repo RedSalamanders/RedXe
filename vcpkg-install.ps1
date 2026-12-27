@@ -64,8 +64,6 @@ if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
 }
 
 Import-Module (Join-Path $repoRoot 'Build/VcpkgRestore.psm1') -Force
-$toolIdentity = Get-RedXeVcpkgIdentity -RepoRoot $repoRoot
-$commit = $toolIdentity.ToolCommit
 
 # vcpkg picks the newest MSVC toolset of the Visual Studio installation it prefers; MSBuild compiles with the default
 # toolset of the installation the build runs. Find both the way the build does, here, before vcpkg is cloned or bootstrapped,
@@ -83,11 +81,11 @@ if (-not (Test-RedXeMsvcFamily -Required $requiredTools -Version $toolset.Versio
 Write-Host "Visual Studio: $installation" -ForegroundColor Cyan
 Write-Host "MSVC toolset:  $($toolset.Version), the default MSBuild compiles with; vcpkg is pinned to $($toolset.MajorMinor)" -ForegroundColor Cyan
 
-$sources = Initialize-RedXeVcpkgSources -RepoRoot $repoRoot
+Initialize-RedXeVcpkgSources -RepoRoot $repoRoot -Install {
+param($sources)
 $toolRoot = $sources.ToolRoot
 $registryRoot = $sources.RegistryRoot
-if ($sources.ToolCommit -cne $commit -or $sources.Baseline -cne $toolIdentity.Baseline) { throw 'vcpkg pin declarations changed during dependency setup.' }
-$vcpkg = Initialize-CiVcpkgExecutable -ProjectRoot $repoRoot -ToolRoot $toolRoot -StampPath $toolStampPath -Commit $commit
+$vcpkg = Initialize-CiVcpkgExecutable -ProjectRoot $repoRoot -ToolRoot $toolRoot -StampPath $toolStampPath -Commit $sources.ToolCommit
 
 $platforms = if ($Platform -eq 'All') { @('x64', 'ARM64') } else { @($Platform) }
 foreach ($targetPlatform in $platforms) {
@@ -125,3 +123,4 @@ foreach ($targetPlatform in $platforms) {
 }
 
 Write-Host 'vcpkg dependencies are ready.' -ForegroundColor Green
+}

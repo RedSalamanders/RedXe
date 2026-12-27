@@ -300,7 +300,9 @@ the connection so a stalled driver cannot remain behind an apparently completed 
 Camera packaging uses `package-camera.ps1` and exactly two identified native Release binaries plus a SHA-256 manifest.
 `install-camera.ps1` validates those files, architecture, version, paths and old ownership before changing the fixed
 Program Files directory and native machine COM source key. It stages replacements and attempts rollback on failure;
-locked backups remain explicitly reported. It never recursively deletes directories or terminates other processes.
+locked backups remain explicitly reported. On failure it removes the owned staging directory, including incomplete
+copies, after verifying the remaining entries are package files. Unexpected entries are preserved and reported. The
+installer never recursively deletes directories or terminates other processes.
 `setup-camera.ps1` separately invokes current-user registration/removal through the official Windows API, with one
 owned process and a 15-second setup deadline. Per-user mutations reject elevation to avoid UAC account substitution.
 Check and package validation never create a camera or open physical capture. A local integrity manifest is not a

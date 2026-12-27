@@ -563,10 +563,19 @@
   ],
   "watchedProcesses": [
     "RedXe.exe",
-    "DxUi.ControlTests.exe",
-    "DxUi.EmbeddedTests.exe",
-    "DxUi.FoundationTests.exe",
-    "DxUi.InteractiveLease.exe"
+    "RedXeLauncher.exe",
+    "PluginContractTests.exe",
+    "AVControlTests.exe",
+    "SystemDataTests.exe",
+    "SystemDataPhase0.exe",
+    "StudioClockTests.exe",
+    "DeskClockTests.exe",
+    "LauncherTests.exe",
+    "WeatherTests.exe",
+    "LogiconTests.exe",
+    "ZoomTests.exe",
+    "SettingsTests.exe",
+    "HostPluginTests.exe"
   ],
   "prePushProfiles": [
     {

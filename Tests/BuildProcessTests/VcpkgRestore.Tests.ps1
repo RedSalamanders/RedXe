@@ -66,6 +66,24 @@ try{
     foreach($name in $original.Keys){Require ([IO.File]::ReadAllText((Join-Path $product $name)) -ceq $original[$name]) 'Pin declaration changed.'}
     Write-Host 'PASS separate executable/catalogue revisions, requested versions, warm restore, pin/source/environment preservation.'
 }finally{$env:VCPKG_ROOT=$before}
+$modulePath = Join-Path $root 'Build/VcpkgRestore.psm1'
+$barrier = [Threading.Barrier]::new(2)
+try {
+    $results = @(1..2 | ForEach-Object -ThrottleLimit 2 -Parallel {
+        $ErrorActionPreference = 'Stop'
+        Import-Module $using:modulePath
+        [void]($using:barrier).SignalAndWait([TimeSpan]::FromSeconds(15))
+        Initialize-RedXeVcpkgSources -RepoRoot $using:product -Install {
+            param($sources)
+            $active = Join-Path (Split-Path -Parent $sources.ToolRoot) 'installing.fixture'
+            $handle = [IO.File]::Open($active, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try { Start-Sleep -Milliseconds 500; $sources.ToolCommit }
+            finally { $handle.Dispose(); [IO.File]::Delete($active) }
+        }
+    })
+    Require ($results.Count -eq 2 -and -not @($results | Where-Object { $_ -cne $toolCommit }).Count) 'Shared vcpkg restores overlapped while installing.'
+} finally { $barrier.Dispose() }
+Write-Host 'PASS concurrent product vcpkg restores serialize through the install callback.'
 $null=Git $source @('config','uploadpack.allowFilter','true')
 $null=Git $source @('config','uploadpack.allowAnySHA1InWant','true')
 $sourceUri=([Uri]$source).AbsoluteUri

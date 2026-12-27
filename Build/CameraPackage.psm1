@@ -41,6 +41,28 @@ function Assert-CameraPlainPath {
 
 function Get-CameraPackageFiles { return @('AVControlCamera.dll', 'AVControlCameraSetup.exe') }
 
+function Remove-CameraInstallStage {
+    param([Parameter(Mandatory)][string] $Parent, [Parameter(Mandatory)][string] $Stage)
+
+    $parentPath = Assert-CameraPlainPath $Parent
+    $stagePath = Assert-CameraPlainPath $Stage
+    if ([IO.Path]::GetDirectoryName($stagePath) -ine $parentPath -or
+        [IO.Path]::GetFileName($stagePath) -cnotmatch '^RedXe Camera\.Stage\.[a-f0-9]{32}$') {
+        throw 'Invalid camera install staging directory.'
+    }
+    $allowed = @('camera-package.json') + @(Get-CameraPackageFiles)
+    $files = @(Get-ChildItem -LiteralPath $stagePath -Force)
+    foreach ($file in $files) {
+        if ($file -isnot [IO.FileInfo] -or $file.Name -cnotin $allowed) { throw "Unexpected camera staging entry: $($file.FullName)" }
+        $null = Assert-CameraPlainPath $file.FullName
+    }
+    foreach ($file in $files) {
+        if ($file.IsReadOnly) { $file.IsReadOnly = $false }
+        [IO.File]::Delete($file.FullName)
+    }
+    [IO.Directory]::Delete($stagePath, $false)
+}
+
 function Test-CameraBinary {
     param([Parameter(Mandatory)][string] $Path, [Parameter(Mandatory)][ValidateSet('x64', 'ARM64')][string] $Platform)
     $absolute = Assert-CameraPlainPath $Path
@@ -74,4 +96,5 @@ function Test-CameraPackage {
     return $manifest
 }
 
-Export-ModuleMember -Function Get-CameraBinaryMachine, Assert-CameraPlainPath, Get-CameraPackageFiles, Test-CameraBinary, Test-CameraPackage
+Export-ModuleMember -Function Get-CameraBinaryMachine, Assert-CameraPlainPath, Get-CameraPackageFiles, Test-CameraBinary,
+    Test-CameraPackage, Remove-CameraInstallStage

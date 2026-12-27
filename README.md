@@ -65,7 +65,7 @@ obligations are described in [the testing guide](Tests/README.md).
 ```powershell
 # Portable ZIP for this machine's architecture, stamped 1.0.<commit count of HEAD>, smoke-tested from a clean extraction,
 # and a Symbols ZIP holding the exact PDBs of the binaries it ships
-.\package.ps1 -Platform x64                          # -> .build\packages\RedXe-1.0.<n>-x64-{Portable,Symbols}.zip (+ .sha256)
+.\package.ps1 -Platform x64                          # prints the ZIP and Symbols paths under .build\packages\set-<id>\
 .\package.ps1 -Platform ARM64 -SkipBuild             # package an existing Release output
 .\package.ps1 -Platform x64 -BuildNumber 42          # explicit build number
 

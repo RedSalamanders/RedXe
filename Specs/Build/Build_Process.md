@@ -66,6 +66,8 @@ When dependency preparation or compilation fails, `build.ps1` prints a copyable
 `./restore.ps1` command for the selected platform and configuration alongside the original error.
 
 `Build/VcpkgRestore.psm1` reads the product pins and uses the pinned engine to restore the complete sources.
+One checkout-wide mutex serializes source preparation, executable bootstrap, triplet overlays and manifest installs
+across architectures and configurations. Callers restoring only the sources take the same mutex.
 `vcpkg-tool.json` selects the executable checkout
 at `.build/vcpkg-tool`; the independent manifest `builtin-baseline` selects `.build/vcpkg-registry`, including its
 versions database, ports and stock triplets. Both roles require full nonzero commits, the declared repository,
@@ -364,7 +366,8 @@ authentication.
 ## Scoped iteration and qualification
 
 `Test-Changes.ps1` runs the pinned engine's [scoped-testing contract](https://github.com/RedSalamanders/.github/blob/main/Specs/ProjectCommands.md#scoped-testing).
-`Tests/test-scopes.json` owns RedXe's suite names, path rules, native source inventory and PrePush profiles.
+`Tests/test-scopes.json` owns RedXe's suite names, path rules, native source inventory, watched RedXe test executables
+and PrePush profiles.
 The planner uses local merge-base changes or its eligible local iteration baseline and includes staged, unstaged,
 deleted, renamed and untracked inputs. Known prose selects independent tooling and formatting. The test
 fixtures, embedded resources and unknown executable inputs retain native coverage.

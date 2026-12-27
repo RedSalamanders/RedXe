@@ -17,6 +17,13 @@ function Run-Case([string]$Name, [scriptblock]$Action) {
     $script:passed++
     Write-Host "PASS $Name"
 }
+Run-Case 'watched processes match the native test entry point' {
+    $pattern = '\.build\\\$Platform\\\$Configuration\\([\w.]+\.exe)"'
+    $required = @([regex]::Matches([IO.File]::ReadAllText((Join-Path $repository 'test.ps1')), $pattern) |
+        ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+    $watched = (Get-Content -LiteralPath (Join-Path $repository 'Tests/test-scopes.json') -Raw | ConvertFrom-Json).watchedProcesses
+    Assert-Scope ($required.Count -gt 2 -and -not (Compare-Object $required $watched)) 'The scope manifest must watch the RedXe executables that test.ps1 runs.'
+}
 function Write-Fixture([string]$Path, [string]$Content) {
     [void][IO.Directory]::CreateDirectory((Split-Path $Path -Parent))
     [IO.File]::WriteAllText($Path, $Content, [Text.UTF8Encoding]::new($false))

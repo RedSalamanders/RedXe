@@ -80,10 +80,11 @@ function Assert-ManagedChild([string] $Path) {
 function Remove-OwnedPackage([string] $Path) {
     $absolute = Assert-ManagedChild $Path
     $null = Test-CameraPackage $absolute $platform
-    foreach ($name in @('camera-package.json') + @(Get-CameraPackageFiles)) { Remove-Item -LiteralPath (Join-Path $absolute $name) }
-    Remove-Item -LiteralPath $absolute # Fails if an unexpected file appeared; never recurse.
+    foreach ($name in @('camera-package.json') + @(Get-CameraPackageFiles)) { Remove-Item -LiteralPath (Join-Path $absolute $name) -Force }
+    [IO.Directory]::Delete($absolute, $false)
 }
 $stage = $null; $backup = $null; $published = $false; $success = $false
+$registrationTouched = $false
 try {
     if ($Action -eq 'Remove') {
         if (-not (Test-Path -LiteralPath $target)) { Write-Host 'Camera source is already absent.'; return }
@@ -92,8 +93,9 @@ try {
     } else {
         if (-not (Test-Path -LiteralPath $base)) { $null = New-Item -ItemType Directory -Path $base }
         Assert-ProtectedDirectory $base
-        $stage = Assert-ManagedChild (Join-Path $base ('RedXe Camera.Stage.' + [guid]::NewGuid().ToString('N')))
-        $null = New-Item -ItemType Directory -Path $stage
+        $candidateStage = Assert-ManagedChild (Join-Path $base ('RedXe Camera.Stage.' + [guid]::NewGuid().ToString('N')))
+        $null = New-Item -ItemType Directory -Path $candidateStage
+        $stage = $candidateStage
         foreach ($name in @('camera-package.json') + @(Get-CameraPackageFiles)) { Copy-Item -LiteralPath (Join-Path $package $name) -Destination (Join-Path $stage $name) }
         $staged = Test-CameraPackage $stage $platform
         foreach ($name in Get-CameraPackageFiles) {
@@ -104,30 +106,41 @@ try {
     if (Test-Path -LiteralPath $target) {
         $backupDestination = Assert-ManagedChild (Join-Path $base ('RedXe Camera.Backup.' + [guid]::NewGuid().ToString('N')))
         $null = Assert-ManagedChild $target
-        Move-Item -LiteralPath $target -Destination $backupDestination
+        [IO.Directory]::Move($target, $backupDestination)
         $backup = $backupDestination
     }
     if ($Action -eq 'Install') {
         $null = Assert-ManagedChild $target
-        Move-Item -LiteralPath $stage -Destination $target
+        [IO.Directory]::Move($stage, $target)
         $stage = $null; $published = $true
+        $registrationTouched = $true
         $key = $machine.CreateSubKey("$classPath\InprocServer32", $true)
         try { $key.SetValue('', $sourcePath); $key.SetValue('ThreadingModel', 'Both') } finally { $key.Dispose() }
-    } else { $machine.DeleteSubKey("$classPath\InprocServer32", $false) }
+    } else {
+        $registrationTouched = $true
+        $machine.DeleteSubKey("$classPath\InprocServer32", $false)
+    }
     $success = $true
 } catch {
     $original = $_
     try {
-        if ($null -eq $oldPath) { $machine.DeleteSubKey("$classPath\InprocServer32", $false) }
-        else {
-            $key = $machine.CreateSubKey("$classPath\InprocServer32", $true)
-            try { $key.SetValue('', $oldPath); $key.SetValue('ThreadingModel', $oldThreading) } finally { $key.Dispose() }
+        if ($registrationTouched) {
+            if ($null -eq $oldPath) { $machine.DeleteSubKey("$classPath\InprocServer32", $false) }
+            else {
+                $key = $machine.CreateSubKey("$classPath\InprocServer32", $true)
+                try { $key.SetValue('', $oldPath); $key.SetValue('ThreadingModel', $oldThreading) } finally { $key.Dispose() }
+            }
         }
         if ($published) { Remove-OwnedPackage $target }
-        if ($backup) { $null = Assert-ManagedChild $target; Move-Item -LiteralPath $backup -Destination $target; $backup = $null }
+        if ($backup) { $null = Assert-ManagedChild $target; [IO.Directory]::Move($backup, $target); $backup = $null }
     } catch { Write-Warning "Rollback requires repair; preserve package directories. $($_.Exception.Message)" }
     throw $original
-} finally { $machine.Dispose() }
+} finally {
+    try {
+        if ($stage) { Remove-CameraInstallStage -Parent $base -Stage $stage }
+    } catch { Write-Warning "Could not remove the failed camera stage '$stage': $($_.Exception.Message)" }
+    finally { $machine.Dispose() }
+}
 if ($success -and $backup) {
     try { Remove-OwnedPackage $backup } catch { Write-Warning "Old package retained for manual cleanup after capture applications close: $backup" }
 }

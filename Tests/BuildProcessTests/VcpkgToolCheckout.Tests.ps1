@@ -72,6 +72,21 @@ Initialize-VcpkgToolCheckout -ToolIdentityPath $identityPath -ToolRoot $fresh
 Assert-Ready $fresh 'rerun'
 Write-Host 'PASS a fresh output root gets a complete, clean checkout at the pin, and a rerun keeps it.'
 
+$retry = Join-Path $scratch 'retry/vcpkg-tool'
+$retryParent = Split-Path -Parent $retry
+$badPin = Join-Path $scratch 'absent-pin.json'
+[IO.File]::WriteAllText($badPin, (@{repository=$sourceUri; commit=('f' * 40)} | ConvertTo-Json))
+$refused = $false
+try { Initialize-VcpkgToolCheckout -ToolIdentityPath $badPin -ToolRoot $retry }
+catch { $refused = $_.Exception.Message -like 'Unable to fetch pinned vcpkg commit*' }
+Require $refused 'The fixture must fail after cloning, while resolving its unavailable pin.'
+Require (-not @(Get-ChildItem -LiteralPath $retryParent -Force).Count) 'Failed publication left a checkout or staging directory.'
+$headPin = Join-Path $scratch 'head-pin.json'
+[IO.File]::WriteAllText($headPin, (@{repository=$sourceUri; commit=(Git $source @('rev-parse','HEAD'))} | ConvertTo-Json))
+Initialize-VcpkgToolCheckout -ToolIdentityPath $headPin -ToolRoot $retry
+Require ([IO.File]::Exists((Join-Path $retry 'port5.txt'))) 'Retry at the upstream HEAD did not populate the worktree.'
+Write-Host 'PASS unavailable vcpkg pin leaves no published clone or failed stage, and retry populates the worktree.'
+
 # What a DxUi installer pinned before the fix leaves: a partial clone, made shallow by its depth-1 fetch of the pin.
 $partial=Join-Path $scratch 'partial/vcpkg-tool'
 [void][IO.Directory]::CreateDirectory((Split-Path -Parent $partial))

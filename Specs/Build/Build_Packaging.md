@@ -64,10 +64,17 @@ that link resolves app-local DLLs and `GetModuleFileNameW` against the link's di
 
 ## Portable ZIP (`package.ps1`, `Build/Package.psm1`)
 
-`package.ps1 -Platform <x64|ARM64> -BuildNumber <n>` builds Release (unless `-SkipBuild`) and writes
-`.build/packages/RedXe-<version>-<Platform>-Portable.zip` plus a `.sha256` sidecar (`<hash> *<name>`: lowercase SHA-256,
-one space, `*`, the file name, and a line feed, UTF-8 without a byte order mark). It then writes the
-[symbols ZIP](#symbols-zip) beside it.
+`package.ps1 -Platform <x64|ARM64> -BuildNumber <n>` holds the Release profile lease from the build (unless `-SkipBuild`)
+and provenance verification through clean-extraction smoke, archive creation and publication. It prepares
+`RedXe-<version>-<Platform>-Portable.zip`, the [symbols ZIP](#symbols-zip) and both `.sha256` sidecars in a new
+`.build/packages/set-<id>/` directory. Each sidecar has one line of UTF-8 with no byte order mark containing the
+lowercase SHA-256, one space, `*`, the file name and a line feed.
+
+After both archives and checksums are ready, the packager atomically replaces
+`.build/packages/RedXe-<version>-<Platform>.current` with the selected directory name and prints both archive paths.
+A failed run preserves the previous selected set and removes its own incomplete stage. Successful sets retain their
+paths for existing smoke receipts. `winget-manifest.ps1` uses the selected Portable ZIP by default and accepts old
+flat package paths when no pointer exists. Release asset names stay the same.
 
 Portable and symbols archive writers validate any explicit output beneath the checkout's `.build` directory before
 creating it or replacing an archive or sidecar. A reparse point at the destination or inside its path refuses the run.
@@ -137,7 +144,7 @@ pass. Content checks with `-SkipExecution` or on a host that cannot execute the 
 Release images are optimized and link-time code generated (`/GL`, `/LTCG`, `/OPT:REF`, `/OPT:ICF`), so a minidump
 that RedXe wrote under `%LocalAppData%\RedXe\Crashes` can be symbolized only with the exact PDBs of the build that
 produced the binaries, and the portable ZIP carries no PDB. `package.ps1` therefore also writes
-`.build/packages/RedXe-<version>-<Platform>-Symbols.zip` beside the portable ZIP (`New-RedXeSymbolArchive`), with a
+`RedXe-<version>-<Platform>-Symbols.zip` beside the portable ZIP in its package set, with a
 `.sha256` sidecar in exactly the same form (`Write-RedXePackageChecksum` writes both).
 
 - It holds the PDB of every first-party executable and DLL that the portable ZIP lists, and nothing else: no
@@ -155,9 +162,8 @@ produced the binaries, and the portable ZIP carries no PDB. `package.ps1` theref
   PDB is older than its binary by more than two seconds (the linker commits the two within milliseconds of each other,
   in either order, so a larger gap means the PDB was not written by the link that produced the binary), and when no
   PDB is found at all.
-- The ZIP is staged under a temporary name, its entry names and sizes are read back against the selection, and only then
-  is it moved into place. A failed run leaves neither the ZIP nor its sidecar, including those of an earlier run, so a
-  symbols ZIP never sits beside the portable ZIP of another build.
+- The ZIP is staged under a temporary name and its entry names and sizes are read back against the selection before
+  it joins the package set. The packager publishes both archives together once the complete set has passed validation.
 - The ZIP exists to symbolize crash dumps of that release. The release publishes it per built platform and records it
   in the qualified source-bound receipt (see manual promotion below); because it is cut from the job output the portable ZIP was
   cut from, its PDBs match the released binaries exactly. To use it, extract it and add the extracted folder and its

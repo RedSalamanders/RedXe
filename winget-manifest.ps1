@@ -48,9 +48,8 @@ $repoRoot = Split-Path -Parent $PSCommandPath
 Import-Module (Join-Path $repoRoot 'Build\Package.psm1') -Force
 Import-Module (Join-Path $repoRoot 'Build\Winget.psm1') -Force
 
-$packages = Join-Path $repoRoot '.build\packages'
-if (-not $X64ZipPath) { $X64ZipPath = Join-Path $packages (Get-RedXePackageName -Version $Version -Platform x64) }
-if (-not $Arm64ZipPath) { $Arm64ZipPath = Join-Path $packages (Get-RedXePackageName -Version $Version -Platform ARM64) }
+if (-not $X64ZipPath) { $X64ZipPath = Get-RedXePublishedPortablePackage -RepoRoot $repoRoot -Version $Version -Platform x64 }
+if (-not $Arm64ZipPath) { $Arm64ZipPath = Get-RedXePublishedPortablePackage -RepoRoot $repoRoot -Version $Version -Platform ARM64 }
 
 $manifest = New-RedXeWingetManifest -RepoRoot $repoRoot -Version $Version -X64ZipPath $X64ZipPath -Arm64ZipPath $Arm64ZipPath -ReleaseDate $ReleaseDate -OutputDirectory $OutputDirectory
 Write-Host "Manifest: $($manifest.OutputDirectory)" -ForegroundColor Green

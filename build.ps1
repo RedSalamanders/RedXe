@@ -95,9 +95,12 @@ Import-Module (Join-Path $PSScriptRoot 'Build/DxUiRestore.psm1') -Force -ErrorAc
 $compilerHost = Enter-RedXeCompilerHost
 # Captured now: a module that re-imports DxUiRestore with -Force (DxUiProvenance does) removes this script's copy.
 $exitCompilerHost = Get-Command Exit-RedXeCompilerHost
+$exitRestoreLock = Get-Command Exit-RedXeDxUiLock
+$dxuiPlatformLock = $null
 $sdkInput=$null;$sdkFailure=$null;$sdkProvenanceWritten=$false
 try {
 $repoRoot = Split-Path -Parent $PSCommandPath
+$dxuiPlatformLock = Enter-RedXeDxUiPlatformLock -RepoRoot $repoRoot -Platform $Platform
 $solutionPath = Join-Path $repoRoot 'RedXe.sln'
 $outputRoot = Join-Path $repoRoot '.build'
 if ($Analyze) {
@@ -281,7 +284,10 @@ else {
 } finally {
     try{if($null -ne $sdkInput -and -not $sdkInput.Closed){Close-CiPinnedSdkInput $sdkInput}}
     catch{if($null -eq $sdkFailure){throw}else{Write-Warning ('SDK close also failed: '+$_.Exception.Message)}}
-    finally{& $exitCompilerHost -State $compilerHost}
+    finally {
+        try { if ($dxuiPlatformLock) { & $exitRestoreLock -Lock $dxuiPlatformLock } }
+        finally { & $exitCompilerHost -State $compilerHost }
+    }
 }
 } finally {
     Exit-ScopedProfileLease $profileLease
