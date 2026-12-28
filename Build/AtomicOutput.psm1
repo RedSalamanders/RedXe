@@ -12,6 +12,27 @@ function Assert-RedXePlainOutputPath {
     return $Path
 }
 
+function Publish-RedXeStagedFile {
+    param([Parameter(Mandatory)][string] $StagedPath, [Parameter(Mandatory)][string] $Path)
+
+    $StagedPath = Assert-RedXePlainOutputPath $StagedPath
+    $Path = Assert-RedXePlainOutputPath $Path
+    if ([IO.Path]::GetPathRoot($StagedPath) -ine [IO.Path]::GetPathRoot($Path)) {
+        throw 'Atomic publication requires staging on the destination volume.'
+    }
+    for ($attempt = 1; ; $attempt++) {
+        try {
+            if ([IO.File]::Exists($Path)) { [IO.File]::Replace($StagedPath, $Path, [NullString]::Value) }
+            else { [IO.File]::Move($StagedPath, $Path) }
+            return
+        }
+        catch [IO.IOException] {
+            if ($attempt -ge 10 -or ($_.Exception.GetBaseException().HResult -band 0xffff) -notin @(2, 32, 33, 80, 183)) { throw }
+            Start-Sleep -Milliseconds 100
+        }
+    }
+}
+
 function Write-RedXeAtomicText {
     param([Parameter(Mandatory)][string] $Path, [Parameter(Mandatory)][AllowEmptyString()][string] $Text,
         [string] $StagingDirectory = (Split-Path -Parent $Path))
@@ -26,8 +47,8 @@ function Write-RedXeAtomicText {
             $stream.Write($bytes, 0, $bytes.Length)
             $stream.Flush($true)
         } finally { $stream.Dispose() }
-        [IO.File]::Move($staged, $Path, $true)
+        Publish-RedXeStagedFile -StagedPath $staged -Path $Path
     } finally { [IO.File]::Delete($staged) }
 }
 
-Export-ModuleMember -Function Assert-RedXePlainOutputPath, Write-RedXeAtomicText
+Export-ModuleMember -Function Assert-RedXePlainOutputPath, Publish-RedXeStagedFile, Write-RedXeAtomicText

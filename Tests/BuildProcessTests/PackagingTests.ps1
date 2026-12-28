@@ -10,6 +10,7 @@ $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Import-Module (Join-Path $repo 'Build\Versioning.psm1') -Force
 Import-Module (Join-Path $repo 'Build\Package.psm1') -Force
 Import-Module (Join-Path $repo 'Build\Winget.psm1') -Force
+Import-Module (Join-Path $repo 'Build\AtomicOutput.psm1') -Scope Local
 
 $fixtureParent = [IO.Path]::GetFullPath((Join-Path $repo '.build\BuildProcessTests'))
 $fixture = Join-Path $fixtureParent ('Packaging-' + [guid]::NewGuid().ToString('N'))
@@ -34,6 +35,23 @@ function Reject([string] $Scenario, [scriptblock] $Action, [string[]] $Naming = 
 }
 
 try {
+    $receiptRoot = Join-Path $fixture 'publication'
+    [void][IO.Directory]::CreateDirectory($receiptRoot)
+    $receipt = Join-Path $receiptRoot 'test.sha256'
+    Write-RedXeAtomicText $receipt 'previous'
+    $reader = [IO.File]::Open($receipt, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        Reject 'an output held past the sharing retry limit' { Write-RedXeAtomicText $receipt 'next' }
+        if ($wait.ElapsedMilliseconds -lt 800 -or [IO.File]::ReadAllText($receipt) -cne 'previous' -or
+            @(Get-ChildItem -LiteralPath $receiptRoot -Force).Count -ne 1) {
+            throw 'Publication did not honor the retry budget, existing bytes, or stage ownership.'
+        }
+    } finally { $reader.Dispose() }
+    Write-RedXeAtomicText $receipt 'next'
+    if ([IO.File]::ReadAllText($receipt) -cne 'next') { throw 'Releasing the output did not allow publication.' }
+    Write-Host 'PASS bounded publication retry preserves the prior output on failure and succeeds after release'
+
     # Versioning: the header is the single source of major.minor; callers supply the build number.
     $version = Get-RedXeVersion -RepoRoot $repo -BuildNumber 183
     if ($version.Version -ne "$($version.Major).$($version.Minor).183" -or $version.FileVersion -ne "$($version.Version).0") { throw 'Get-RedXeVersion shape' }

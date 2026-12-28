@@ -408,7 +408,7 @@ function New-RedXePortablePackage {
             $smokeHash = (Get-FileHash -LiteralPath $stagedZip -Algorithm SHA256).Hash.ToLowerInvariant()
             $smoke = Test-RedXePortablePackage -RepoRoot $RepoRoot -ZipPath $stagedZip -Platform $Platform -Version $version -SkipExecution:$SkipExecution `
                 -ExpectedDxUiNoticeHashes $dxUiNoticeHashes
-            [IO.File]::Move($stagedZip, $zipPath, $true)
+            Publish-RedXeStagedFile -StagedPath $stagedZip -Path $zipPath
         } finally {
             if (Test-Path -LiteralPath $stagedZip) { Remove-Item -LiteralPath $stagedZip -Force }
         }
@@ -798,7 +798,7 @@ function New-RedXeSymbolArchive {
         if (($actual -join "`n") -cne ($expected -join "`n")) {
             throw "The staged symbols ZIP does not hold exactly the selected PDBs. Expected: $($expected -join ', '). Found: $($actual -join ', ')."
         }
-        [IO.File]::Move($stagedZip, $zipPath, $true)
+        Publish-RedXeStagedFile -StagedPath $stagedZip -Path $zipPath
     } finally {
         if (Test-Path -LiteralPath $stagedZip) { Remove-Item -LiteralPath $stagedZip -Force }
     }
