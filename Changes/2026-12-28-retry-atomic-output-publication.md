@@ -1,0 +1,1 @@
+- Retry transient Windows sharing violations when publishing staged package archives, checksums, and DxUi restore metadata.

@@ -94,7 +94,8 @@ collision, unreadable marker or content without a marker fails with the output p
 
 Each restore clears `DxUi.dependencies-ready` before installation and recreates it after success. An interrupted install
 keeps its ownership marker so a retry can reuse the root. The consumer requires readiness before a source build.
-RedXe atomically replaces the platform identity JSON and then the resolved MSBuild properties. `build.ps1` and
+RedXe atomically replaces the platform identity JSON and then the resolved MSBuild properties, with a bounded
+retry for Windows sharing violations. `build.ps1` and
 `restore-dxui.ps1` share a platform mutex so command-line builds keep the same resolution across compilation and
 provenance capture. Build provenance is also published by atomic replacement.
 
